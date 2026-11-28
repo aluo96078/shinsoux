@@ -10,7 +10,7 @@ Shinsou X 的 Windows 版本使用既有 Compose Desktop JVM target，支援 Win
 - Git
 - WiX Toolset 3.x（建立 MSI／EXE 時需要）
 
-專案的 Desktop compatibility tests 會載入相鄰的官方擴充套件 fixture，建議使用以下目錄佈局：
+專案的 Desktop compatibility tests 會載入相鄰的擴充套件 fixture，建議使用以下目錄佈局：
 
 ```text
 project/
@@ -18,7 +18,7 @@ project/
 └── shinsou_plugin/
 ```
 
-若只需編譯程式，可略過 `shinsou_plugin`；完整 `desktopTest` 則必須提供 fixture。
+若只需編譯程式，可略過 `shinsou_plugin`；完整 `desktopTest` 則必須提供 fixture。完整語料是私人儲存庫，沒有存取權時可改用公開的 [`shinsou_plugin_example`](https://github.com/aluo96078/shinsou_plugin_example) 放在同一位置，但只涵蓋其中的範例套件。
 
 ## 本機建置
 
@@ -26,7 +26,7 @@ project/
 
 ```powershell
 git clone https://github.com/aluo96078/shinsoux.git shinsou_kmp
-git clone https://github.com/aluo96078/shinsou_plugin.git shinsou_plugin
+git clone https://github.com/aluo96078/shinsou_plugin_example.git shinsou_plugin   # 或有權限時 clone 私人語料
 cd shinsou_kmp
 
 .\gradlew.bat desktopTest
@@ -88,7 +88,7 @@ Windows 資料預設位於：
 
 `.github/workflows/windows.yml` 會在 Windows x64 runner：
 
-1. checkout Shinsou X 與相鄰的 [`shinsou_plugin`](https://github.com/aluo96078/shinsou_plugin)；
+1. checkout Shinsou X 與相鄰的私人套件語料 `shinsou_plugin`（需 repository secret `SHINSOU_PLUGIN_READ_TOKEN`）；
 2. 執行 Desktop tests 與 Kotlin compile；
 3. 建立 release app image，並在強制啟用 Java Access Bridge 時執行 SQLite／首幀啟動檢查；
 4. 不建立或上傳 Windows MSI／EXE。

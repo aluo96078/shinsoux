@@ -98,7 +98,24 @@ public data class ReaderSettings(
     val splitTallImages: Boolean = false,
     val webtoonSidePadding: Double = 0.0,
     val volumeKeys: Boolean = false,
+    /** Which way a text book is set (docs/architecture/0010 section 3.12): the book's own, or one for every text book. */
+    val novelWritingMode: NovelWritingModePreference = NovelWritingModePreference.FOLLOW_BOOK,
 )
+
+/** The writing direction of a text book the reader asks for; the images readers ignore it. */
+@Serializable
+public enum class NovelWritingModePreference {
+    /** Vertical for a book that is set vertically (a layout of vertical text), horizontal for every other. */
+    FOLLOW_BOOK,
+    HORIZONTAL,
+    VERTICAL,
+}
+
+/** The switches of the reader's features that are chosen when the app is built (docs/architecture/0010 section 6). */
+public object ReaderFeatureFlags {
+    /** Vertical text reading: off, the writing direction setting is not shown and every text book is set horizontally. */
+    public const val VERTICAL_TEXT_READING: Boolean = true
+}
 
 @Serializable
 public enum class ReadingMode {
@@ -181,9 +198,9 @@ public data class SyncKindSettings(
 @Serializable
 public data class BrowseSettings(
     val checkExtensionUpdates: Boolean = true,
-    // The original source list does not hide the official catalogue on first launch. The
-    // official repository marks its manga sources as NSFW, so false here would make Browse
-    // appear empty in a fresh installation.
+    // The original source list does not hide any catalogue on first launch. Repositories may mark
+    // their manga sources as NSFW, so false here could make Browse appear empty in a fresh
+    // installation.
     val showNsfwSources: Boolean = true,
     /** Empty means all languages, matching the original app's first-launch behaviour. */
     val enabledLanguages: Set<String> = emptySet(),

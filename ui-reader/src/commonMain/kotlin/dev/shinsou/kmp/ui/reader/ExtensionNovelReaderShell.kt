@@ -163,6 +163,12 @@ public fun ExtensionNovelReaderShell(
     var translationRequest by remember { mutableStateOf(0L) }
     var translationToggle by remember { mutableStateOf(0L) }
     var translationActive by remember(session) { mutableStateOf(false) }
+    // A text set vertically turns its pages from right to left, and has no scrolling up and down: its keys and progress follow.
+    val verticalText = textContent && !epubReader && !translationActive && novelVerticalActive(
+        readerSettings.novelWritingMode,
+        bookVertical = (session.content.representation as? ContentRepresentation.PlainText)?.rich?.writingMode ==
+            dev.shinsou.kmp.domain.content.RichWritingMode.VERTICAL_RL,
+    )
     var progressTransitionInFlight by remember(session) { mutableStateOf(false) }
     var closeRequested by remember(session) { mutableStateOf(false) }
     var handledSystemBackRequest by remember(session) { mutableStateOf(systemBackRequest) }
@@ -181,6 +187,7 @@ public fun ExtensionNovelReaderShell(
         readerSettings.novelFontSizeSp,
         readerSettings.novelLineHeightMultiplier,
         readerSettings.novelMaxWidthDp,
+        verticalText,
     ) {
         mutableStateOf(imageReader)
     }
@@ -392,7 +399,7 @@ public fun ExtensionNovelReaderShell(
                     -> true
                     Key.DirectionRight, Key.NumPadDirectionRight,
                     Key.DirectionLeft, Key.NumPadDirectionLeft,
-                    -> !isNovelContinuousMode(readerSettings.readingMode)
+                    -> verticalText || !isNovelContinuousMode(readerSettings.readingMode)
                     Key.Escape, Key.Back, Key.NavigatePrevious,
                     -> true
                     else -> false
@@ -417,9 +424,9 @@ public fun ExtensionNovelReaderShell(
                         true
                     }
                     Key.DirectionRight, Key.NumPadDirectionRight -> {
-                        if (isNovelContinuousMode(readerSettings.readingMode)) return@onPreviewKeyEvent false
+                        if (!verticalText && isNovelContinuousMode(readerSettings.readingMode)) return@onPreviewKeyEvent false
                         handleTap(
-                            if (readerSettings.readingMode == dev.shinsou.kmp.domain.model.ReadingMode.PAGER_RTL) {
+                            if (verticalText || readerSettings.readingMode == dev.shinsou.kmp.domain.model.ReadingMode.PAGER_RTL) {
                                 ReaderTapAction.PREVIOUS_PAGE
                             } else {
                                 ReaderTapAction.NEXT_PAGE
@@ -428,9 +435,9 @@ public fun ExtensionNovelReaderShell(
                         true
                     }
                     Key.DirectionLeft, Key.NumPadDirectionLeft -> {
-                        if (isNovelContinuousMode(readerSettings.readingMode)) return@onPreviewKeyEvent false
+                        if (!verticalText && isNovelContinuousMode(readerSettings.readingMode)) return@onPreviewKeyEvent false
                         handleTap(
-                            if (readerSettings.readingMode == dev.shinsou.kmp.domain.model.ReadingMode.PAGER_RTL) {
+                            if (verticalText || readerSettings.readingMode == dev.shinsou.kmp.domain.model.ReadingMode.PAGER_RTL) {
                                 ReaderTapAction.NEXT_PAGE
                             } else {
                                 ReaderTapAction.PREVIOUS_PAGE
@@ -559,6 +566,7 @@ public fun ExtensionNovelReaderShell(
                     },
                     modifier = Modifier.align(Alignment.BottomCenter),
                     interactionEnabled = !busy && !progressTransitionInFlight,
+                    reversedProgress = verticalText,
                 )
             }
         }

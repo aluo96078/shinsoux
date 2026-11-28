@@ -132,6 +132,9 @@ internal const val MAX_REPOSITORY_URL_CHARS = 2048
 /** Pending reason of a title whose source is not installed on this device. */
 internal const val PENDING_SOURCE_NOT_INSTALLED = "source_not_installed"
 
+/** Pending reason of a local book another device holds and this one has not imported. */
+internal const val PENDING_LOCAL_CONTENT_MISSING = "local_content_missing"
+
 /** Pending reason of a chapter's reading whose chapter this device has not stored. */
 internal const val PENDING_UNIT_UNKNOWN = "unit_unknown"
 private const val MAX_FINGERPRINT_CHARS = 128
@@ -390,7 +393,7 @@ internal class SyncApplier(
     }
 
     private fun createFromRecord(r: StoredRecord, addedAt: Long?, categoryIds: List<String>?): ApplyOutcome {
-        if (!r.key.matches(HASH)) return ApplyOutcome.Pending("local_content_missing")
+        if (!r.key.matches(HASH)) return ApplyOutcome.Pending(PENDING_LOCAL_CONTENT_MISSING)
         // A work that does not decode stays pending as "work_unknown".
         val work = r.workJson?.let { runCatching { SyncWireJson.decodeFromString(WireWork.serializer(), it) }.getOrNull() }
             ?: return ApplyOutcome.Pending("work_unknown")

@@ -1,6 +1,8 @@
 package dev.shinsou.kmp.ui.portability
 
 import dev.shinsou.kmp.backup.BackupV2ArchiveSource
+import dev.shinsou.kmp.contract.localWorkReporter
+import dev.shinsou.kmp.ui.i18n.authoredMessage
 import dev.shinsou.kmp.backup.BackupV2CreatePolicy
 import dev.shinsou.kmp.backup.BackupV2BinaryCodec
 import dev.shinsou.kmp.backup.BackupV2PortableState
@@ -256,6 +258,78 @@ class ContentPortabilityUiControllerTest {
     }
 
     @Test
+    fun aRestoreTheUserCancelsBeforeItsCommitLeavesTheArchiveToRestoreAgainAndIsNotAFailure() = runTest {
+        // docs/architecture/0011 stage S8: cancelled in the staging stage, nothing changes; the archive stays under review.
+        val created = emptyBackup()
+        val staging = CompletableDeferred<Unit>()
+        var attempts = 0
+        val controller = DefaultPortableContentBackupV2UiController(
+            createAction = PortableContentBackupV2CreateAction { created },
+            restoreAction = PortableContentBackupV2RestoreAction { _, _ ->
+                attempts++
+                if (attempts == 1) {
+                    staging.complete(Unit)
+                    kotlinx.coroutines.awaitCancellation()
+                }
+                PortableContentBackupV2RestoreResult(0, 0, 0)
+            },
+            workDispatcher = StandardTestDispatcher(testScheduler),
+        )
+        controller.inspectForRestore(assertNotNull(controller.createExport(includeContentBlobs = false)).copyEncoded())
+
+        val restoring = launch { controller.restore() }
+        runCurrent()
+        assertTrue(staging.isCompleted)
+        assertEquals(PortableContentBackupV2UiPhase.RESTORING, controller.state.value.phase)
+        assertTrue(dev.shinsou.kmp.ui.work.LocalWorkTracker.shared.state.value?.cancellable == true, "it can be cancelled while it stages")
+        assertTrue(dev.shinsou.kmp.ui.work.LocalWorkTracker.shared.requestCancel())
+        advanceUntilIdle()
+        restoring.join()
+
+        val state = controller.state.value
+        assertEquals(PortableContentBackupV2UiPhase.REVIEW, state.phase)
+        assertTrue(state.restoreCancelled)
+        assertNull(state.failure, "a cancel is not a failure")
+        assertNotNull(state.restoreReview, "the archive is still there to restore")
+
+        controller.restore()
+        assertEquals(PortableContentBackupV2UiPhase.COMPLETE, controller.state.value.phase)
+        assertFalse(controller.state.value.restoreCancelled)
+    }
+
+    @Test
+    fun aRestoreThatReachedItsCommitCannotBeCancelledAndCompletes() = runTest {
+        val created = emptyBackup()
+        val committing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val controller = DefaultPortableContentBackupV2UiController(
+            createAction = PortableContentBackupV2CreateAction { created },
+            restoreAction = PortableContentBackupV2RestoreAction { _, _ ->
+                // What the coordinator does at its commit.
+                val reporter = kotlinx.coroutines.currentCoroutineContext().localWorkReporter()
+                assertTrue(reporter.enterPointOfNoReturn())
+                committing.complete(Unit)
+                release.await()
+                PortableContentBackupV2RestoreResult(1, 0, 0)
+            },
+            workDispatcher = StandardTestDispatcher(testScheduler),
+        )
+        controller.inspectForRestore(assertNotNull(controller.createExport(includeContentBlobs = false)).copyEncoded())
+
+        val restoring = launch { controller.restore() }
+        runCurrent()
+        assertTrue(committing.isCompleted)
+        assertFalse(dev.shinsou.kmp.ui.work.LocalWorkTracker.shared.state.value!!.cancellable, "the card no longer offers a cancel")
+        assertFalse(dev.shinsou.kmp.ui.work.LocalWorkTracker.shared.requestCancel(), "and a cancel is refused")
+        release.complete(Unit)
+        advanceUntilIdle()
+        restoring.join()
+
+        assertEquals(PortableContentBackupV2UiPhase.COMPLETE, controller.state.value.phase)
+        assertEquals(1, controller.state.value.restoreResult?.publicationCount)
+    }
+
+    @Test
     fun closingWaitsForAConfirmedRestore() = runTest {
         val created = emptyBackup()
         val committing = CompletableDeferred<Unit>()
@@ -311,6 +385,31 @@ class ContentPortabilityUiControllerTest {
         assertEquals(PortableContentBackupV2UiPhase.IDLE, controller.state.value.phase)
         assertEquals("backup_v2_invalid_archive", controller.state.value.failure?.code)
         assertEquals(0, restoreCalls)
+    }
+
+    @Test
+    fun anArchiveOfAFormatThisVersionDoesNotKnowIsToldApartFromADamagedOne() = runTest {
+        // docs/architecture/0011 stage S8: made by a newer app (a container version after this one's): update, do not look for another file.
+        val controller = DefaultPortableContentBackupV2UiController(restoreAction = PortableContentBackupV2RestoreAction { _, _ -> error("not restored") })
+        val future = "SHINSOU2".encodeToByteArray() + byteArrayOf(0, 0, 0, 99) + ByteArray(64)
+
+        controller.inspectForRestore(future)
+
+        val failure = assertNotNull(controller.state.value.failure)
+        assertEquals("backup_v2_newer_format", failure.code)
+        assertEquals(PortableContentBackupV2UiPhase.IDLE, controller.state.value.phase)
+        listOf("zh-TW", "zh-CN", "ja", "ko", "fr", "de", "es", "pt").forEach { tag ->
+            val shown = dev.shinsou.kmp.ui.i18n.shinsouStringsFor(tag).authoredMessage(failure.message)
+            assertTrue(shown != null && shown != failure.message, "$tag does not translate the newer-format refusal")
+        }
+    }
+
+    @Test
+    fun aDamagedArchiveIsNotToldAsANewerOne() {
+        assertTrue(dev.shinsou.kmp.backup.BackupFormatException("Content backup container version is unsupported").isNewerFormat())
+        assertTrue(dev.shinsou.kmp.backup.BackupFormatException("Unsupported content backup version 9").isNewerFormat())
+        assertFalse(dev.shinsou.kmp.backup.BackupFormatException("Content backup magic is invalid").isNewerFormat())
+        assertFalse(dev.shinsou.kmp.backup.BackupFormatException("Backup manifest checksum mismatch").isNewerFormat())
     }
 
     @Test

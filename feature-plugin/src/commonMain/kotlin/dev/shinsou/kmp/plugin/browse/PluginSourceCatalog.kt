@@ -158,12 +158,32 @@ internal class PluginSourceCatalog(
     }
 
     override suspend fun migrateManga(mangaId: Long, target: BrowseManga) {
+        // Checked when the migration starts and again, under operationMutex (which setSourceEnabled*
+        // also takes), around the library write: a disable either finishes before the check, which
+        // then refuses, or waits until the write is done. operationMutex is never held across the
+        // network reads. Lock order: coordinator mutationMutex -> operationMutex -> repository mutex.
+        requireMigrationTargetEnabled(target)
         if (target.sourceKey == null) {
-            migrationHandler.migrate(mangaId, target)
+            migrationHandler.migrate(mangaId, target) { commit ->
+                shared.operationMutex.withLock {
+                    requireMigrationTargetEnabled(target)
+                    commit()
+                }
+            }
         } else {
             migrateExtensionPublicationV2(mangaId, target)
         }
         shared.operationMutex.withLock { core.rebuildSnapshot(errorMessage = null) }
+    }
+
+    private suspend fun requireMigrationTargetEnabled(target: BrowseManga) {
+        val sourceKey = target.sourceKey
+        val stored = if (sourceKey == null) {
+            keyValueStore.getString(core.sourceEnabledKey(target.sourceId))
+        } else {
+            keyValueStore.getString(core.sourceEnabledV2Key(sourceKey))
+        }
+        check(stored?.toBooleanStrictOrNull() ?: true) { "The target source is disabled; nothing was changed" }
     }
 
     /**
@@ -185,10 +205,23 @@ internal class PluginSourceCatalog(
         require(current.sourceKey != targetKey || current.remotePublicationId != targetRemoteId) {
             "The target is the title's current source publication"
         }
+        // The runtime the chapters are read from. A package update or runtime reload between two
+        // pages would make the next page come from a different version, and mixed pages must never
+        // become a plan: every read and the commit require this same runtime.
+        val pinnedTarget = checkNotNull(publications.extensionSourceV2(targetKey)) {
+            "The target source is not installed; nothing was changed"
+        }
+        suspend fun requireSameTargetRuntime() {
+            val live = publications.extensionSourceV2(targetKey)
+            check(live != null && live.sameRuntimeAs(pinnedTarget)) {
+                "The target source changed while its chapters were read; nothing was changed"
+            }
+        }
         val units = mutableListOf<dev.shinsou.kmp.plugin.v2.RemoteUnitV2>()
         var page = 0
         while (true) {
             val result = publications.extensionUnitsV2(targetKey, targetRemoteId, page)
+            requireSameTargetRuntime()
             units += result.items
             if (!result.hasNextPage || result.items.isEmpty()) break
             // An incomplete chapter list would read as "no counterpart" and drop read chapters.
@@ -208,6 +241,7 @@ internal class PluginSourceCatalog(
             }
             null
         }
+        requireSameTargetRuntime()
         val latest = repository.currentSnapshot
         val plan = dev.shinsou.kmp.plugin.v2.planExtensionLibraryMigrationV2(
             oldChapters = latest.chapters.filter { it.mangaId == mangaId },
@@ -216,32 +250,39 @@ internal class PluginSourceCatalog(
             targetUnits = units,
         )
         val targetPublication = dev.shinsou.kmp.domain.model.extensionPublicationKey(targetKey, targetRemoteId)
-        check(
-            latest.mangas.none { row ->
-                row.id != mangaId && row.source == manga.source && (
+        // The enabled/installed check and the write are one critical section against
+        // setSourceEnabledV2 and uninstalls. The duplicate check is made by the repository inside
+        // the same commit, so a row created after the plan (a typed-local row for the same title,
+        // say) cannot slip in. Lock order: coordinator mutationMutex -> operationMutex ->
+        // repository mutex.
+        shared.operationMutex.withLock {
+            requireMigrationTargetEnabled(target)
+            // The target package may have been uninstalled while its chapters were read; the
+            // stored enabled flag can still say true then.
+            requireSameTargetRuntime()
+            repository.rebindLibraryTitle(
+                mangaId = mangaId,
+                expectedUrl = manga.url,
+                rewrittenChapters = plan.moved,
+                removedChapterIds = plan.droppedChapterIds,
+                isTargetDuplicate = { row ->
                     row.url == plan.libraryUrl ||
                         decodeExtensionLibraryPublicationUrl(row.url)?.publicationKey == targetPublication ||
                         dev.shinsou.kmp.domain.model.decodeTypedLocalPublicationUrl(row.url) == targetPublication
+                },
+                transform = { row ->
+                    row.copy(
+                        url = plan.libraryUrl,
+                        title = details?.title?.takeIf(String::isNotBlank) ?: target.title,
+                        thumbnailUrl = details?.thumbnailUrl ?: target.thumbnailUrl ?: row.thumbnailUrl,
+                        author = details?.author ?: target.author,
+                        artist = details?.artist ?: target.artist,
+                        description = details?.description ?: target.description,
+                        genre = details?.genre ?: target.genre,
                     )
-            },
-        ) { "The target title is already in the library" }
-        repository.rebindLibraryTitle(
-            mangaId = mangaId,
-            expectedUrl = manga.url,
-            rewrittenChapters = plan.moved,
-            removedChapterIds = plan.droppedChapterIds,
-            transform = { row ->
-            row.copy(
-                url = plan.libraryUrl,
-                title = details?.title?.takeIf(String::isNotBlank) ?: target.title,
-                thumbnailUrl = details?.thumbnailUrl ?: target.thumbnailUrl ?: row.thumbnailUrl,
-                author = details?.author ?: target.author,
-                artist = details?.artist ?: target.artist,
-                description = details?.description ?: target.description,
-                genre = details?.genre ?: target.genre,
+                },
             )
-            },
-        )
+        }
     }
 
     private fun mapBrowseManga(source: CatalogueSource, mangas: List<SManga>): List<BrowseManga> {

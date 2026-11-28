@@ -75,10 +75,12 @@ public object LwwMerge {
             fields.entries.removeAll { compare(it.value.clock, floor) <= 0 }
         }
         val merged = RecordState(fields, deleted, cleared)
-        return if (state != null && merged == state) MergeOutcome.Unchanged(state) else if (state == null && merged == RecordState()) {
-            MergeOutcome.Unchanged(null)
-        } else {
-            MergeOutcome.Applied(merged)
+        return when {
+            // The server counts the fields the record would have after the push, as it encodes them (internal/lww/lww.go: MaxFieldsBytes).
+            SyncFieldsBudget.encodedSize(fields.mapValues { it.value.value }) > SyncFieldsBudget.SERVER_MAX_BYTES -> MergeOutcome.Rejected("invalid_record", state)
+            state != null && merged == state -> MergeOutcome.Unchanged(state)
+            state == null && merged == RecordState() -> MergeOutcome.Unchanged(null)
+            else -> MergeOutcome.Applied(merged)
         }
     }
 

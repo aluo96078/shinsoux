@@ -53,7 +53,6 @@ import dev.shinsou.kmp.plugin.network.pluginDeclaredContentLength
 import dev.shinsou.kmp.plugin.network.pluginHeaderValues
 import dev.shinsou.kmp.plugin.network.readBoundedPluginResponseBody
 import dev.shinsou.kmp.plugin.storage.PluginJson
-import dev.shinsou.kmp.plugin.trust.OFFICIAL_SHINSOU_REPOSITORY_BASE_URL
 import dev.shinsou.kmp.plugin.trust.PluginVerificationException
 import dev.shinsou.kmp.plugin.trust.PublisherFingerprint
 import dev.shinsou.kmp.plugin.trust.RepositoryDocumentAdmission
@@ -61,12 +60,14 @@ import dev.shinsou.kmp.plugin.trust.RepositoryKeyPresentation
 import dev.shinsou.kmp.plugin.trust.RepositorySecurityStateStore
 import dev.shinsou.kmp.plugin.trust.RepositorySignedDocumentType
 import dev.shinsou.kmp.plugin.trust.RepositorySignedDocumentVerifier
+import dev.shinsou.kmp.plugin.trust.RepositoryTrustCommitGuard
 import dev.shinsou.kmp.plugin.trust.RepositoryTrustDecision
 import dev.shinsou.kmp.plugin.trust.RepositoryTrustException
 import dev.shinsou.kmp.plugin.trust.RepositoryTrustPolicies
 import dev.shinsou.kmp.plugin.trust.RepositoryTrustPolicy
 import dev.shinsou.kmp.plugin.trust.RepositoryTrustRoot
 import dev.shinsou.kmp.plugin.trust.RepositoryTrustRootValidation
+import dev.shinsou.kmp.plugin.trust.TrustStateUnavailableException
 import dev.shinsou.kmp.plugin.trust.VerifiedRepositoryPayload
 import dev.shinsou.kmp.plugin.trust.isConfigured
 import dev.shinsou.kmp.plugin.trust.repositoryStateScope
@@ -148,7 +149,7 @@ public class ExtensionRepositoryClient(
             website = document.meta.website ?: normalized,
             signingKeyFingerprint = document.meta.signingKeyFingerprint.orEmpty(),
         )
-        signedDocuments.commit(verified.admission)
+        commitSignedDocument(normalized, verified.admission)
         return repository
     }
 
@@ -256,7 +257,7 @@ public class ExtensionRepositoryClient(
             verified.payload.also(::validateIndexJsonShape),
             ListSerializer(LegacyExtensionIndexEntry.serializer()),
         ).also(::validateLegacyEntries)
-        signedDocuments.commit(verified.admission)
+        commitLegacyIndex(normalized, verified.admission, clearCapability = false)
         return entries
     }
 
@@ -324,8 +325,7 @@ public class ExtensionRepositoryClient(
                     // Legacy packages are metadata-only stubs; they never receive artifact
                     // execution admission, but this refresh still revokes a prior executable
                     // snapshot for the same repository URL.
-                    clearAuthenticatedIndex(normalized)
-                    signedDocuments.commit(legacyVerified.admission)
+                    commitLegacyIndex(normalized, legacyVerified.admission, clearCapability = true)
                     RepositoryIndexSnapshot(index, null)
                 } catch (legacyFailure: Throwable) {
                     legacyFailure.addSuppressed(pluginFailure)
@@ -545,7 +545,7 @@ public class ExtensionRepositoryClient(
         val sidecar = verified.payload as? JsonObject
             ?: throw ExtensionRepositoryException.InvalidDocument(url, IllegalArgumentException("V2 sidecar must be an object"))
         try {
-            requireSidecarPackageParity(normalized, sidecar, entry)
+            requireSidecarPackageParity(sidecar, entry)
             val sidecarSources = sidecar["sources"] as? JsonArray ?: error("Missing sources")
             require(sidecarSources.size == entry.sources.orEmpty().size)
             entry.sources.orEmpty().forEach { expected ->
@@ -556,23 +556,25 @@ public class ExtensionRepositoryClient(
                 requireSidecarSourceParity(match, entry, expected, expectedSourceId)
             }
             requireSidecarEventsAndPermissionsParity(sidecar, entry)
-            signedDocuments.commit(verified.admission)
         } catch (error: Throwable) {
             if (error is kotlinx.coroutines.CancellationException) currentCoroutineContext().ensureActive()
             // Cancelling this coroutine is not an invalid document; a timeout inside still is.
             throw ExtensionRepositoryException.InvalidDocument(url, error)
         }
+        // Outside the document checks: a key rotated meanwhile, or a watermark that cannot be
+        // stored, is no invalid sidecar.
+        commitSignedDocument(normalized, verified.admission)
     }
 
     /** Package-level half of the sidecar cross-check: identity, flags, artifact and content. */
-    private fun requireSidecarPackageParity(normalized: String, sidecar: JsonObject, entry: PluginIndexEntry) {
+    private fun requireSidecarPackageParity(sidecar: JsonObject, entry: PluginIndexEntry) {
         require(sidecar.requiredString("format") == "shinsou-extension-sidecar-v2")
         require(sidecar.requiredInt("contractVersion") == 2)
         require(sidecar.requiredString("packageId") == entry.id)
         require(sidecar.requiredString("version") == entry.version)
         require(sidecar.requiredInt("versionCode") == entry.versionCode)
         require(sidecar.requiredString("contract") == entry.contract)
-        requireSidecarRuntimeParity(normalized, sidecar, entry)
+        requireSidecarRuntimeParity(sidecar, entry)
         require(sidecar.requiredString("name") == entry.name)
         require(sidecar.requiredString("lang") == entry.lang)
         require(sidecar.requiredBoolean("nsfw") == (entry.nsfw == 1))
@@ -754,10 +756,71 @@ public class ExtensionRepositoryClient(
             artifactAdmissionMutex.withLock {
                 authenticatedIndexEntries.remove(normalizedBaseUrl)
             }
-            signedDocuments.commit(admission)
-            return@withLock rememberAuthenticatedIndex(normalizedBaseUrl, entries, admission)
+            commitUnderCurrentKey(normalizedBaseUrl, admission) {
+                rememberAuthenticatedIndex(normalizedBaseUrl, entries, admission)
+            }
         }
     }
+
+    /**
+     * Commits a signed document's watermark (repo.json, a sidecar) only while the key that verified
+     * it is still current: see [commitUnderCurrentKey]. Unsigned developer documents have none.
+     */
+    private suspend fun commitSignedDocument(normalizedBaseUrl: String, admission: RepositoryDocumentAdmission?) {
+        if (admission == null) return
+        withContext(NonCancellable) { commitUnderCurrentKey(normalizedBaseUrl, admission) {} }
+    }
+
+    /**
+     * The legacy `index.min.json`: its watermark under [commitUnderCurrentKey], and, for the fallback
+     * of an index refresh ([clearCapability]), the removal of the URL's install capability — both
+     * under [authenticatedIndexCommitMutex], so a concurrent index commit of the same URL cannot
+     * interleave with them (a legacy refresh finishing last always leaves nothing installable).
+     */
+    private suspend fun commitLegacyIndex(
+        normalizedBaseUrl: String,
+        admission: RepositoryDocumentAdmission?,
+        clearCapability: Boolean,
+    ): Unit = withContext(NonCancellable) {
+        authenticatedIndexCommitMutex.withLock {
+            if (clearCapability) clearAuthenticatedIndex(normalizedBaseUrl)
+            if (admission != null) commitUnderCurrentKey(normalizedBaseUrl, admission) {}
+        }
+    }
+
+    /**
+     * Every signed document shares its publisher's watermarks with the other mirrors, and another
+     * mirror may have applied a rotation since this document was verified: a document of the
+     * retired key must not advance the shared watermark (the new key's legitimate document of a
+     * lower sequence would then be refused as a replay). So the check that the verifying key and
+     * the watermark scope are still the URL's current ones, the watermark and [afterCommit] are one
+     * step under the policy's trust-commit lock, which every rotation, key revocation and URL
+     * remapping also takes: none can land between the check and the commit. Lock order: the index
+     * commit mutex (when held), then the trust-commit lock, then the stores'.
+     */
+    private suspend fun <T> commitUnderCurrentKey(
+        normalizedBaseUrl: String,
+        admission: RepositoryDocumentAdmission,
+        afterCommit: suspend () -> T,
+    ): T = withTrustCommitLock {
+        val current = trustDecisionFor(normalizedBaseUrl)
+        if (current !is RepositoryTrustDecision.RequirePinnedSignature ||
+            current.root.fingerprint != admission.keyFingerprint ||
+            repositoryStateScope(current, normalizedBaseUrl) != admission.normalizedBaseUrl
+        ) {
+            // The key, or the publisher (and so the watermark scope), is no longer the one this
+            // document was verified under.
+            throw RepositoryTrustException.KeyRotatedDuringFetch()
+        }
+        // A journaled rotation not yet applied may already have replaced this key: nothing it signed is adopted.
+        (repositoryTrustPolicy as? RepositoryTrustCommitGuard)?.requireNoPendingTrustChange(normalizedBaseUrl)
+        signedDocuments.commit(admission)
+        afterCommit()
+    }
+
+    /** See [RepositoryTrustCommitGuard]; a policy whose decisions never change needs no lock. */
+    private suspend fun <T> withTrustCommitLock(block: suspend () -> T): T =
+        (repositoryTrustPolicy as? RepositoryTrustCommitGuard)?.withTrustCommitLock(block) ?: block()
 
     private suspend fun clearAuthenticatedIndex(normalizedBaseUrl: String) {
         artifactAdmissionMutex.withLock { authenticatedIndexEntries.remove(normalizedBaseUrl) }
@@ -828,6 +891,8 @@ public class ExtensionRepositoryClient(
         }
     }
 
+    // Three distinct outcomes, each rethrown as itself or wrapped once: splitting them would hide that.
+    @Suppress("ThrowsCount")
     private suspend fun fetchVerifiedJson(
         normalizedBaseUrl: String,
         url: String,
@@ -843,6 +908,10 @@ public class ExtensionRepositoryClient(
         return try {
             signedDocuments.verifiedPayload(normalizedBaseUrl, type, documentId, root, decision)
         } catch (error: ExtensionRepositoryException) {
+            throw error
+        } catch (error: TrustStateUnavailableException) {
+            // Local state (a watermark that cannot be read), not the document: never "invalid",
+            // which would let an index refresh fall back to the legacy index.
             throw error
         } catch (error: Throwable) {
             if (error is kotlinx.coroutines.CancellationException) currentCoroutineContext().ensureActive()
@@ -1378,25 +1447,13 @@ private fun JsonObject.requiredString(key: String): String =
     this[key]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)
         ?: error("Missing or invalid '$key'")
 
-/** An omitted sidecar runtime inherits the already-required index runtime. */
+/** Every repository must bind the sidecar runtime explicitly to the index runtime. */
 private fun requireSidecarRuntimeParity(
-    normalizedBaseUrl: String,
     sidecar: JsonObject,
     entry: PluginIndexEntry,
 ) {
     val expected = entry.runtime
-    val element = sidecar["runtime"]
-    if (element == null) {
-        // The original official Shinsou V2 sidecars predate the package-level runtime field.
-        // Keep this narrowly scoped compatibility exception; every other repository must bind
-        // the sidecar runtime explicitly to the index runtime.
-        require(
-            normalizedBaseUrl == OFFICIAL_SHINSOU_REPOSITORY_BASE_URL &&
-                entry.contract == "shinsou" &&
-                expected == V2_SHINSOU_RUNTIME,
-        ) { "Missing 'runtime'" }
-        return
-    }
+    val element = sidecar["runtime"] ?: error("Missing 'runtime'")
     val actual = (element as? JsonPrimitive)?.takeIf { it.isString }?.content
     require(!actual.isNullOrBlank() && actual == expected) { "'runtime' does not match index" }
 }
@@ -1451,7 +1508,11 @@ private fun JsonObject.stringSet(key: String): Set<String> =
 private fun Throwable.hasRepositorySecurityFailure(): Boolean {
     var current: Throwable? = this
     while (current != null) {
-        if (current is RepositoryTrustException || current is ExtensionRepositoryException.NetworkSecurity) return true
+        // Local trust state that cannot be read or stored ends the fallback as well: it is no
+        // missing index, and a legacy stub would hide the problem and drop the install capability.
+        if (current is RepositoryTrustException || current is ExtensionRepositoryException.NetworkSecurity ||
+            current is TrustStateUnavailableException
+        ) return true
         current = current.cause
     }
     return false

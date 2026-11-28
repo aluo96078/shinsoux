@@ -16,6 +16,10 @@ import dev.shinsou.kmp.contract.ContentCallbacks
 import dev.shinsou.kmp.contract.ImportedDocument
 import dev.shinsou.kmp.contract.ImportedDocumentLimits
 import dev.shinsou.kmp.contract.ImportedDocumentReadException
+import dev.shinsou.kmp.contract.ImportedDocumentReadKind
+import dev.shinsou.kmp.contract.PickedDocument
+import dev.shinsou.kmp.contract.readEachPicked
+import dev.shinsou.kmp.contract.readOrThrow
 import dev.shinsou.kmp.contract.ImportedDocumentSource
 import dev.shinsou.kmp.ui.settings.PlatformSecurityCapabilities
 import dev.shinsou.kmp.ui.reader.ReaderVolumeKeyEvent
@@ -28,6 +32,8 @@ import dev.shinsou.kmp.ui.SystemBackGestureEvent
 import dev.shinsou.kmp.ui.settings.mobileSecurityCapabilities
 import dev.shinsou.kmp.contract.readBoundedImportedBytes
 import dev.shinsou.kmp.contract.requireImportedDocumentSize
+import dev.shinsou.kmp.contract.requireStorageForImport
+import dev.shinsou.kmp.files.availableBytes
 import dev.shinsou.kmp.ui.settings.writeCheckedTo
 import dev.shinsou.kmp.ui.portability.PortableContentBackupV2UiController
 import dev.shinsou.kmp.ui.portability.ShuYueMigrationUiController
@@ -120,6 +126,7 @@ internal class IosAppServices(
     override val browse: BrowseCallbacks = BrowseCallbacks.None,
     override val content: ContentCallbacks = ContentCallbacks.None,
     override val contentFeatures: ContentFeatures? = null,
+    override val localLibraryMaintenance: dev.shinsou.kmp.contract.LocalLibraryMaintenance? = null,
     override val mangaTranslation: dev.shinsou.kmp.manga.MangaTranslation? = null,
     override val appUpdates: dev.shinsou.kmp.update.AppUpdateChecker? = null,
     override val tracking: TrackingCoordinator? = null,
@@ -127,6 +134,11 @@ internal class IosAppServices(
     override val sync: SyncV3Service? = null,
     override val shuYueMigration: ShuYueMigrationUiController? = null,
 ) : ShinsouAppServices {
+    /** The screen stays awake and the system's wind-up seconds are asked for while a long import runs ([IosLocalWorkKeeper]). */
+    private val localWorkKeeper = IosLocalWorkKeeper().also { it.attach() }
+
+    override val longWorkHosting: dev.shinsou.kmp.ui.LongWorkHosting = dev.shinsou.kmp.ui.LongWorkHosting.NEEDS_FOREGROUND
+
     private val readerVolumeKeyChannel = Channel<ReaderVolumeKeyEvent>(capacity = Channel.BUFFERED)
     private var readerVolumeKeyEventSink: ReaderVolumeKeyEventSink? = null
     private var readerVolumeKeyTraceSequence: Long = 0L
@@ -418,26 +430,32 @@ internal class IosAppServices(
     override suspend fun pickLocalFiles(
         acceptedExtensions: Set<String>,
         limits: ImportedDocumentLimits,
-    ): List<ImportedDocument> {
+    ): List<ImportedDocument> = pickLocalFileResults(acceptedExtensions, limits).readOrThrow()
+
+    override suspend fun pickLocalFileResults(
+        acceptedExtensions: Set<String>,
+        limits: ImportedDocumentLimits,
+    ): List<PickedDocument> {
         val selected = pickImportedDocumentUrls(allowsMultipleSelection = true).acceptedOrDiscarded(acceptedExtensions)
-        val documents = mutableListOf<ImportedDocument>()
+        // Every document is registered the moment it is read, inside the dispatcher block: a file opened in place is read into an app-private
+        // snapshot, and a cancellation that lands after the block returned but before this function got its value would leave only the original
+        // URLs for the `finally` to see (the snapshots stay until the next launch). The block has ended by then, so the list is complete.
+        val read = ArrayList<ImportedDocument>()
         var delivered = false
         try {
-            withContext(Dispatchers.Default) {
-                var acceptedBytes = 0L
-                selected.forEach { url ->
-                    documents += url.readImportedDocument(limits, acceptedBytes)
-                    acceptedBytes += documents.last().byteSize
+            // A file that cannot be read is rejected with its reason (its copy is discarded by the read), and the others are still read.
+            val results = withContext(Dispatchers.Default) {
+                readEachPicked(selected, limits, { url -> url.lastPathComponent ?: "document" }) { url, accepted ->
+                    url.readImportedDocument(limits, accepted).also { read += it }
                 }
             }
             delivered = true
-            return documents
+            return results
         } finally {
+            // The import never sees these (a failure, or cancellation on the way back), so it cannot close them and delete their snapshots.
             if (!delivered) {
-                // The import never sees these (a failure, or cancellation on the way back), so it
-                // cannot close them and delete their copies.
-                documents.forEach(ImportedDocument::close)
-                selected.drop(documents.size).forEach { it.discardPickerCopy() }
+                read.forEach(ImportedDocument::close)
+                selected.forEach { it.discardPickerCopy() }
             }
         }
     }
@@ -704,12 +722,14 @@ private fun importFailure(error: Throwable, name: String, inPlace: Boolean): Imp
         ImportedDocumentReadException(
             "“$name” could not be opened where it is stored. Choose it again; it will be copied into the app first.",
             error,
+            kind = ImportedDocumentReadKind.CANNOT_OPEN,
+            documentName = name,
         )
     }
     error is ImportedDocumentReadException -> error
     // A picker copy the app could not open: its own file, so nothing about the host.
-    error is OpenInPlaceDeniedException -> ImportedDocumentReadException(error.message ?: "Unable to open “$name”.", error)
-    else -> ImportedDocumentReadException("Unable to read “$name”.", error)
+    error is OpenInPlaceDeniedException -> ImportedDocumentReadException(error.message ?: "Unable to open “$name”.", error, kind = ImportedDocumentReadKind.CANNOT_OPEN, documentName = name)
+    else -> ImportedDocumentReadException("Unable to read “$name”.", error, kind = ImportedDocumentReadKind.UNREADABLE, documentName = name)
 }
 
 /**
@@ -824,13 +844,15 @@ internal fun isOpenInPlaceDenial(domain: String?, code: Long): Boolean = when (d
 private fun NSURL.copyToImportSnapshot(name: String, expectedSize: Long): NSURL {
     val manager = NSFileManager.defaultManager
     val directory = "${NSTemporaryDirectory().trimEnd('/')}/$IMPORT_SNAPSHOT_DIRECTORY"
+    // A copy that runs out of room fails late and vaguely: the user is told before anything is copied.
+    requireStorageForImport(name, expectedSize, availableBytes(directory))
     manager.createDirectoryAtPath(directory, withIntermediateDirectories = true, attributes = null, error = null)
     val snapshot = NSURL.fileURLWithPath("$directory/${NSUUID().UUIDString}")
     val (copied, copyError) = capturingNSError { error -> manager.copyItemAtURL(this, toURL = snapshot, error = error) }
     if (!copied || snapshot.declaredFileSize() != expectedSize) {
         manager.removeItemAtURL(snapshot, error = null)
         throw if (copied) {
-            ImportedDocumentReadException("“$name” changed while it was being imported.")
+            ImportedDocumentReadException("“$name” changed while it was being imported.", kind = ImportedDocumentReadKind.CHANGED, documentName = name)
         } else {
             // Reading the original is what the sandbox can refuse; a snapshot that cannot be
             // written reports a write error (513), which is not a denial of the original.
@@ -946,13 +968,13 @@ private class IosUrlImportedDocumentSource(
             // The held file's own length, not its path's: data appended to a file opened in
             // place stays within byteSize for every read, so the digest would never see it.
             if (actual != byteCount || reader.seekToEndOfFile() != byteSize.toULong()) {
-                throw ImportedDocumentReadException("“$displayName” changed while it was being imported.")
+                throw ImportedDocumentReadException("“$displayName” changed while it was being imported.", kind = ImportedDocumentReadKind.CHANGED, documentName = displayName)
             }
             return output
         } catch (error: ImportedDocumentReadException) {
             throw error
         } catch (error: Throwable) {
-            throw ImportedDocumentReadException("Unable to read “$displayName”.", error)
+            throw ImportedDocumentReadException("Unable to read “$displayName”.", error, kind = ImportedDocumentReadKind.UNREADABLE, documentName = displayName)
         } finally {
             lock.unlock()
         }
@@ -976,10 +998,10 @@ private class IosUrlImportedDocumentSource(
         handle?.let { return it }
         if (!granted) granted = url.startAccessingSecurityScopedResource()
         if (url.declaredFileSize() != byteSize) {
-            throw ImportedDocumentReadException("“$displayName” changed while it was being imported.")
+            throw ImportedDocumentReadException("“$displayName” changed while it was being imported.", kind = ImportedDocumentReadKind.CHANGED, documentName = displayName)
         }
         return (NSFileHandle.fileHandleForReadingFromURL(url, error = null)
-            ?: throw ImportedDocumentReadException("Unable to open “$displayName”."))
+            ?: throw ImportedDocumentReadException("Unable to open “$displayName”.", kind = ImportedDocumentReadKind.CANNOT_OPEN, documentName = displayName))
             .also { handle = it }
     }
 }
@@ -1012,7 +1034,7 @@ private fun NSData.copyInto(destination: ByteArray, offset: Int, requested: Int)
     if (size <= 0) return 0
     if (size > requested) return size
     val chunk = bytes?.reinterpret<ByteVar>()?.readBytes(size)
-        ?: throw ImportedDocumentReadException("The document provider returned unreadable data.")
+        ?: throw ImportedDocumentReadException("The document provider returned unreadable data.", kind = ImportedDocumentReadKind.INVALID_PROVIDER)
     chunk.copyInto(destination, destinationOffset = offset)
     return size
 }

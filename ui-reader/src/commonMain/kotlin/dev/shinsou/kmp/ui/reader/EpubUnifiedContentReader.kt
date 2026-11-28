@@ -31,6 +31,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import dev.shinsou.kmp.annotation.ContentAnnotation
 import dev.shinsou.kmp.annotation.ContentAnnotationKind
@@ -85,6 +86,10 @@ internal fun EpubUnifiedContentReader(
     onReaderTap: (ReaderTapAction) -> Unit,
     onLocatorChanged: (ReadingLocator, pageIndex: Int, pageCount: Int?) -> Unit,
     modifier: Modifier,
+    tocJumpSerial: Long = 0L,
+    tocJumpPosition: Int? = null,
+    /** Leaves the reader; the failure panel offers it, as a blank page has no tap to bring the toolbar back. */
+    onClose: () -> Unit = {},
 ) {
     val strings = LocalShinsouStrings.current
     val navigation = session.content.navigation as? EpubSpineNavigation
@@ -144,6 +149,9 @@ internal fun EpubUnifiedContentReader(
     var searchBusy by remember(session) { mutableStateOf(false) }
     var speaking by remember(session) { mutableStateOf(false) }
     var message by remember(session) { mutableStateOf<String?>(null) }
+    // The page could not be shown at all (its request failed, or the browser failed before painting one):
+    // the panel with Retry and Close then covers what is a blank page, which cannot bring the toolbar back by a tap.
+    var loadFailed by remember(session) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val browserConfiguration = remember(
         settings.readingMode,
@@ -176,6 +184,7 @@ internal fun EpubUnifiedContentReader(
         semanticDocument = null
         selectedRange = null
         message = null
+        loadFailed = false
         val locator = pendingLocator.takeIf { navigation.indexOf(it) == currentIndex }
             ?: navigation.locatorAt(currentIndex)
         val loadedRequest = withContext(workDispatcher) {
@@ -195,6 +204,7 @@ internal fun EpubUnifiedContentReader(
             Log.warn("Reader", it) { "Opening the EPUB render request failed" }
             request = null
             loading = false
+            loadFailed = true
             message = strings.text(StringKey.THE_EPUB_RESOURCES_COULD_NOT_BE_OPENED)
             return@LaunchedEffect
         }
@@ -258,6 +268,16 @@ internal fun EpubUnifiedContentReader(
         onPageCountInvalidated()
         navigationRevision++
         onLocatorChanged(locator, 0, null)
+    }
+
+    // A pick in the table of contents opens the entry's spine document at its start. The shell's
+    // counter outlives chapters: only a pick made while this reader is on screen is one.
+    var handledTocJump by remember(session) { mutableStateOf(tocJumpSerial) }
+    LaunchedEffect(tocJumpSerial) {
+        if (tocJumpSerial == handledTocJump) return@LaunchedEffect
+        handledTocJump = tocJumpSerial
+        val index = tocJumpPosition?.takeIf { it in 0 until navigation.itemCount } ?: return@LaunchedEffect
+        openLocator(navigation.locatorAt(index))
     }
 
     fun handleBrowserAction(action: ReaderTapAction) {
@@ -420,7 +440,11 @@ internal fun EpubUnifiedContentReader(
                     }
                 },
                 onReaderTap = ::handleBrowserAction,
-                onError = { message = strings.text(StringKey.THE_EPUB_RESOURCES_COULD_NOT_BE_OPENED) },
+                onError = {
+                    message = strings.text(StringKey.THE_EPUB_RESOURCES_COULD_NOT_BE_OPENED)
+                    // An error before the first page was measured is a page that never showed.
+                    if (!viewportPageCountMeasured) loadFailed = true
+                },
             )
         }
         if (loading) ShinsouLoadingIndicator()
@@ -510,7 +534,20 @@ internal fun EpubUnifiedContentReader(
             }
         }
 
-        message?.let { currentMessage ->
+        if (loadFailed) {
+            EpubLoadFailurePanel(
+                message = message ?: strings.text(StringKey.THE_EPUB_RESOURCES_COULD_NOT_BE_OPENED),
+                onRetry = {
+                    // A new request makes a new browser surface: the failed one is dropped, not reused.
+                    request = null
+                    loadFailed = false
+                    message = null
+                    navigationRevision++
+                },
+                onClose = onClose,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else message?.let { currentMessage ->
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.95f),
                 contentColor = MaterialTheme.colorScheme.onErrorContainer,
@@ -598,4 +635,32 @@ private fun randomAnnotationUuid(): String {
     val hex = bytes.joinToString("") { value -> (value.toInt() and 0xff).toString(16).padStart(2, '0') }
     return "${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-" +
         "${hex.substring(16, 20)}-${hex.substring(20)}"
+}
+
+/** What replaces a page that could not be shown: the reason, and the two ways out. */
+@Composable
+internal fun EpubLoadFailurePanel(
+    message: String,
+    onRetry: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val strings = LocalShinsouStrings.current
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        modifier = modifier.testTag("epub-failure-panel"),
+    ) {
+        Column(
+            Modifier.fillMaxSize().padding(32.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(message, style = MaterialTheme.typography.bodyLarge)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(onClick = onRetry, modifier = Modifier.testTag("epub-failure-retry")) { Text(strings.retry) }
+                TextButton(onClick = onClose, modifier = Modifier.testTag("epub-failure-close")) { Text(strings.close) }
+            }
+        }
+    }
 }

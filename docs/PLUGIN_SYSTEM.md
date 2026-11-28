@@ -9,7 +9,7 @@
 [插件系統事件接口架構](PLUGIN_SYSTEM_EVENT_ARCHITECTURE.md)。
 
 > [!IMPORTANT]
-> **Shinsou X 沒有官方套件。** 每個套件，包含專案擁有者自己維護的，都是第三方套件：由作者自己的 Ed25519
+> **Shinsou X 沒有任何享有特權的套件。** 每個套件，包含專案擁有者自己維護的，都是第三方套件：由作者自己的 Ed25519
 > 發佈者金鑰簽章，在 App 的沙箱中執行，只取得使用者逐項同意的權限。名稱含「官方」「公式」`official`
 > （含 `offical`，不分大小寫與全形、忽略分隔符號）的套件、來源或發佈者，會在安裝與信任發佈者時被拒絕；
 > `Unofficial`、`非官方`、`非公式` 這類明確的免責聲明則可以。
@@ -58,8 +58,8 @@ Shinsou X 將來源實作與 App 核心分開：Plugin 負責瀏覽、搜尋、�
 同一個 `packageId` 可以由不同發佈者各自發佈，App 把它們視為**不同的套件**：本機的安裝識別（install key）
 把發佈者納入考量，授權、信任、書庫綁定都分開計算。規則（`PluginInstallKeys`）：
 
-- 有發佈者金鑰的套件：`packageId~<發佈者 ID 的 SHA-256 前 16 位十六進位>`；
-- 從原社群儲存庫網址安裝、或沒有發佈者金鑰的套件：保留裸 `packageId`，讓既有書庫、進度與下載維持綁定；
+- 有發佈者的套件（不論從哪個 repository 安裝，包含原社群儲存庫網址）一律：`packageId~<發佈者 ID 的 SHA-256 前 16 位十六進位>`，不再保留裸 `packageId`；
+- 沒有發佈者金鑰的套件：使用裸 `packageId`；
 - 開發者模式的未簽章套件：`packageId~dev`，永遠不會取代同 id 的簽章安裝；
 - `packageId` 不可含 `~`；已發佈的 id 最長 111 字元，確保加上 `~` 與 16 位十六進位後不超過 128 字元。
 
@@ -120,6 +120,7 @@ plugins/<package-id>.js
 sidecars/<package-id>.json
 ```
 
+所有 repository 的 sidecar 都必須宣告 runtime（沒有任何 repository 可省略）。
 索引、sidecar 與 script metadata 應對齊 package／version、來源、content kinds、capabilities、runtime
 permissions、requested Host permissions、system events、script URL、SHA-256 與 byte size。作者 CLI 的 `build` 會完整比對這些欄位。App 的 generic Shinsou admission 目前會強制比對 package、
 version、artifact、內容 type、來源、browser origins、browser image origins、events 與 requested Host permissions。`contentKinds`、generic `capabilities` 與 `runtimePermissions` 的
@@ -185,7 +186,7 @@ hint、頁數、資源數、文字 chunk、回應 bytes 與輸出 source scope�
 
 ## 開發者模式
 
-「套件安全（Package security）」對話框中的「開發者模式（Developer mode）」（預設關閉，僅限本機設定）：
+「設定 → 開發者模式」頁的「擴充套件」群組中的「擴充套件開發者模式」（預設關閉，僅限本機設定；與同頁的 App 開發者模式是各自獨立的開關）：
 
 - 載入**未簽章**的開發儲存庫，來源只能是這台裝置（`127.0.0.1`、`localhost`、`::1`）或使用者輸入的私有區網 IPv4
   位址（`10/8`、`172.16/12`、`192.168/16`；只接受數字位址，**不接受主機名稱**，最多 8 個）。
@@ -502,7 +503,7 @@ Repository 清單、書庫 binding 與 Plugin package 是不同資料。重新�
 ### 歷史紀錄：Android 內容相容性修正（2026-09-11）
 
 > 以下是內建 reviewed catalog 時期對特定來源的修正紀錄，只對當時 catalog 內的 exact artifact 有意義，
-> 不構成第三方套件的規則，也不表示這些來源在任何意義上是「官方」。
+> 不構成第三方套件的規則，也不表示這些來源享有任何特權。
 
 - 嗶咔 1.0.12 的已審核 content origins 增加 storage1.picacomic.com、storage-b.picacomic.com 與實際 redirect 目的地 img.picacomic.com；API、瀏覽器驗證及 credential origins 不變。
 - MyComic 增加 biccam.com；動漫屋／漫畫人補已觀察的 cdndm5 精確圖片 shard；包子漫畫增加 s2.bzcdn.net。這些均僅屬內容網路範圍。

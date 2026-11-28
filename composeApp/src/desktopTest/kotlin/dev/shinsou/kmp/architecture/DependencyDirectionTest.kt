@@ -216,7 +216,7 @@ class DependencyDirectionTest {
             module("feature-library", 4, "backup", "download", "tracking", "statistics", "update")
             // C1 (0007): the design system, then the feature UI modules (which never use each other),
             // then the shell, which wires them.
-            module("ui-core", 5, "ui.core", "ui.theme", "ui.components", "ui.i18n", "ui.markdown")
+            module("ui-core", 5, "ui.core", "ui.theme", "ui.components", "ui.i18n", "ui.markdown", "ui.work")
             module("ui-reader", 6, "ui.reader")
             module("ui-translation", 6, "ui.translation")
             module("ui-sync", 6, "ui.sync")

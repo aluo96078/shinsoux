@@ -164,6 +164,7 @@ class ExtensionPublicationStateTest {
         override val epubRenderRequests get() = error("unused")
         override val epubSemanticDocuments get() = error("unused")
         override val imageRenderPages get() = error("unused")
+        override val textImages get() = error("unused")
         override fun publicationContentKinds(publicationKeys: Set<PublicationKey>): Map<PublicationKey, Set<ContentKind>> = emptyMap()
         override suspend fun cleanupRevokedDerivedData(scope: ReadingScope, access: ContentAccessRequest) = error("unused")
     }

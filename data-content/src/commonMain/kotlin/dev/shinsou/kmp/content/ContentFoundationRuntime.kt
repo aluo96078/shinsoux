@@ -6,7 +6,10 @@ import app.cash.sqldelight.db.SqlDriver
 import app.cash.sqldelight.SuspendingTransacterImpl
 import dev.shinsou.kmp.annotation.SqlDriverContentAnnotationStore
 import dev.shinsou.kmp.content.access.ContentOperationGate
+import dev.shinsou.kmp.domain.model.Acquisition
 import dev.shinsou.kmp.domain.model.Publication
+import dev.shinsou.kmp.domain.model.PublicationUnit
+import dev.shinsou.kmp.domain.model.UnitKey
 import dev.shinsou.kmp.domain.model.PublicationKey
 import dev.shinsou.kmp.rights.InMemoryRightsAuthority
 import dev.shinsou.kmp.rights.RightsGrant
@@ -18,6 +21,8 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import dev.shinsou.kmp.content.blob.ContentBlobStore
+import dev.shinsou.kmp.content.blob.IMPORT_SCRATCH_DIRECTORY_NAME
+import dev.shinsou.kmp.content.blob.ImportScratchDirectory
 import dev.shinsou.kmp.content.blob.RecoveryBoundary
 import dev.shinsou.kmp.content.blob.SqlDriverContentBlobStore
 import dev.shinsou.kmp.content.portable.ContentPortableAuxiliaryState
@@ -55,6 +60,51 @@ public interface PublicationStore {
 
     /** [findOutline] for every publication. */
     public fun allOutlines(): List<Publication> = all()
+
+    /**
+     * The publications one of whose acquisitions carries [evidence] ([Acquisition.sourceEvidence]), each whole, in key order. The durable store looks
+     * them up in an index and reads only these; the default reads every outline.
+     */
+    public fun findBySourceEvidence(evidence: String): List<Publication> =
+        allOutlines().filter { title -> title.acquisitions.any { it.sourceEvidence == evidence } }.sortedBy { it.key.value }.mapNotNull { find(it.key) }
+
+    /**
+     * One unit with all its manifests, and the publication's outline, without decoding the other
+     * units of the publication (a split local text has thousands). Null when the publication, or
+     * the unit in it, does not exist. Implementations may return the full graph as the outline.
+     */
+    public fun findUnit(unitKey: UnitKey): PublicationUnitRead? =
+        find(unitKey.publicationKey)?.let(unitKey::readFrom)
+
+    /**
+     * The unit [unitKey] of a publication whose [outline] the caller holds already, with all its
+     * manifests, from the unit's own row: neither the publication's outline row nor its other
+     * units are read, which is what a pass over every unit of a book of thousands of chapters needs
+     * (each [findUnit] decodes the outline again). Null when the unit has no row.
+     */
+    public fun readUnit(outline: Publication, unitKey: UnitKey): PublicationUnit? =
+        find(outline.key)?.let(unitKey::readFrom)?.unit
+}
+
+/**
+ * [PublicationStore.findUnit]: [unit] holds its manifests; [outline] is the publication as
+ * [PublicationStore.findOutline] reads it (structure without manifests, never to be written back as
+ * the publication) and [acquisition] the one of [outline] that owns [unit], likewise body-free.
+ */
+public class PublicationUnitRead(
+    public val outline: Publication,
+    public val acquisition: Acquisition,
+    public val unit: PublicationUnit,
+)
+
+/** [PublicationUnitRead] of this unit out of a publication graph that holds it. */
+internal fun UnitKey.readFrom(publication: Publication): PublicationUnitRead? {
+    publication.acquisitions.forEach { acquisition ->
+        acquisition.units.firstOrNull { it.key == this }?.let { unit ->
+            return PublicationUnitRead(publication, acquisition, unit)
+        }
+    }
+    return null
 }
 
 /** Durable full-grant read side paired with acquisition grant references. */
@@ -105,6 +155,13 @@ public class ContentFoundationRuntime(
         driver = driver,
         blobDirectoryPath = contentBlobDirectoryPath,
     )
+    /**
+     * Where an import keeps its on-disk working files, inside the blob directory but apart from the
+     * blobs ([ImportScratchDirectory]); null without a blob directory.
+     */
+    public val importScratch: ImportScratchDirectory? = contentBlobDirectoryPath?.let { path ->
+        ImportScratchDirectory("${path.trimEnd('/', '\\')}/$IMPORT_SCRATCH_DIRECTORY_NAME")
+    }
     public val aliases: SqlDriverPortableAliasResolver = SqlDriverPortableAliasResolver(driver)
     /** Annotation rows share this platform-owned driver and SQLite transaction authority. */
     public val annotations: SqlDriverContentAnnotationStore = SqlDriverContentAnnotationStore(driver)
@@ -191,6 +248,10 @@ public class ContentFoundationRuntime(
         override fun all(): List<Publication> = sqlTransactions.allPublicationsDirect()
         override fun findOutline(key: PublicationKey): Publication? = sqlTransactions.findPublicationOutlineDirect(key)
         override fun allOutlines(): List<Publication> = sqlTransactions.allPublicationOutlinesDirect()
+        override fun findBySourceEvidence(evidence: String): List<Publication> = sqlTransactions.findPublicationsBySourceEvidenceDirect(evidence)
+        override fun findUnit(unitKey: UnitKey): PublicationUnitRead? = sqlTransactions.findPublicationUnitDirect(unitKey)
+        override fun readUnit(outline: Publication, unitKey: UnitKey): PublicationUnit? =
+            sqlTransactions.readPublicationUnitDirect(outline, unitKey)
     }
 
     public val rightsGrants: RightsGrantStore = object : RightsGrantStore {
@@ -281,7 +342,8 @@ public class ContentFoundationRuntime(
     }
 
     /** Focused transaction-contract seam; production callers never set a failure point. */
-    internal fun injectTransactionFailureForTesting(point: ContentTransactionFailurePoint?) {
+    internal fun injectTransactionFailureForTesting(point: ContentTransactionFailurePoint?, outOfMemory: Boolean = false) {
+        sqlTransactions.failureInjectionOutOfMemory = outOfMemory
         sqlTransactions.failureInjection = point
     }
 
@@ -308,6 +370,35 @@ public class ContentFoundationRuntime(
             removedCount = blobStore.sweepRecovery(plan),
         )
     }
+
+    /**
+     * The bytes of blobs nothing refers to and no import holds: what an import that did not finish (cancelled, killed, crashed) left, and
+     * what a removed book left until the background recovery takes it (docs/architecture/0011 section 3.8, stage S8). Importing the
+     * same file again takes the first kind over instead of writing it again; [discardInterruptedImports] gives them up.
+     */
+    public fun interruptedImportBytes(nowEpochMillis: Long): Long =
+        blobStore.planRecovery(immediateRecovery(nowEpochMillis)).discoveredOrphans.sumOf { orphan -> orphan.reference.byteSize }
+
+    /**
+     * Removes [interruptedImportBytes] now instead of after the days the background recovery waits. What a running import has written
+     * (a pending receipt), what a book refers to and what a reader has open are never touched ([ContentBlobStore.planRecovery]). Returns
+     * the bytes freed. The first plan only records the orphans it finds; the second can sweep them, so both are made.
+     */
+    public fun discardInterruptedImports(nowEpochMillis: Long): Long {
+        var freed = 0L
+        repeat(2) {
+            val plan = blobStore.planRecovery(immediateRecovery(nowEpochMillis))
+            val bytes = plan.candidates.sumOf { candidate -> candidate.reference.byteSize }
+            if (blobStore.sweepRecovery(plan) > 0) freed += bytes
+        }
+        return freed
+    }
+
+    private fun immediateRecovery(nowEpochMillis: Long) = RecoveryBoundary(
+        safetyCutoffGeneration = blobStore.currentGeneration,
+        nowEpochMillis = nowEpochMillis,
+        minimumAgeMillis = 0L,
+    )
 
     /**
      * Enclosing transaction for host-coordinated backup restore. Every nested content, annotation,

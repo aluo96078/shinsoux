@@ -5,7 +5,13 @@ package dev.shinsou.kmp.plugin.manager
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.plugin.v2.ExtensionImplementationApi
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeoutOrNull
 import dev.shinsou.kmp.plugin.model.ExtensionDescriptor
 import dev.shinsou.kmp.plugin.model.ExtensionRepository
 import dev.shinsou.kmp.plugin.model.ExtensionState
@@ -20,12 +26,17 @@ import dev.shinsou.kmp.plugin.model.resolveEntryContentType
 import dev.shinsou.kmp.plugin.model.withInstalledFallback
 import dev.shinsou.kmp.plugin.repository.RepositoryIndex
 import dev.shinsou.kmp.plugin.repository.RepositoryIndexSnapshot
-import dev.shinsou.kmp.plugin.trust.OFFICIAL_SHINSOU_REPOSITORY_BASE_URL
 import dev.shinsou.kmp.plugin.trust.PluginVerifier
 import dev.shinsou.kmp.plugin.trust.RepositoryTrustException
 
 private fun Throwable.isUntrustedRepository(): Boolean =
     generateSequence(this) { it.cause }.any { it is RepositoryTrustException.UntrustedRepository }
+
+/** The repository's index did not arrive within its refresh deadline. */
+internal class RepositoryRefreshTimeoutException(baseUrl: String, timeoutMillis: Long) :
+    Exception("Repository $baseUrl did not respond within ${timeoutMillis / 1000}s")
+
+internal const val DEFAULT_REFRESH_CONCURRENCY: Int = 4
 
 /** Repository index refresh and the install keys (D6) a repository's packages get on this device. */
 internal class PluginRepositoryRefresher(
@@ -37,8 +48,21 @@ internal class PluginRepositoryRefresher(
     private val executionTierGate = deps.executionTierGate
     private val developerRepository = deps.developerRepository
 
+    /**
+     * Fetches every repository's index with bounded concurrency ([maxConcurrency]) and folds the
+     * outcomes together in the order of [repositories]. Each repository first runs [beforeFetch]
+     * (publisher documents, which carry their own per-document deadlines), then its index fetch with
+     * its own [perRepositoryTimeoutMillis]: a stalled repository becomes a
+     * [RepositoryRefreshTimeoutException] failure of that repository alone, the others are unaffected.
+     * Turning an index into rows is part of the same repository's outcome: an index that parses but
+     * cannot be listed (an asset path this client refuses) fails that repository alone too.
+     * Only the fetches run concurrently; the shared result state is built sequentially.
+     */
     internal suspend fun refreshWithAdmissions(
         repositories: List<ExtensionRepository>,
+        perRepositoryTimeoutMillis: Long? = null,
+        maxConcurrency: Int = DEFAULT_REFRESH_CONCURRENCY,
+        beforeFetch: suspend (ExtensionRepository) -> Unit = {},
     ): PluginManager.RepositoryRefreshResult {
         // A repository refresh changes the metadata/admission snapshot from which host actions
         // are selected. Revoke before and after the fetch so neither an old grant nor one issued
@@ -52,26 +76,32 @@ internal class PluginRepositoryRefresher(
 
         val snapshots = linkedMapOf<String, RepositoryIndexSnapshot>()
         val needingTrust = linkedSetOf<String>()
-        repositories.forEach { repository ->
-            val snapshot = try {
-                repositoryClient.fetchIndexSnapshot(repository.baseUrl)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Throwable) {
+        val failures = linkedMapOf<String, Throwable>()
+        val permits = Semaphore(maxConcurrency.coerceAtLeast(1))
+        val outcomes = coroutineScope {
+            repositories.map { repository ->
+                async { permits.withPermit { fetchOutcome(repository, perRepositoryTimeoutMillis, beforeFetch) } }
+            }.awaitAll()
+        }
+        repositories.zip(outcomes).forEach { (repository, fetchedOutcome) ->
+            val outcome = fetchedOutcome.listed(repository, installed)
+            when (outcome) {
                 // Only a developer-mode server can be plain HTTP: one that is stopped, or refused
                 // because the mode is off, must not fail every other repository's refresh.
-                if (repository.baseUrl.trim().startsWith("http://", ignoreCase = true)) return@forEach
-                // A repository that switched to signed publishing waits for the user to trust its
-                // publisher; installed packages keep running, and the others still refresh.
-                if (error.isUntrustedRepository()) {
-                    needingTrust += repository.baseUrl
-                    return@forEach
+                is FetchOutcome.Failed -> when {
+                    repository.baseUrl.trim().startsWith("http://", ignoreCase = true) -> Unit
+                    // A repository that switched to signed publishing waits for the user to trust its
+                    // publisher; installed packages keep running, and the others still refresh.
+                    outcome.error.isUntrustedRepository() -> needingTrust += repository.baseUrl
+                    // Any other failure (a 404, a bad index, a timeout) is that repository's alone: the
+                    // others still refresh and their results are used. The caller decides how to surface it.
+                    else -> failures[repository.baseUrl] = outcome.error
                 }
-                throw error
+                is FetchOutcome.Fetched -> {
+                    snapshots[repository.baseUrl] = outcome.snapshot
+                    result.putAll(outcome.descriptors)
+                }
             }
-            snapshots[repository.baseUrl] = snapshot
-            val installKeyOf = installKeyResolver(repository)
-            addIndexDescriptors(snapshot.index, repository, installKeyOf, installed, result)
         }
         // Only a repository that answered replaces what it was last known to publish: a list
         // that could not be fetched says nothing about what was withdrawn.
@@ -81,13 +111,62 @@ internal class PluginRepositoryRefresher(
         return PluginManager.RepositoryRefreshResult(result.values.sortedWith(
             compareBy<ExtensionDescriptor> { it.state == ExtensionState.AVAILABLE }
                 .thenBy { it.name.lowercase() },
-        ), snapshots.toMap(), needingTrust)
+        ), snapshots.toMap(), needingTrust, failures.toMap())
         } finally {
             state.packageMutationMutex.withLock { state.invalidateWebChallengeGrants() }
         }
     }
 
-    private fun installedDescriptor(stored: StoredPlugin): ExtensionDescriptor {
+    private sealed interface FetchOutcome {
+        class Fetched(
+            val snapshot: RepositoryIndexSnapshot,
+            val descriptors: Map<String, ExtensionDescriptor> = emptyMap(),
+        ) : FetchOutcome
+        class Failed(val error: Throwable) : FetchOutcome
+    }
+
+    /**
+     * The rows a fetched index lists, built apart from the shared result so that an index this
+     * client cannot list (an asset path it refuses) is a failure of [repository] alone.
+     */
+    private suspend fun FetchOutcome.listed(
+        repository: ExtensionRepository,
+        installed: Map<String, StoredPlugin>,
+    ): FetchOutcome = when (this) {
+        is FetchOutcome.Failed -> this
+        is FetchOutcome.Fetched -> try {
+            val installKeyOf = installKeyResolver(repository)
+            val descriptors = linkedMapOf<String, ExtensionDescriptor>()
+            addIndexDescriptors(snapshot.index, repository, installKeyOf, installed, descriptors)
+            FetchOutcome.Fetched(snapshot, descriptors)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Throwable) {
+            FetchOutcome.Failed(error)
+        }
+    }
+
+    /** One repository's fetch; never throws except for cancellation of the caller. */
+    private suspend fun fetchOutcome(
+        repository: ExtensionRepository,
+        timeoutMillis: Long?,
+        beforeFetch: suspend (ExtensionRepository) -> Unit,
+    ): FetchOutcome = try {
+        // Publisher documents keep their own per-document deadlines, so a stalled rotation can
+        // neither skip the withdrawals and key revocation after it nor use up the index deadline.
+        beforeFetch(repository)
+        val fetch: suspend () -> RepositoryIndexSnapshot = { repositoryClient.fetchIndexSnapshot(repository.baseUrl) }
+        // withTimeoutOrNull only swallows its own timeout, so an outer cancellation still propagates.
+        val snapshot = if (timeoutMillis == null) fetch() else withTimeoutOrNull(timeoutMillis) { fetch() }
+        if (snapshot != null) FetchOutcome.Fetched(snapshot)
+        else FetchOutcome.Failed(RepositoryRefreshTimeoutException(repository.baseUrl, timeoutMillis ?: 0L))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Throwable) {
+        FetchOutcome.Failed(error)
+    }
+
+    internal fun installedDescriptor(stored: StoredPlugin): ExtensionDescriptor {
         val manifest = stored.manifest
         return ExtensionDescriptor(
             id = manifest.id,
@@ -183,11 +262,6 @@ internal class PluginRepositoryRefresher(
      * The install key a [repository]'s package ids get on this device (D6); null for an id that
      * cannot be installed, and for every id of a repository URL this client refuses. Refresh, the
      * UI lookup and install all derive keys here, so they always agree.
-     *
-     * The original community repository URL keeps bare keys even once it is signed (ADR-0002 S8):
-     * its existing library rows are keyed by them. That is no wider than before: only one publisher
-     * key can sign that URL (a different key is refused as a substitution), and every other
-     * publisher's package is always scoped, so nothing else can take the bare ids.
      */
     internal suspend fun installKeyResolver(repository: ExtensionRepository): (String) -> String? {
         val canonical = runCatchingCancellable { repositoryClient.canonicalBaseUrl(repository.baseUrl) }.getOrNull() ?: return { null }
@@ -196,8 +270,7 @@ internal class PluginRepositoryRefresher(
         if (publisherId == null && developerRepository(canonical)) {
             return { packageId -> runCatching { PluginInstallKeys.developerInstallKey(packageId) }.getOrNull() }
         }
-        val legacyCommunity = canonical == repositoryClient.canonicalBaseUrl(OFFICIAL_SHINSOU_REPOSITORY_BASE_URL)
-        return { packageId -> runCatching { PluginInstallKeys.installKey(packageId, publisherId, legacyCommunity) }.getOrNull() }
+        return { packageId -> runCatching { PluginInstallKeys.installKey(packageId, publisherId) }.getOrNull() }
     }
 
     /** The install key [entry] of [repository] has, or would have, on this device. */

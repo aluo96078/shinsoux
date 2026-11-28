@@ -463,11 +463,19 @@ private class DesktopEpubBrowserState(
     }
 
     private fun performReaderTap(horizontalFraction: Double, verticalFraction: Double) {
-        if (closed.get() || !documentState.canSampleViewport) return
-        val browser = engine ?: return
+        if (closed.get()) return
+        val browser = engine
+        val handled = browser != null && documentState.canSampleViewport &&
+            tapOnPage(browser, horizontalFraction, verticalFraction)
+        // The page cannot be asked (not committed, not configured, script failed): the middle
+        // zone still toggles the chrome, so the toolbar and its close button stay reachable.
+        if (!handled) epubBrowserFallbackTapAction(horizontalFraction)?.let(onReaderTap)
+    }
+
+    /** Asks the page what the tap at the given place of the view does; false when it could not answer. */
+    private fun tapOnPage(browser: WebEngine, horizontalFraction: Double, verticalFraction: Double): Boolean {
         val request = documentState.activeRequest
-        if (!ensureReaderConfiguration(browser, request)) return
-        executeReaderAction(
+        return ensureReaderConfiguration(browser, request) && executeReaderAction(
             browser = browser,
             request = request,
             script = epubBrowserTapScript(
@@ -498,31 +506,37 @@ private class DesktopEpubBrowserState(
         )
     }
 
+    /** Runs [script] on the page; false when the page did not answer (the document changed, or the script failed). */
     private fun executeReaderAction(
         browser: WebEngine,
         request: EpubRenderRequest,
         script: String,
-    ) {
-        if (closed.get() || !documentState.canSampleViewport || documentState.activeRequest !== request) return
-        val json = runCatching { browser.executeScript(script) as? String }
-            .onFailure { Log.warn("Epub", it) { "Running an EPUB reader action failed" } }
-            .getOrNull()
+    ): Boolean {
+        val current = !closed.get() && documentState.canSampleViewport && documentState.activeRequest === request
+        val json = if (current) {
+            runCatching { browser.executeScript(script) as? String }
+                .onFailure { Log.warn("Epub", it) { "Running an EPUB reader action failed" } }
+                .getOrNull()
+        } else {
+            null
+        }
         val result = json?.let(::decodeEpubBrowserActionResult)
-        if (result == null) {
-            onError("The desktop EPUB reader action could not be completed.")
-            return
-        }
-        result.boundaryAction()?.let(onReaderTap)
-        if (result.outcome == EpubBrowserActionOutcome.MOVED) {
-            Platform.runLater {
-                emitViewport(
-                    browser = browser,
-                    sampledRequest = request,
-                    script = epubBrowserViewportScript(request),
-                    force = true,
-                )
+        if (result != null) {
+            result.boundaryAction()?.let(onReaderTap)
+            if (result.outcome == EpubBrowserActionOutcome.MOVED) {
+                Platform.runLater {
+                    emitViewport(
+                        browser = browser,
+                        sampledRequest = request,
+                        script = epubBrowserViewportScript(request),
+                        force = true,
+                    )
+                }
             }
+        } else if (current) {
+            onError("The desktop EPUB reader action could not be completed.")
         }
+        return result != null
     }
 
     private fun ensureReaderConfiguration(browser: WebEngine, request: EpubRenderRequest): Boolean =

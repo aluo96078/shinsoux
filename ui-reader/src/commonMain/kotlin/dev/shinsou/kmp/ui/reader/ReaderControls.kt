@@ -34,6 +34,7 @@ import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Toc
 import androidx.compose.material.icons.outlined.Translate
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.SwapVert
@@ -51,22 +52,28 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.key
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.shinsou.kmp.domain.model.Chapter
 import dev.shinsou.kmp.domain.model.Manga
 import dev.shinsou.kmp.domain.model.ReaderSettings
+import dev.shinsou.kmp.domain.model.NovelWritingModePreference
+import dev.shinsou.kmp.domain.model.ReaderFeatureFlags
 import dev.shinsou.kmp.domain.model.ReadingMode
 import dev.shinsou.kmp.ui.i18n.StringKey
 import dev.shinsou.kmp.ui.i18n.LocalShinsouStrings
@@ -87,6 +94,7 @@ private fun BoxScope.ReaderTopBar(
     onOpenWeb: (() -> Unit)?,
     onFavorite: () -> Unit,
     onChapterList: () -> Unit,
+    onTableOfContents: (() -> Unit)?,
     onSettings: () -> Unit,
     onTranslation: (() -> Unit)?,
     onTranslationToggle: (() -> Unit)?,
@@ -148,6 +156,11 @@ private fun BoxScope.ReaderTopBar(
                     }
                 } else {
                     TranslationToggleButton(translationActive, onTranslationToggle, openTranslation)
+                }
+            }
+            onTableOfContents?.let { openTableOfContents ->
+                IconButton(onClick = openTableOfContents, modifier = Modifier.testTag("reader-toc-button")) {
+                    Icon(Icons.Outlined.Toc, strings.text(StringKey.TABLE_OF_CONTENTS), tint = Color.White)
                 }
             }
             IconButton(onClick = onChapterList) {
@@ -242,6 +255,8 @@ internal fun ReaderControls(
     showPageControls: Boolean,
     minimal: Boolean = false,
     novelToolbar: Boolean = false,
+    /** The progress of a text runs from right to left (vertical text). */
+    reversedProgress: Boolean = false,
     inLibrary: Boolean,
     hasPreviousChapter: Boolean,
     hasNextChapter: Boolean,
@@ -253,6 +268,8 @@ internal fun ReaderControls(
     onNextChapter: () -> Unit,
     onChapterList: () -> Unit,
     onSettings: () -> Unit,
+    /** Opens the document's table of contents; null hides the button. */
+    onTableOfContents: (() -> Unit)? = null,
     onTranslation: (() -> Unit)? = null,
     /** Turns the chapter's translation on or off; [onTranslation] then opens the panel on a long press. */
     onTranslationToggle: (() -> Unit)? = null,
@@ -264,7 +281,7 @@ internal fun ReaderControls(
     val sliderMax = (pageCount - 1).coerceAtLeast(1).toFloat()
     AnimatedVisibility(visible, enter = fadeIn(), exit = fadeOut()) {
         Box(Modifier.fillMaxSize()) {
-            ReaderTopBar(manga, chapter, minimal, inLibrary, onClose, onOpenWeb, onFavorite, onChapterList, onSettings,
+            ReaderTopBar(manga, chapter, minimal, inLibrary, onClose, onOpenWeb, onFavorite, onChapterList, onTableOfContents, onSettings,
                 onTranslation, onTranslationToggle, translationActive)
             if (showPageControls) ReaderPageBar(
                 page, pageCount, sliderMax, { sliderDragValue }, { sliderDragValue = it }, hasPreviousChapter, hasNextChapter,
@@ -279,6 +296,7 @@ internal fun ReaderControls(
                 onPreviousChapter = onPreviousChapter,
                 onNextChapter = onNextChapter,
                 modifier = Modifier.align(Alignment.BottomCenter),
+                reversedProgress = reversedProgress,
             )
         }
     }
@@ -430,6 +448,7 @@ internal fun NovelReaderProgressControls(
     onNextChapter: () -> Unit,
     modifier: Modifier = Modifier,
     interactionEnabled: Boolean = true,
+    reversedProgress: Boolean = false,
 ) {
     val safePageCount = pageCount.coerceAtLeast(1)
     val safePage = page.coerceIn(0, safePageCount - 1)
@@ -452,9 +471,12 @@ internal fun NovelReaderProgressControls(
             .readerNavigationBarsPadding()
             .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
     ) {
-        NovelProgressSliderRow(
-            safePage, safePageCount, sliderEnabled, { sliderDragValue }, { sliderDragValue = it }, sliderInteractionSource, onPageChange,
-        )
+        // Vertical text is read from right to left: so does its progress, as a slider laid out right to left does.
+        CompositionLocalProvider(LocalLayoutDirection provides if (reversedProgress) LayoutDirection.Rtl else LocalLayoutDirection.current) {
+            NovelProgressSliderRow(
+                safePage, safePageCount, sliderEnabled, { sliderDragValue }, { sliderDragValue = it }, sliderInteractionSource, onPageChange,
+            )
+        }
         NovelChapterNavRow(
             safePage, safePageCount, interactionEnabled, hasPreviousChapter, hasNextChapter, onPreviousChapter, onNextChapter,
         )
@@ -536,6 +558,25 @@ internal fun ReaderSettingsSheet(
                     }
                     var readingWidth by remember(settings.novelMaxWidthDp) {
                         mutableFloatStateOf(settings.novelMaxWidthDp)
+                    }
+                    if (ReaderFeatureFlags.VERTICAL_TEXT_READING) {
+                        Text(strings.text(StringKey.READER_WRITING_MODE), style = MaterialTheme.typography.titleMedium)
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            listOf(
+                                NovelWritingModePreference.FOLLOW_BOOK to strings.text(StringKey.READER_WRITING_FOLLOW_BOOK),
+                                NovelWritingModePreference.HORIZONTAL to strings.text(StringKey.READER_WRITING_HORIZONTAL),
+                                NovelWritingModePreference.VERTICAL to strings.text(StringKey.READER_WRITING_VERTICAL),
+                            ).forEach { (preference, label) ->
+                                item(key = preference.name) {
+                                    FilterChip(
+                                        selected = settings.novelWritingMode == preference,
+                                        onClick = { onChange { current -> current.copy(novelWritingMode = preference) } },
+                                        label = { Text(label) },
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
                     }
                     Text(strings.text(StringKey.NOVEL_TYPOGRAPHY), style = MaterialTheme.typography.titleMedium)
                     Text(strings.text(StringKey.FONT_SIZE_X, fontSize.toInt()))

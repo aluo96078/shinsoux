@@ -30,6 +30,8 @@ internal class HolderEnvironment(
     val messages: AppMessages,
     /** Where content-store, plugin and network work runs: never the UI thread. */
     val workDispatcher: CoroutineDispatcher,
+    /** Where store actions run one at a time; shared with the host's own library writers when it has them. */
+    val storeDispatcher: CoroutineDispatcher = workDispatcher.limitedParallelism(1),
 )
 
 /**

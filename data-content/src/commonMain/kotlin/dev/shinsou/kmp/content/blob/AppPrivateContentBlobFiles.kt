@@ -9,6 +9,7 @@ import okio.Path
 import okio.Path.Companion.toPath
 import okio.buffer
 import dev.shinsou.kmp.domain.content.BlobRef
+import kotlin.time.Clock
 
 // R4-4 (docs/architecture/0006): moved out of SqlDriverContentBlobStore.kt without changing it.
 
@@ -26,6 +27,8 @@ internal data class ContentBlobCrashFilePage(
 internal class AppPrivateContentBlobFiles(
     rootPath: String,
     private val fileSystem: FileSystem = FileSystem.SYSTEM,
+    private val nowEpochMillis: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+    private val verified: VerifiedBlobFingerprints = VerifiedBlobFingerprints(),
 ) {
     private val root: Path = rootPath.toPath(normalize = true)
     private val objects: Path = root.resolve("objects")
@@ -105,6 +108,7 @@ internal class AppPrivateContentBlobFiles(
         ) {
             return false
         }
+        if (file.kind == ContentBlobCrashFileKind.OBJECT) verified.forget(file.opaqueName)
         fileSystem.delete(path, mustExist = false)
         return !fileSystem.exists(path)
     }
@@ -249,7 +253,7 @@ internal class AppPrivateContentBlobFiles(
         val opaqueName = canonicalOpaqueName(reference)
         val destination = objects.resolve(opaqueName)
         if (fileSystem.exists(destination)) {
-            if (!verify(reference, destination)) {
+            if (!verifyObject(reference, opaqueName, destination)) {
                 throw ContentBlobStoreException.CorruptBlob(reference.blobId)
             }
             return opaqueName
@@ -273,8 +277,9 @@ internal class AppPrivateContentBlobFiles(
             if (!verify(reference, temporary)) {
                 throw ContentBlobStoreException.CorruptBlob(reference.blobId)
             }
+            val written = fileSystem.metadataOrNull(temporary)
             fileSystem.atomicMove(temporary, destination)
-            if (!verify(reference, destination)) {
+            if (!acceptWrittenObject(reference, opaqueName, destination, written)) {
                 throw ContentBlobStoreException.CorruptBlob(reference.blobId)
             }
             return opaqueName
@@ -287,19 +292,99 @@ internal class AppPrivateContentBlobFiles(
     fun read(reference: BlobRef, opaqueName: String): ByteArray? {
         requireCanonicalOpaqueName(reference, opaqueName)
         val path = objects.resolve(opaqueName)
-        if (!fileSystem.exists(path) || !verify(reference, path)) return null
+        if (!fileSystem.exists(path) || !verifyObject(reference, opaqueName, path)) return null
         return fileSystem.read(path) { readByteArray() }
     }
 
     fun openRead(reference: BlobRef, opaqueName: String): DurableContentBlobReadHandle? {
         requireCanonicalOpaqueName(reference, opaqueName)
         val path = objects.resolve(opaqueName)
-        if (!verify(reference, path)) return null
+        if (!verifyObject(reference, opaqueName, path)) return null
         return FileReadHandle(fileSystem.source(path).buffer(), reference.byteSize)
+    }
+
+    /**
+     * The body opened once and verified through that very handle (size, then SHA-256), then read at any offset from it:
+     * a file replaced after the open is not what is read, and nothing is hashed again per read.
+     */
+    fun openRandomRead(reference: BlobRef, opaqueName: String): DurableContentBlobRandomHandle? {
+        requireCanonicalOpaqueName(reference, opaqueName)
+        val path = objects.resolve(opaqueName)
+        val before = fileSystem.metadataOrNull(path)
+        if (!isPlainFileOf(reference, before)) return null
+        val handle = fileSystem.openReadOnly(path)
+        var intact = false
+        try {
+            intact = handle.size() == reference.byteSize && handleDigest(handle) == reference.plaintextDigest
+        } finally {
+            if (!intact) handle.close()
+        }
+        // The lease always hashes through its own handle (never trusts the cache); a stable, old-enough file is then
+        // remembered so the commit-time checks of the same blob do not hash it again.
+        if (intact) rememberIfStable(reference, opaqueName, path, before) else verified.forget(opaqueName)
+        return if (intact) FileRandomHandle(handle, reference.byteSize) else null
+    }
+
+    /**
+     * A blob this process just wrote (its digest was computed while the bytes were written, and the file is the very
+     * one that was sealed: same size and modification time after the atomic move) is remembered as verified without
+     * reading it back. Any other state is verified in full.
+     */
+    private fun acceptWrittenObject(
+        reference: BlobRef,
+        opaqueName: String,
+        destination: Path,
+        written: okio.FileMetadata?,
+    ): Boolean {
+        val moved = fileSystem.metadataOrNull(destination)
+        val modified = written?.lastModifiedAtMillis
+        val sameFile = isPlainFileOf(reference, written) && isPlainFileOf(reference, moved) &&
+            moved?.lastModifiedAtMillis == modified
+        if (modified != null && sameFile) {
+            verified.record(opaqueName, reference.plaintextDigest, reference.byteSize, modified)
+            return true
+        }
+        return verifyObject(reference, opaqueName, destination)
+    }
+
+    private fun isPlainFileOf(reference: BlobRef, metadata: okio.FileMetadata?): Boolean =
+        metadata != null && metadata.isRegularFile && metadata.symlinkTarget == null && metadata.size == reference.byteSize
+
+    private fun handleDigest(handle: okio.FileHandle): String {
+        val hashing = HashingSource.sha256(handle.source(0L))
+        val scratch = Buffer()
+        return try {
+            while (hashing.read(scratch, VERIFY_CHUNK_BYTES) != -1L) scratch.clear()
+            hashing.hash.hex()
+        } finally {
+            hashing.close()
+        }
+    }
+
+    private class FileRandomHandle(
+        private val handle: okio.FileHandle,
+        override val byteSize: Long,
+    ) : DurableContentBlobRandomHandle {
+        override fun readAt(offset: Long, byteCount: Int): ByteArray {
+            requireRange(offset, byteCount, byteSize)
+            val output = ByteArray(byteCount)
+            var read = 0
+            while (read < byteCount) {
+                val count = handle.read(offset + read, output, read, byteCount - read)
+                if (count <= 0) throw ContentBlobStoreException.InvalidStage("Blob file ended before its declared size")
+                read += count
+            }
+            return output
+        }
+
+        override fun close() {
+            handle.close()
+        }
     }
 
     fun delete(reference: BlobRef, opaqueName: String) {
         requireCanonicalOpaqueName(reference, opaqueName)
+        verified.forget(opaqueName)
         fileSystem.delete(objects.resolve(opaqueName), mustExist = false)
     }
 
@@ -309,16 +394,46 @@ internal class AppPrivateContentBlobFiles(
         }
     }
 
+    /**
+     * Full verification of a published object. A file this process already hashed (or wrote and hashed on the way in)
+     * and whose size and modification time are unchanged is not hashed again; anything else is hashed in full.
+     */
     fun verify(reference: BlobRef, opaqueName: String): Boolean {
         requireCanonicalOpaqueName(reference, opaqueName)
-        return verify(reference, objects.resolve(opaqueName))
+        return verifyObject(reference, opaqueName, objects.resolve(opaqueName))
+    }
+
+    private fun verifyObject(reference: BlobRef, opaqueName: String, path: Path): Boolean {
+        val before = fileSystem.metadataOrNull(path)
+        val intact = isPlainFileOf(reference, before) &&
+            (
+                verified.isVerified(opaqueName, reference.plaintextDigest, reference.byteSize, before?.lastModifiedAtMillis) ||
+                    hashMatches(reference, path).also { matched -> if (matched) rememberIfStable(reference, opaqueName, path, before) }
+                )
+        if (!intact) verified.forget(opaqueName)
+        return intact
+    }
+
+    /**
+     * Remembers a blob that was just hashed only when the file did not change meanwhile and its modification time is old
+     * enough that a later same-size rewrite cannot carry the same timestamp (the "racy" window of a coarse clock).
+     */
+    private fun rememberIfStable(reference: BlobRef, opaqueName: String, path: Path, before: okio.FileMetadata?) {
+        val modified = before?.lastModifiedAtMillis ?: return
+        val after = fileSystem.metadataOrNull(path)
+        val unchanged = after != null && after.isRegularFile && after.symlinkTarget == null &&
+            after.size == before.size && after.lastModifiedAtMillis == modified
+        if (unchanged && nowEpochMillis() - modified >= RACY_WINDOW_MILLIS) {
+            verified.record(opaqueName, reference.plaintextDigest, reference.byteSize, modified)
+        }
     }
 
     private fun verify(reference: BlobRef, path: Path): Boolean {
-        val metadata = fileSystem.metadataOrNull(path) ?: return false
-        if (!metadata.isRegularFile || metadata.symlinkTarget != null || metadata.size != reference.byteSize) {
-            return false
-        }
+        val metadata = fileSystem.metadataOrNull(path)
+        return isPlainFileOf(reference, metadata) && hashMatches(reference, path)
+    }
+
+    private fun hashMatches(reference: BlobRef, path: Path): Boolean {
         val hashing = HashingSource.sha256(fileSystem.source(path))
         val scratch = Buffer()
         return try {
@@ -348,6 +463,7 @@ internal class AppPrivateContentBlobFiles(
             private set
         private var closed = false
         private var published = false
+        private var sealed: okio.FileMetadata? = null
 
         override fun append(chunk: ByteArray) {
             if (closed || isSealed || published) {
@@ -396,9 +512,13 @@ internal class AppPrivateContentBlobFiles(
             if (reference.mediaType != mediaType) {
                 throw ContentBlobStoreException.InvalidStage("Blob media type does not match its stage")
             }
-            if (!verify(reference, temporary)) {
+            // The digest above was computed over exactly the bytes written; only the file's size and identity are checked
+            // here (a full read-back is not repeated), and publish() requires the same identity after the move.
+            val sealedFile = fileSystem.metadataOrNull(temporary)
+            if (!isPlainFileOf(reference, sealedFile)) {
                 throw ContentBlobStoreException.CorruptBlob(reference.blobId)
             }
+            sealed = sealedFile
             isSealed = true
             return FilePending(this, reference)
         }
@@ -422,15 +542,15 @@ internal class AppPrivateContentBlobFiles(
             val opaqueName = canonicalOpaqueName(reference)
             val destination = objects.resolve(opaqueName)
             if (fileSystem.exists(destination)) {
-                if (!verify(reference, destination)) {
+                if (!verifyObject(reference, opaqueName, destination)) {
                     throw ContentBlobStoreException.CorruptBlob(reference.blobId)
                 }
                 fileSystem.delete(temporary, mustExist = false)
             } else {
                 fileSystem.atomicMove(temporary, destination)
-            }
-            if (!verify(reference, destination)) {
-                throw ContentBlobStoreException.CorruptBlob(reference.blobId)
+                if (!acceptWrittenObject(reference, opaqueName, destination, sealed)) {
+                    throw ContentBlobStoreException.CorruptBlob(reference.blobId)
+                }
             }
             published = true
             activeStageNames.remove(stagingName)
@@ -468,6 +588,8 @@ internal class AppPrivateContentBlobFiles(
 
     private companion object {
         const val VERIFY_CHUNK_BYTES: Long = 64L * 1024L
+        /** A file modified less than this long ago is not remembered as verified (coarse timestamps; see [verifyObject]). */
+        const val RACY_WINDOW_MILLIS: Long = 2_000L
     }
 }
 

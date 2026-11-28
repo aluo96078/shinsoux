@@ -24,6 +24,11 @@ import dev.shinsou.kmp.crypto.Sha256
 import dev.shinsou.kmp.rights.ContentOperation
 import dev.shinsou.kmp.rights.RightsGrant
 import dev.shinsou.kmp.rights.RightsScope
+import dev.shinsou.kmp.contract.LocalWorkPhase
+import dev.shinsou.kmp.contract.LocalWorkProgressSession
+import dev.shinsou.kmp.contract.LocalWorkUnit
+import dev.shinsou.kmp.contract.localWorkReporter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -61,6 +66,8 @@ public class PortableContentBackupV2RestoreCoordinator(
     ): PortableContentBackupV2RestoreResult = restoreMutex.withLock {
         val restoreContext = currentCoroutineContext()
         val ensureRestoreActive: () -> Unit = { restoreContext.ensureActive() }
+        val progress = LocalWorkProgressSession(restoreContext.localWorkReporter())
+        progress.phase(LocalWorkPhase.PREPARING)
         ensureRestoreActive()
         val decoded = BackupV2BinaryCodec.decodeInspected(
             CancellationCheckingBackupV2ArchiveSource(archiveSource, ensureRestoreActive),
@@ -85,13 +92,19 @@ public class PortableContentBackupV2RestoreCoordinator(
         val archiveDigest = inspection.envelope.manifestSha256
         // Body publication is durable but deliberately invisible to readers until the manifest
         // transaction consumes the receipts.
-        val published = publishBodiesForRetry(
-            archive = archive,
-            inspection = inspection,
-            plans = bodyPlans,
-            cancellationCheckpoint = ensureRestoreActive,
-        )
-        ensureRestoreActive()
+        progress.phase(LocalWorkPhase.RESTORING_BACKUP, LocalWorkUnit.BYTES, bodyPlans.sumOf { it.descriptor.byteSize })
+        val published = try {
+            publishBodiesForRetry(
+                archive = archive,
+                inspection = inspection,
+                plans = bodyPlans,
+                cancellationCheckpoint = ensureRestoreActive,
+                progress = progress,
+            )
+        } catch (cancelled: CancellationException) {
+            discardStaged(archiveDigest)
+            throw cancelled
+        }
         val restoredPublications = state.publications.withLocalBodyAvailability(
             published.receipts.mapTo(hashSetOf()) { it.reference.blobId },
         )
@@ -111,6 +124,15 @@ public class PortableContentBackupV2RestoreCoordinator(
             semantics = ContentCommitSemantics.REPLACE_PORTABLE_GRAPH,
             )
         }
+        // The last point to stop: the user is told it is, and a cancel asked for before it stops the restore here.
+        try {
+            ensureRestoreActive()
+            if (!progress.pointOfNoReturn()) throw CancellationException("The restore was cancelled before its commit")
+        } catch (cancelled: CancellationException) {
+            discardStaged(archiveDigest)
+            throw cancelled
+        }
+        progress.phase(LocalWorkPhase.FINISHING)
         // From here on the restore is not cancellable: the durable commit, the snapshot that pairs
         // with it and the runtime rights must not be split by a cancellation (P1, Codex review).
         withContext(NonCancellable) { commitRestore(state, published.receipts, batchWith, provisionalGrants) }
@@ -183,11 +205,21 @@ public class PortableContentBackupV2RestoreCoordinator(
      * Cache entries are recorded one body at a time so a platform storage failure partway through
      * a multi-body archive can also resume without duplicating the receipts already obtained.
      */
+    /**
+     * A restore the user cancelled before its commit leaves nothing: the bodies it published (not yet attached to any title) are given up and
+     * removed, and the receipts the retry cache held for them go, so a later restore starts clean. A failure keeps them, for its retry.
+     */
+    private fun discardStaged(archiveDigest: String) {
+        val receipts = stagedReceiptsByArchive.remove(archiveDigest)?.values?.toList().orEmpty()
+        if (receipts.isNotEmpty()) foundation.blobStore.discardPendingReceipts(receipts)
+    }
+
     private fun publishBodiesForRetry(
         archive: BackupV2Archive,
         inspection: BackupV2Inspection,
         plans: List<BackupV2BodyPublishPlan>,
         cancellationCheckpoint: () -> Unit,
+        progress: LocalWorkProgressSession = LocalWorkProgressSession.None,
     ): BackupV2PublishedBodies {
         val archiveDigest = inspection.envelope.manifestSha256
         val staged = stagedReceiptsByArchive.getOrPut(archiveDigest) { mutableMapOf() }
@@ -195,8 +227,10 @@ public class PortableContentBackupV2RestoreCoordinator(
         // the same body (an EPUB's blobs have fixed ids) can have consumed it with its own commit.
         val pending = foundation.blobStore.pendingReceipts().toSet()
         staged.values.removeAll { it !in pending }
+        var doneBytes = 0L
         val receipts = plans.map { plan ->
             cancellationCheckpoint()
+            doneBytes += plan.descriptor.byteSize
             staged[plan.descriptor.path] ?: run {
                 val reference = requireNotNull(plan.descriptor.blob)
                 executeAuthorized(plan.authorizations) {
@@ -219,7 +253,7 @@ public class PortableContentBackupV2RestoreCoordinator(
                     staged[plan.descriptor.path] = receipt
                     cancellationCheckpoint()
                 }
-            }
+            }.also { progress.advance(doneBytes) }
         }
         return BackupV2PublishedBodies(
             inspection = inspection,
@@ -291,6 +325,11 @@ public class PortableContentBackupV2RestoreCoordinator(
                 }
             }
         }.associateBy(ManifestAttachment::attachmentKey)
+        // Indexed once: a book of thousands of chapters has thousands of attachments and body entries,
+        // and a scan of every descriptor for each of them made this step quadratic.
+        val bodyDescriptorsByPath = inspection.envelope.manifest.entries
+            .filter { it.kind == BackupV2EntryKind.CONTENT_BLOB }
+            .associateBy(BackupV2EntryDescriptor::path)
         val authorizationsByPath = LinkedHashMap<String, MutableList<PendingContentBodyStoreRequest>>()
         inspection.envelope.manifest.attachments.forEach { record ->
             val attachment = record.attachment
@@ -317,9 +356,8 @@ public class PortableContentBackupV2RestoreCoordinator(
                 contentRevision = attachment.contentRevision,
             )
             record.blobEntryPaths.forEach { path ->
-                val descriptor = inspection.envelope.manifest.entries.singleOrNull {
-                    it.path == path && it.kind == BackupV2EntryKind.CONTENT_BLOB
-                } ?: error("Backup body attachment refers to an absent body descriptor")
+                val descriptor = bodyDescriptorsByPath[path]
+                    ?: error("Backup body attachment refers to an absent body descriptor")
                 authorizationsByPath.getOrPut(path, ::ArrayList) += PendingContentBodyStoreRequest(
                     grant = grant,
                     scope = scope,

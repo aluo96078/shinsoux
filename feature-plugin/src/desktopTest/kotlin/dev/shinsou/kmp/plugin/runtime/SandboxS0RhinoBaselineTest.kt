@@ -28,16 +28,16 @@ import dev.shinsou.kmp.plugin.storage.InMemoryPluginKeyValueStore
 import dev.shinsou.kmp.plugin.storage.KeyValuePluginStorage
 
 /**
- * ADR-0002 S0 baseline: runs official extensions on the current Rhino runtime against the HTTP
+ * ADR-0002 S0 baseline: runs the plugin corpus extensions on the current Rhino runtime against the HTTP
  * fixtures recorded by `spikes/sandbox-s0/bench/record.py`, with the same hook chain as
  * `plugin_bench.c` (popular -> details -> chapters -> last chapter's pages).
  *
  * Opt-in only: `SHINSOU_SANDBOX_BENCH=<spikes/sandbox-s0/build/bench/fixtures>` and
- * `SHINSOU_SANDBOX_BENCH_PLUGINS=<shinsou_plugin/plugins>`.
+ * `SHINSOU_SANDBOX_BENCH_PLUGINS=<plugin corpus checkout>/plugins`.
  */
 class SandboxS0RhinoBaselineTest {
     @Test
-    fun measureOfficialExtensionsOnRhino() {
+    fun measureCorpusExtensionsOnRhino() {
         val fixtures = System.getenv("SHINSOU_SANDBOX_BENCH")?.let(Path::of) ?: return
         val plugins = System.getenv("SHINSOU_SANDBOX_BENCH_PLUGINS")?.let(Path::of) ?: return
         val runs = System.getenv("SHINSOU_SANDBOX_BENCH_RUNS")?.toIntOrNull() ?: 5

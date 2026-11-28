@@ -17,9 +17,9 @@ private const val PORTABLE_REPOSITORY_MIGRATION_KEY: String =
 
 private const val DISMISSED_SUGGESTIONS_KEY: String =
     "plugin.repositories.dismissed-suggestions.v1"
-private const val LEGACY_BUNDLED_REPOSITORY_URL: String =
+private const val FORMER_BUNDLED_SEED_URL: String =
     "https://raw.githubusercontent.com/aluo96078/shinsou_plugin/master"
-private const val LEGACY_BUNDLED_REPOSITORY_REMOVAL_KEY: String =
+private const val FORMER_BUNDLED_SEED_REMOVAL_KEY: String =
     "plugin.repositories.remove-bundled-seed.v1"
 
 /** The configured repositories: portable-snapshot mirroring, account suggestions and device-local package lists. */
@@ -63,23 +63,23 @@ internal class PluginBrowseRepositories(
                 }
                 keyValueStore.putString(PORTABLE_REPOSITORY_MIGRATION_KEY, "true")
             }
-            removeLegacyBundledRepository(portable)
+            removeFormerBundledSeed(portable)
             mirrorPortableRepositoriesToKeyValue(portable)
         }
     }
 
     /**
-     * Versions before the repository became user-configured silently seeded this URL. Remove that
-     * one-time seed from upgraded portable snapshots; repositories added by the user afterwards are
-     * not touched because the migration marker is persisted.
+     * Older versions silently seeded one repository that no longer exists. Remove that automatic
+     * seed once (guarded by a persisted flag); a repository the user adds later, including a
+     * differently spelled URL of the same project, is never touched.
      */
-    private suspend fun removeLegacyBundledRepository(portable: ShinsouRepository) {
-        if (keyValueStore.getString(LEGACY_BUNDLED_REPOSITORY_REMOVAL_KEY) == "true") return
-        val bundledUrl = normalizeRepositoryInput(LEGACY_BUNDLED_REPOSITORY_URL)
-        if (portable.currentSnapshot.extensionRepositories.any { it.baseUrl == bundledUrl }) {
-            portable.deleteExtensionRepository(bundledUrl)
+    private suspend fun removeFormerBundledSeed(portable: ShinsouRepository) {
+        if (keyValueStore.getString(FORMER_BUNDLED_SEED_REMOVAL_KEY) == "true") return
+        val seedUrl = normalizeRepositoryInput(FORMER_BUNDLED_SEED_URL)
+        if (portable.currentSnapshot.extensionRepositories.any { it.baseUrl == seedUrl }) {
+            portable.deleteExtensionRepository(seedUrl)
         }
-        keyValueStore.putString(LEGACY_BUNDLED_REPOSITORY_REMOVAL_KEY, "true")
+        keyValueStore.putString(FORMER_BUNDLED_SEED_REMOVAL_KEY, "true")
     }
 
     internal suspend fun saveRepository(repository: ExtensionRepository) {

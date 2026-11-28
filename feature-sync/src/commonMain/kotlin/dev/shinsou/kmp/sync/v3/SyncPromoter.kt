@@ -221,7 +221,7 @@ internal class SyncPromoter(
             "title" to JsonPrimitive(manga.title.trim().ifEmpty { "Untitled" }.truncated(SyncIdentityResolver.MAX_TITLE_CHARS)),
             "author" to (author?.let { JsonPrimitive(it.truncated(SyncIdentityResolver.MAX_TITLE_CHARS)) } ?: JsonNull),
             "contentKind" to JsonPrimitive(identity.contentKindOf(manga, SyncedWork.Local(key.removePrefix("local:")))),
-        )
+        ) + listOfNotNull(identity.localSourceOf(key.removePrefix("local:"))?.let { SyncLocalSource.FIELD to it })
         val fields = LinkedHashMap(record.state.fields)
         var changed = false
         for ((name, value) in extras) {

@@ -12,6 +12,8 @@ import dev.shinsou.kmp.content.access.ContentOperationGate
 import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.data.withoutPortableSecrets
 import dev.shinsou.kmp.domain.model.Publication
+import dev.shinsou.kmp.domain.model.PublicationKey
+import dev.shinsou.kmp.domain.model.UnitKey
 import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.crypto.Sha256
 import dev.shinsou.kmp.rights.ContentOperation
@@ -28,6 +30,12 @@ import okio.blackholeSink
 public const val SHINSOU_CONTENT_BACKUP_FORMAT: String = "dev.shinsou.kmp.content-archive"
 public const val SHINSOU_CONTENT_BACKUP_FORMAT_VERSION: Int = 2
 
+/**
+ * The format of a backup in parts (docs/architecture/0011 section 6.2): written when the library holds a manifest kept in a metadata
+ * blob, or is more than one state file, one manifest file or 100,000 entries of format 2 hold. Every other backup is format 2, as before.
+ */
+public const val SHINSOU_CONTENT_BACKUP_SEGMENTED_FORMAT_VERSION: Int = 3
+
 /** Body-free portable authority stored separately from optional archive blob entries. */
 @Serializable
 public data class BackupV2PortableState(
@@ -43,7 +51,8 @@ public data class BackupV2PortableState(
     init { validate() }
 
     public fun validate(): BackupV2PortableState {
-        require(schemaVersion == SHINSOU_CONTENT_BACKUP_FORMAT_VERSION) {
+        // 3: the state of a backup of format 3 (docs/architecture/0011 section 6.2), whose manifests are in parts of their own.
+        require(schemaVersion == SHINSOU_CONTENT_BACKUP_FORMAT_VERSION || schemaVersion == SHINSOU_CONTENT_BACKUP_SEGMENTED_FORMAT_VERSION) {
             "Unsupported content-backup state version $schemaVersion"
         }
         legacySnapshot.validate()
@@ -65,9 +74,10 @@ public data class BackupV2PortableState(
         require(rightsGrants.map { it.grantId }.distinct().size == rightsGrants.size) {
             "Backup rights grants must have unique ids"
         }
+        val publicationsByKey = publications.associateBy { it.key }
         rightsGrants.forEach { grant ->
             grant.validate()
-            val publication = publications.singleOrNull { it.key == grant.scope.publicationId }
+            val publication = publicationsByKey[grant.scope.publicationId]
             require(publication?.acquisitions?.any { it.id == grant.scope.acquisitionId } == true) {
                 "Backup rights grant refers to an absent acquisition"
             }
@@ -104,7 +114,7 @@ public data class BackupV2EntryDescriptor(
         when (kind) {
             BackupV2EntryKind.PORTABLE_STATE -> {
                 require(blob == null) { "Portable-state entry cannot claim a content blob" }
-                require(path == PORTABLE_STATE_PATH) { "Portable-state entry path is not canonical" }
+                require(path == PORTABLE_STATE_PATH || path == PORTABLE_STATE_V3_PATH) { "Portable-state entry path is not canonical" }
             }
             BackupV2EntryKind.CONTENT_BLOB -> {
                 val reference = requireNotNull(blob) { "Content entry requires a blob reference" }
@@ -168,14 +178,16 @@ public data class BackupV2ArchiveManifest(
 
     public fun validate(): BackupV2ArchiveManifest {
         require(format == SHINSOU_CONTENT_BACKUP_FORMAT) { "Not a Shinsou X content backup" }
-        require(formatVersion == SHINSOU_CONTENT_BACKUP_FORMAT_VERSION) {
+        // 3: a backup in parts (docs/architecture/0011 section 6.2), as it is put together again when it is read; on disk it has a manifest of its own.
+        require(formatVersion == SHINSOU_CONTENT_BACKUP_FORMAT_VERSION || formatVersion == SHINSOU_CONTENT_BACKUP_SEGMENTED_FORMAT_VERSION) {
             "Unsupported content backup version $formatVersion"
         }
         require(createdAtEpochMillis >= 0) { "Backup creation time must be non-negative" }
         require(appVersion.length <= 1_024 && appVersion.none(Char::isISOControl)) {
             "Backup app version is invalid"
         }
-        require(entries.isNotEmpty() && entries.size <= MAX_ARCHIVE_ENTRIES) {
+        val maximumEntries = if (formatVersion == SHINSOU_CONTENT_BACKUP_FORMAT_VERSION) MAX_ARCHIVE_ENTRIES else MAX_SEGMENTED_ARCHIVE_ENTRIES
+        require(entries.isNotEmpty() && entries.size <= maximumEntries) {
             "Backup entry count is invalid"
         }
         entries.forEach(BackupV2EntryDescriptor::validate)
@@ -287,7 +299,7 @@ public data class BackupV2CreatePolicy(
     val maximumArchiveBytes: Long = DEFAULT_MAX_ARCHIVE_BYTES,
 ) {
     init {
-        require(maximumArchiveBytes in 1..Int.MAX_VALUE.toLong()) {
+        require(maximumArchiveBytes in 1..MAX_SUPPORTED_ARCHIVE_BYTES) {
             "Backup archive byte limit is invalid"
         }
     }
@@ -366,7 +378,7 @@ internal interface BackupV2ArchiveEntryReader {
     fun close()
 }
 
-private class MemoryBackupV2ArchiveEntry(
+internal class MemoryBackupV2ArchiveEntry(
     private val bytes: ByteArray,
 ) : BackupV2ArchiveEntry {
     override val byteSize: Long get() = bytes.size.toLong()
@@ -415,7 +427,7 @@ private class SlicedBackupV2ArchiveEntry(
     }
 }
 
-private fun BackupV2ArchiveEntry.readFully(): ByteArray {
+internal fun BackupV2ArchiveEntry.readFully(): ByteArray {
     if (byteSize > Int.MAX_VALUE) throw BackupFormatException("Backup entry is too large")
     val output = ByteArray(byteSize.toInt())
     var offset = 0
@@ -465,7 +477,8 @@ public object BackupV2ManifestCodec {
     }
 
     public fun decode(bytes: ByteArray): BackupV2ManifestEnvelope {
-        require(bytes.size <= MAX_MANIFEST_BYTES) { "Backup manifest is too large" }
+        // A reportable format error, checked before the bytes are copied into the parser's buffer.
+        if (bytes.size > MAX_MANIFEST_BYTES) throw BackupFormatException("Backup manifest is too large")
         return try {
             BackupV2Json.decodeFromUtf8(BackupV2ManifestEnvelope.serializer(), bytes).validate()
         } catch (error: IllegalArgumentException) {
@@ -492,6 +505,36 @@ public object PortableContentBackupV2Service {
             "Backup candidates must have unique attachment keys"
         }
         val sanitizedState = sanitizedPortableState(state, candidates, operationGate)
+        // A library of manifests kept in metadata blobs, or of acquisitions with source evidence, is written in parts (format 3), which an app of before
+        // refuses by its container.
+        if (sanitizedState.hasExternalMetadata() || sanitizedState.hasSourceEvidence()) {
+            return PortableContentBackupV3.create(sanitizedState, candidates, blobStore, operationGate, createdAtEpochMillis, appVersion, policy)
+        }
+        return try {
+            createWhole(sanitizedState, candidates, blobStore, operationGate, createdAtEpochMillis, appVersion, policy)
+        } catch (tooLarge: IllegalArgumentException) {
+            // More than one file of format 2 holds (its state, its manifest, or its entries): in parts.
+            if (tooLarge.message !in WHOLE_FORMAT_LIMITS) throw tooLarge
+            PortableContentBackupV3.create(sanitizedState, candidates, blobStore, operationGate, createdAtEpochMillis, appVersion, policy)
+        }
+    }
+
+    private val WHOLE_FORMAT_LIMITS = setOf(
+        "Portable backup metadata exceeds the archive limit",
+        "Backup manifest is too large",
+        "Backup entry count is invalid",
+    )
+
+    @Suppress("LongParameterList") // [create]'s, for the format of before.
+    private fun createWhole(
+        sanitizedState: BackupV2PortableState,
+        candidates: List<BackupV2AttachmentCandidate>,
+        blobStore: ContentBlobStore,
+        operationGate: ContentOperationGate,
+        createdAtEpochMillis: Long,
+        appVersion: String,
+        policy: BackupV2CreatePolicy,
+    ): BackupV2CreateResult {
         val stateBytes = BackupV2Json.encodeToUtf8(
             BackupV2PortableState.serializer(),
             sanitizedState,
@@ -518,7 +561,7 @@ public object PortableContentBackupV2Service {
         return BackupV2CreateResult(BackupV2Archive.fromOwnedEntries(assembly.archiveEntries), envelope)
     }
 
-    private fun sanitizedPortableState(
+    internal fun sanitizedPortableState(
         state: BackupV2PortableState,
         candidates: List<BackupV2AttachmentCandidate>,
         operationGate: ContentOperationGate,
@@ -534,16 +577,23 @@ public object PortableContentBackupV2Service {
                 migrations = state.auxiliary.migrations.sortedBy { it.migrationKey },
             ),
         ).validate()
+        // Indexed once: a library of split books has tens of thousands of candidates, and every
+        // annotation looks for the ones of its own unit.
+        val candidatesByUnit = candidates.groupBy { candidate ->
+            val owner = candidate.attachment.owner
+            Triple(owner.publicationKey, owner.acquisitionId, owner.unitKey)
+        }
+        val publicationsByKey = sortedState.publications.associateBy { it.key }
         return sortedState.copy(
             annotations = sortedState.annotations.filter { annotation ->
-                annotationExportRequests(annotation, sortedState, candidates).any { access ->
+                annotationExportRequests(annotation, publicationsByKey, candidatesByUnit).any { access ->
                     operationGate.decide(access, ContentOperation.EXPORT) == RightsDecision.ALLOW
                 }
             },
         ).validate()
     }
 
-    private fun requireCandidatesMatchState(
+    internal fun requireCandidatesMatchState(
         sanitizedState: BackupV2PortableState,
         candidates: List<BackupV2AttachmentCandidate>,
     ) {
@@ -573,18 +623,19 @@ public object PortableContentBackupV2Service {
     )
 
     /** Mutable archive contents accumulated while the creation candidates are processed in key order. */
-    private class ArchiveAssembly(
+    internal class ArchiveAssembly(
         private val blobStore: ContentBlobStore,
         private val operationGate: ContentOperationGate,
         private val policy: BackupV2CreatePolicy,
         stateBytes: ByteArray,
+        statePath: String = PORTABLE_STATE_PATH,
     ) {
         val archiveEntries = linkedMapOf<String, BackupV2ArchiveEntry>(
-            PORTABLE_STATE_PATH to MemoryBackupV2ArchiveEntry(stateBytes),
+            statePath to MemoryBackupV2ArchiveEntry(stateBytes),
         )
         val descriptors = linkedMapOf(
-            PORTABLE_STATE_PATH to BackupV2EntryDescriptor(
-                path = PORTABLE_STATE_PATH,
+            statePath to BackupV2EntryDescriptor(
+                path = statePath,
                 kind = BackupV2EntryKind.PORTABLE_STATE,
                 byteSize = stateBytes.size.toLong(),
                 sha256 = Sha256.hex(stateBytes),
@@ -671,7 +722,8 @@ public object PortableContentBackupV2Service {
         archive: BackupV2Archive,
         maximumArchiveBytes: Long = DEFAULT_MAX_ARCHIVE_BYTES,
     ): BackupV2Inspection {
-        require(maximumArchiveBytes in 1..Int.MAX_VALUE.toLong()) { "Backup archive limit is invalid" }
+        require(maximumArchiveBytes in 1..MAX_SUPPORTED_ARCHIVE_BYTES) { "Backup archive limit is invalid" }
+        if (PortableContentBackupV3.isSegmented(archive)) return PortableContentBackupV3.inspect(archive, maximumArchiveBytes)
         val manifestEntry = archive.entry(MANIFEST_PATH)
             ?: throw BackupFormatException("Content backup manifest is missing")
         if (manifestEntry.byteSize > MAX_MANIFEST_BYTES) throw BackupFormatException("Backup manifest is too large")
@@ -756,7 +808,7 @@ public object PortableContentBackupV2Service {
         }
     }
 
-    private fun verifyArchiveEntry(
+    internal fun verifyArchiveEntry(
         entry: BackupV2ArchiveEntry,
         expectedSize: Long,
         expectedSha256: String,
@@ -838,25 +890,17 @@ public object PortableContentBackupV2Service {
      */
     private fun annotationExportRequests(
         annotation: ContentAnnotation,
-        state: BackupV2PortableState,
-        candidates: List<BackupV2AttachmentCandidate>,
+        publicationsByKey: Map<PublicationKey, Publication>,
+        candidatesByUnit: Map<Triple<PublicationKey, String, UnitKey>, List<BackupV2AttachmentCandidate>>,
     ): List<ContentAccessRequest> {
         val scope = annotation.scope
         val textCharacters = annotation.exportTextCharacters()
-        val exact = candidates.asSequence()
-            .filter { candidate ->
-                val owner = candidate.attachment.owner
-                owner.publicationKey == scope.publicationId &&
-                    owner.acquisitionId == scope.acquisitionId &&
-                    owner.unitKey == scope.unitId &&
-                    candidate.attachment.contentRevision == scope.contentRevision
-            }
+        val exact = candidatesByUnit[Triple(scope.publicationId, scope.acquisitionId, scope.unitId)].orEmpty()
+            .filter { candidate -> candidate.attachment.contentRevision == scope.contentRevision }
             .map { candidate -> candidate.access.withTextCharacters(textCharacters) }
-            .toList()
         if (exact.isNotEmpty()) return exact
 
-        val acquisition = state.publications
-            .firstOrNull { it.key == scope.publicationId }
+        val acquisition = publicationsByKey[scope.publicationId]
             ?.acquisitions
             ?.firstOrNull { it.id == scope.acquisitionId }
             ?: return emptyList()
@@ -931,7 +975,7 @@ public object BackupV2BinaryCodec {
         val expectedSize = encodedSizeOf(ordered, maximumArchiveBytes)
         val writer = BackupSinkWriter(sink, maximumArchiveBytes)
         writer.bytes(BINARY_MAGIC)
-        writer.int(BINARY_CONTAINER_VERSION)
+        writer.int(if (ordered.any { it.first == PortableContentBackupV3.MANIFEST_PATH }) SEGMENTED_BINARY_CONTAINER_VERSION else BINARY_CONTAINER_VERSION)
         writer.int(ordered.size)
         ordered.forEach { (path, entry) ->
             val pathBytes = path.encodeToByteArray()
@@ -989,18 +1033,20 @@ public object BackupV2BinaryCodec {
         source: BackupV2ArchiveSource,
         maximumArchiveBytes: Long = DEFAULT_MAX_ARCHIVE_BYTES,
     ): InspectedBackupV2Archive {
-        if (maximumArchiveBytes !in 1..Int.MAX_VALUE.toLong() || source.byteSize > maximumArchiveBytes) {
+        if (maximumArchiveBytes !in 1..MAX_SUPPORTED_ARCHIVE_BYTES || source.byteSize > maximumArchiveBytes) {
             throw BackupFormatException("Content backup is too large")
         }
         val reader = BackupSourceReader(source)
         if (!reader.bytes(BINARY_MAGIC.size).contentEquals(BINARY_MAGIC)) {
             throw BackupFormatException("Content backup magic is invalid")
         }
-        if (reader.int() != BINARY_CONTAINER_VERSION) {
+        val container = reader.int()
+        if (container != BINARY_CONTAINER_VERSION && container != SEGMENTED_BINARY_CONTAINER_VERSION) {
             throw BackupFormatException("Content backup container version is unsupported")
         }
         val count = reader.int()
-        if (count !in 1..MAX_ARCHIVE_ENTRIES) throw BackupFormatException("Content backup entry count is invalid")
+        val maximumEntries = if (container == BINARY_CONTAINER_VERSION) MAX_ARCHIVE_ENTRIES else MAX_SEGMENTED_ARCHIVE_ENTRIES
+        if (count !in 1..maximumEntries) throw BackupFormatException("Content backup entry count is invalid")
         val entries = LinkedHashMap<String, BackupV2ArchiveEntry>()
         repeat(count) {
             val pathSize = reader.int()
@@ -1026,7 +1072,7 @@ public object BackupV2BinaryCodec {
 
     private fun ordered(archive: BackupV2Archive): List<Pair<String, BackupV2ArchiveEntry>> =
         archive.orderedEntries().sortedWith(
-            compareBy<Pair<String, BackupV2ArchiveEntry>> { if (it.first == MANIFEST_PATH) 0 else 1 }
+            compareBy<Pair<String, BackupV2ArchiveEntry>> { if (it.first == MANIFEST_PATH || it.first == PortableContentBackupV3.MANIFEST_PATH) 0 else 1 }
                 .thenBy { it.first },
         )
 
@@ -1112,7 +1158,7 @@ private fun BackupV2ArchiveSource.readExact(offset: Long, byteCount: Int): ByteA
     return bytes
 }
 
-private fun blobPath(reference: BlobRef): String = "blobs/${reference.blobId}.bin"
+internal fun blobPath(reference: BlobRef): String = "blobs/${reference.blobId}.bin"
 
 private fun requireArchivePath(value: String) {
     require(value.isNotBlank() && value.length <= MAX_ARCHIVE_PATH_BYTES) { "Backup path is invalid" }
@@ -1121,7 +1167,7 @@ private fun requireArchivePath(value: String) {
         value.none { it.isISOControl() }) { "Backup path is unsafe" }
 }
 
-private fun checkedAdd(left: Long, right: Long): Long {
+internal fun checkedAdd(left: Long, right: Long): Long {
     if (right < 0 || left > Long.MAX_VALUE - right) throw BackupFormatException("Backup size overflow")
     return left + right
 }
@@ -1161,7 +1207,7 @@ private fun ContentAnnotation.exportTextCharacters(): Long {
     return values.sumOf { it.length.toLong() }
 }
 
-private val BackupV2Json = Json {
+internal val BackupV2Json = Json {
     encodeDefaults = true
     explicitNulls = true
     ignoreUnknownKeys = false
@@ -1170,12 +1216,46 @@ private val BackupV2Json = Json {
 
 private const val MANIFEST_PATH = "manifest.json"
 private const val PORTABLE_STATE_PATH = "metadata/portable-state-v2.json"
-private const val MAX_MANIFEST_BYTES = 8 * 1024 * 1024
-private const val MAX_PORTABLE_STATE_BYTES = 64 * 1024 * 1024
+internal const val MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+internal const val MAX_PORTABLE_STATE_BYTES = 64 * 1024 * 1024
 private const val MAX_ARCHIVE_ENTRIES = 100_000
 private const val MAX_ARCHIVE_PATH_BYTES = 4_096
 private const val BACKUP_STREAM_CHUNK_BYTES = 64 * 1024
 private const val BINARY_CONTAINER_VERSION = 1
+
+/** The container of a backup of format 3 ([PortableContentBackupV3]): an app that reads only 1 refuses it by this version. */
+private const val SEGMENTED_BINARY_CONTAINER_VERSION = 2
 private val BINARY_MAGIC = "SHINSOU2".encodeToByteArray()
 private val SHA256_HEX = Regex("[0-9a-f]{64}")
 public const val DEFAULT_MAX_ARCHIVE_BYTES: Long = 512L * 1024 * 1024
+
+/** The most a backup read from a file or written to one may be (an archive of one ByteArray is still at most 2 GiB). */
+public const val MAX_SUPPORTED_ARCHIVE_BYTES: Long = 1L shl 40
+
+/** A book whose text a backup left out, and how large that text is. */
+public data class BackupBookWithoutText(val title: String, val bytes: Long)
+
+/** The reasons a body is not in an archive that the user can do something about: import the original file again. */
+private val BODY_LEFT_OUT = setOf(BackupV2OmissionReason.ARCHIVE_LIMIT, BackupV2OmissionReason.BLOB_MISSING, BackupV2OmissionReason.BLOB_CORRUPT)
+
+/** The books of this archive whose text is left out, with the size of it, the largest first. */
+public fun BackupV2Inspection.booksWithoutText(): List<BackupBookWithoutText> {
+    val omitted = envelope.manifest.omittedAttachments.filter { it.reason in BODY_LEFT_OUT }.mapTo(hashSetOf()) { it.attachmentKey }
+    if (omitted.isEmpty()) return emptyList()
+    return portableState.publications.mapNotNull { publication ->
+        var bytes = 0L
+        var any = false
+        publication.acquisitions.forEach { acquisition ->
+            acquisition.units.forEach { unit ->
+                val owner = ContentManifestOwner(publication.key, acquisition.id, unit.key)
+                unit.manifestRevisions.forEach { manifest ->
+                    if ("${owner.scopeKey}/${manifest.manifestId}/${manifest.contentRevision}" in omitted) {
+                        any = true
+                        bytes += manifest.referencedBlobs.sumOf { it.byteSize }
+                    }
+                }
+            }
+        }
+        if (any) BackupBookWithoutText(publication.title, bytes) else null
+    }.sortedByDescending(BackupBookWithoutText::bytes)
+}

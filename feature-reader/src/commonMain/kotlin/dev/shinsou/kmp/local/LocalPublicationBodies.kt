@@ -12,6 +12,7 @@ import dev.shinsou.kmp.content.transaction.ContentPublicationMutation
 import dev.shinsou.kmp.content.transaction.ContentRightsGrantMutation
 import dev.shinsou.kmp.content.transaction.LegacyOutboxDraft
 import dev.shinsou.kmp.domain.content.BlobRef
+import dev.shinsou.kmp.crypto.Sha256
 import dev.shinsou.kmp.domain.content.ContentManifest
 import dev.shinsou.kmp.domain.model.Acquisition
 import dev.shinsou.kmp.domain.model.AcquisitionAvailability
@@ -27,10 +28,20 @@ import kotlin.uuid.Uuid
  */
 internal class PreparedBodyCopies(
     private val foundation: ContentFoundationRuntime,
-    /** The restored manifest the copies were made for, whole: its id alone can be restored again with other content. */
-    val manifest: ContentManifest,
+    /**
+     * The restored manifests the copies were made for (one per restored unit), whole: an id alone
+     * can be restored again with other content.
+     */
+    val manifests: List<ContentManifest>,
     val receipts: List<BlobPublishReceipt>,
 ) {
+    /** The copies of the one unit a single-unit title has. */
+    constructor(foundation: ContentFoundationRuntime, manifest: ContentManifest, receipts: List<BlobPublishReceipt>) :
+        this(foundation, listOf(manifest), receipts)
+
+    /** The restored manifest of a single-unit title. */
+    val manifest: ContentManifest get() = manifests.single()
+
     private var done = false
 
     /** Whether every receipt is still pending: none was consumed or given up meanwhile. */
@@ -112,12 +123,27 @@ internal class LocalPublicationBodies(private val foundation: ContentFoundationR
         grant: RightsGrant,
         prepared: PreparedBodyCopies? = null,
         blobSyncJobs: (Publication) -> List<ContentBlobSyncJobMutation>,
+    ): Boolean = restoreAll(listOf(bodyless), listOf(staged), grant, prepared, blobSyncJobs)
+
+    /**
+     * [restore] for several units of one title (a split text) in one commit: [bodyless] are units of
+     * the same publication and acquisition, [staged] the manifests of the import of the same file.
+     * Each restored blob is matched with a staged one by what its bytes are (digest, size, media
+     * type), so the units need not be matched with the staged ones by id.
+     */
+    fun restoreAll(
+        bodyless: List<BodylessUnit>,
+        staged: List<ContentManifest>,
+        grant: RightsGrant,
+        prepared: PreparedBodyCopies? = null,
+        blobSyncJobs: (Publication) -> List<ContentBlobSyncJobMutation>,
     ): Boolean {
-        val usable = prepared?.takeIf { it.manifest == bodyless.unit.latestManifest && it.stillPending() }
+        require(bodyless.isNotEmpty()) { "There is no unit to give a body" }
+        val usable = prepared?.takeIf { it.manifests == bodyless.map { unit -> unit.unit.latestManifest } && it.stillPending() }
         if (usable == null) prepared?.release()
         val copies = usable ?: prepareCopies(bodyless, staged)
         try {
-            return commitRestored(bodyless, checkNotNull(bodyless.unit.latestManifest), grant, copies.receipts, blobSyncJobs)
+            return commitRestored(bodyless, grant, copies.receipts, blobSyncJobs)
                 .also { copies.consumed() }
         } finally {
             // Whatever ended it (cancellation too, which goes on): a receipt left pending would
@@ -132,13 +158,17 @@ internal class LocalPublicationBodies(private val foundation: ContentFoundationR
      * Streams whole bodies, so it is done before the repository lock where it can be. Throws when
      * the staged file is not the restored title's, and gives up what it published when it fails.
      */
-    fun prepareCopies(bodyless: BodylessUnit, staged: ContentManifest): PreparedBodyCopies {
-        val manifest = bodyless.unit.latestManifest
-        val stagedBlobs = staged.referencedBlobs.associateBy { it.contentIdentity() }
+    fun prepareCopies(bodyless: BodylessUnit, staged: ContentManifest): PreparedBodyCopies =
+        prepareCopies(listOf(bodyless), listOf(staged))
+
+    /** [prepareCopies] for several units of one title: every blob of each, from the staged manifests of the same file. */
+    fun prepareCopies(bodyless: List<BodylessUnit>, staged: List<ContentManifest>): PreparedBodyCopies {
+        val manifests = bodyless.map { it.unit.latestManifest }
+        val stagedBlobs = staged.flatMap(ContentManifest::referencedBlobs).associateBy { it.contentIdentity() }
         // Matched before anything is published: a file that is not this title's leaves nothing behind.
-        val sources = manifest?.referencedBlobs.orEmpty().distinctBy(BlobRef::blobId)
+        val sources = manifests.flatMap { manifest -> manifest?.referencedBlobs.orEmpty() }.distinctBy(BlobRef::blobId)
             .map { blob -> blob to stagedBlobs[blob.contentIdentity()] }
-        check(manifest != null && sources.none { (_, source) -> source == null }) {
+        check(manifests.none { it == null } && sources.none { (_, source) -> source == null }) {
             "The library has this title from a backup without its content, and this file does not match it"
         }
         val receipts = ArrayList<BlobPublishReceipt>()
@@ -148,28 +178,28 @@ internal class LocalPublicationBodies(private val foundation: ContentFoundationR
                 // Another operation (a backup restore) can publish the blob meanwhile: it is claimed then.
                 receipts += foundation.blobStore.claimOrPublish(blob) { republish(checkNotNull(source), blob) }
             }
-            return PreparedBodyCopies(foundation, manifest, receipts).also { prepared = true }
+            return PreparedBodyCopies(foundation, manifests.filterNotNull(), receipts).also { prepared = true }
         } finally {
             if (!prepared) foundation.blobStore.releasePendingReceipts(receipts)
         }
     }
 
-    /** The commit of [restore]: the manifest attached again and the acquisition available. */
+    /** The commit of [restoreAll]: the manifests attached again and the acquisition available. */
     @OptIn(ExperimentalUuidApi::class)
     private fun commitRestored(
-        bodyless: BodylessUnit,
-        manifest: ContentManifest,
+        bodyless: List<BodylessUnit>,
         grant: RightsGrant,
         receipts: List<BlobPublishReceipt>,
         blobSyncJobs: (Publication) -> List<ContentBlobSyncJobMutation>,
     ): Boolean {
-        val ownReference = bodyless.acquisition.rightsGrantRef
+        val first = bodyless.first()
+        val ownReference = first.acquisition.rightsGrantRef
         // The title refers to the import's grant unless the restore gave it another of its own.
         val usesGrant = ownReference == null || ownReference == grant.grantId
         val grantCommitted = usesGrant && foundation.rightsGrants.find(grant.grantId) == null
-        val publication = bodyless.publication.copy(
-            acquisitions = bodyless.publication.acquisitions.map { acquisition ->
-                if (acquisition.id != bodyless.acquisition.id) {
+        val publication = first.publication.copy(
+            acquisitions = first.publication.acquisitions.map { acquisition ->
+                if (acquisition.id != first.acquisition.id) {
                     acquisition
                 } else {
                     acquisition.copy(
@@ -179,12 +209,17 @@ internal class LocalPublicationBodies(private val foundation: ContentFoundationR
                 }
             },
         )
-        val owner = ContentManifestOwner(publication.key, bodyless.acquisition.id, bodyless.unit.key)
+        val attachments = bodyless.map { restored ->
+            ManifestAttachment(
+                ContentManifestOwner(publication.key, restored.acquisition.id, restored.unit.key),
+                checkNotNull(restored.unit.latestManifest),
+            )
+        }
         foundation.transactions.commit(
             ContentCommitBatch<LegacyOutboxDraft>(
-                commitId = "local-import-body:${manifest.manifestId}:${Uuid.random()}",
+                commitId = "local-import-body:${attachments.first().manifest.manifestId}:${Uuid.random()}",
                 receipts = receipts,
-                attachments = listOf(ManifestAttachment(owner, manifest)),
+                attachments = attachments,
                 publications = listOf(ContentPublicationMutation(publication)),
                 // The restore brought the title's grant with it; one it did not bring is the import's.
                 rightsGrants = listOfNotNull(grant.takeIf { grantCommitted }).map(::ContentRightsGrantMutation),
@@ -211,4 +246,40 @@ internal class LocalPublicationBodies(private val foundation: ContentFoundationR
             reader?.close()
         }
     }
+
+    fun queueExistingBodySync(publication: Publication) {
+        val jobs = bodySyncJobs(publication)
+        require(jobs.isNotEmpty()) { "The local publication has no rights-allowed body to synchronize" }
+        val fingerprint = Sha256.hex(jobs.joinToString("|") { it.jobId }.encodeToByteArray())
+        foundation.transactions.commit(
+            ContentCommitBatch<LegacyOutboxDraft>(
+                commitId = "local-body-sync-opt-in:$fingerprint",
+                blobSyncJobs = jobs,
+            ),
+        )
+    }
+
+    fun bodySyncJobs(publication: Publication): List<ContentBlobSyncJobMutation> =
+        publication.acquisitions.flatMap { acquisition ->
+            val grantReference = requireNotNull(acquisition.rightsGrantRef) {
+                "Local body sync requires an admitted rights grant"
+            }
+            acquisition.units.flatMap { unit ->
+                unit.manifestRevisions.flatMap { manifest ->
+                    val owner = ContentManifestOwner(publication.key, acquisition.id, unit.key)
+                    manifest.referencedBlobs.map { blob ->
+                        ContentBlobSyncJobMutation(
+                            jobId = "local-body-sync:${Sha256.hex(
+                                "${manifest.manifestId}|${blob.blobId}".encodeToByteArray(),
+                            )}",
+                            blob = blob,
+                            owner = owner,
+                            manifestId = manifest.manifestId,
+                            contentRevision = manifest.contentRevision,
+                            grantReference = grantReference,
+                        )
+                    }
+                }
+            }
+        }.distinctBy(ContentBlobSyncJobMutation::jobId)
 }

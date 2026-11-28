@@ -25,6 +25,7 @@ import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
 import kotlin.coroutines.resume
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import dev.shinsou.kmp.ui.reader.ReaderProgressObservationClock
@@ -90,6 +91,21 @@ internal class ShinsouAppState(
         messages = messages,
         observationClock = progressClock,
     )
+    init {
+        appServices.localLibraryMaintenance?.let { maintenance ->
+            // A title open in the reader is not converted to chapters: its position would be written to the old title.
+            maintenance.setOpenTitles { reader.state.value.session?.mangaId?.let(::setOf).orEmpty() }
+            environment.scope.launch {
+                maintenance.convertedTitles.collect { count ->
+                    if (count > 0) {
+                        maintenance.acknowledgeConvertedTitles()
+                        messages.show(StringKey.CONVERTED_X_TEXTS_TO_CHAPTERS, count)
+                    }
+                }
+            }
+        }
+    }
+
     val lock = AppLockController(
         lockedAtStart = start.appLocked,
         authenticationAvailable = appServices.securityCapabilities.appLock.available,

@@ -149,7 +149,7 @@ internal class PluginExtensionManagement(
             check(presentation != null && presentation.key.fingerprint == prompt.keyFingerprint) {
                 "The repository's key changed; inspect it again before trusting it"
             }
-            // No publisher is official; one that says so is not trusted.
+            // No repository or publisher carries a special mark; a name that claims one is not trusted.
             PluginNamePolicy.requireNotMisleading(presentation.name)
             // A link's fingerprint binds the trust whatever the dialog sent: it cannot be cleared
             // back to trust-on-first-use, and a different typed value is refused.
@@ -197,6 +197,9 @@ internal class PluginExtensionManagement(
         repositoryStore.select(selected)
 
         shared.repositorySnapshots = shared.repositorySnapshots.filterKeys { !belongsToRemovedRepository(it) }
+        shared.repositoryErrors = shared.repositoryErrors.filterKeys { !belongsToRemovedRepository(it) }
+        shared.repositoriesNeedingTrust = shared.repositoriesNeedingTrust.filterTo(hashSetOf()) { !belongsToRemovedRepository(it) }
+        shared.repositoriesWithChangedKey = shared.repositoriesWithChangedKey.filterTo(hashSetOf()) { !belongsToRemovedRepository(it) }
         manager.retainRepositoryPackages(remaining.map { it.baseUrl })
         val removedGenericIds = shared.descriptors.values.filter {
             it.repositoryBaseUrl?.let(::belongsToRemovedRepository) == true && it.state == ExtensionState.AVAILABLE
@@ -444,17 +447,28 @@ internal class PluginExtensionManagement(
         // The displayed index when there is one; otherwise this repository's own fetch (the user
         // may have another repository selected), once per pass.
         val displayed = shared.repositorySnapshots[repository.baseUrl]
-        val snapshot = displayed ?: fetched.getOrPut(repository.baseUrl) { indexSnapshotFetcher(repository) }
+        val snapshot = displayed ?: fetched.getOrPut(repository.baseUrl) { freshIndexOf(repository) }
         val installed = try {
             installFrom(repository, snapshot, pkg)
         } catch (stale: RepositoryTrustException.UnauthenticatedArtifact) {
             // An index this pass fetched earlier was replaced by a later fetch of the same
             // repository: fetch it again once. A displayed index is current by construction.
             if (displayed != null) throw stale
-            installFrom(repository, indexSnapshotFetcher(repository).also { fetched[repository.baseUrl] = it }, pkg)
+            installFrom(repository, freshIndexOf(repository).also { fetched[repository.baseUrl] = it }, pkg)
         }
         if (installed) repositoryConfig.updatePackageList(PREINSTALLED_KEY) { it + pkg.packageId }
         return installed
+    }
+
+    /**
+     * [repository]'s index fetched for a pre-install, after the same publisher-document sync a
+     * visible refresh runs: the current rotation, withdrawals and key revocation are applied first,
+     * and an unresolved document fails the fetch (nothing installs from an index verified with a key
+     * that may already be rotated away).
+     */
+    private suspend fun freshIndexOf(repository: ExtensionRepository): RepositoryIndexSnapshot {
+        core.syncPublisherDocumentsBeforeIndex(repository)
+        return indexSnapshotFetcher(repository)
     }
 
     /** Installs [pkg] from [snapshot] when its publisher is trusted and it lists the package. */

@@ -38,8 +38,8 @@ G=../spikes/sandbox-s0/html
 python3 -I $G/scripts/compare_golden.py ../spikes/sandbox-s0/build/html-golden/expected.txt /tmp/golden-js.txt
 ```
 
-Kotlin↔C 端到端與官方套件 parity：建好 `build/release/shinsou-sandbox` 後執行
-`./gradlew :feature-plugin:desktopTest --tests 'dev.shinsou.kmp.plugin.sandbox.*'`（找不到 binary 或官方套件 repo 時
+Kotlin↔C 端到端與社群套件語料 parity：建好 `build/release/shinsou-sandbox` 後執行
+`./gradlew :feature-plugin:desktopTest --tests 'dev.shinsou.kmp.plugin.sandbox.*'`（找不到 binary 或私人套件語料 repo（`shinsou_plugin`）時
 相關測試會略過並印出原因；也可用 `SHINSOU_SANDBOX_BIN` 指定路徑）。加上
 `SHINSOU_SANDBOX_BENCH=../spikes/sandbox-s0/build/bench/fixtures` 會另外比對 S0 的錄製資料（只在本機）。
 

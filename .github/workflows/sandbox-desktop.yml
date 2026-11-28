@@ -4,7 +4,7 @@ name: Sandbox desktop
 # sandbox_init, which is deprecated and whose profile language is private. Windows: it relaunches
 # itself in a Low Privilege AppContainer and a Job object. Every run re-proves the confinement on
 # the runner's OS (S0: re-check each major version): the isolation probe, the Kotlin host driving
-# the confined helper (interop, official-plugin parity), and the packaged app carrying the helper.
+# the confined helper (interop, plugin-corpus parity), and the packaged app carrying the helper.
 # It runs on pull requests that touch the sandbox, on master, by hand, and on `sandbox-desktop/**` pushes.
 
 on:
@@ -54,11 +54,31 @@ jobs:
           path: shinsoux
           persist-credentials: false
 
-      - name: Check out official plugins
+      # Fork pull requests get no secrets: they check out the public example corpus (same layout,
+      # unsigned sources in src/) instead of the private one.
+      - name: Detect the plugin corpus token
+        id: corpus
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SHINSOU_PLUGIN_READ_TOKEN }}
+        run: if [ -n "$TOKEN" ]; then echo "private=true" >> "$GITHUB_OUTPUT"; else echo "private=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Check out the plugin corpus (private repository)
+        if: steps.corpus.outputs.private == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: aluo96078/shinsou_plugin
+          token: ${{ secrets.SHINSOU_PLUGIN_READ_TOKEN }}
           ref: 566bc3ba0efb6a6754c897d0a749bcc87f4aa89f
+          path: shinsou_plugin
+          persist-credentials: false
+
+      - name: Check out the plugin corpus (public example, no token)
+        if: steps.corpus.outputs.private != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: aluo96078/shinsou_plugin_example
+          ref: ecad0b226cdd02a417d1dc68c8123c2db4025545
           path: shinsou_plugin
           persist-credentials: false
 
@@ -133,11 +153,31 @@ jobs:
           path: shinsoux
           persist-credentials: false
 
-      - name: Check out official plugins
+      # Fork pull requests get no secrets: they check out the public example corpus (same layout,
+      # unsigned sources in src/) instead of the private one.
+      - name: Detect the plugin corpus token
+        id: corpus
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SHINSOU_PLUGIN_READ_TOKEN }}
+        run: if [ -n "$TOKEN" ]; then echo "private=true" >> "$GITHUB_OUTPUT"; else echo "private=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Check out the plugin corpus (private repository)
+        if: steps.corpus.outputs.private == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: aluo96078/shinsou_plugin
+          token: ${{ secrets.SHINSOU_PLUGIN_READ_TOKEN }}
           ref: 566bc3ba0efb6a6754c897d0a749bcc87f4aa89f
+          path: shinsou_plugin
+          persist-credentials: false
+
+      - name: Check out the plugin corpus (public example, no token)
+        if: steps.corpus.outputs.private != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: aluo96078/shinsou_plugin_example
+          ref: ecad0b226cdd02a417d1dc68c8123c2db4025545
           path: shinsou_plugin
           persist-credentials: false
 

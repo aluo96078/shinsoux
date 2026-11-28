@@ -160,7 +160,7 @@ public class PluginSubsystem private constructor(
         PublisherRevocationStore(keyValueStore, publisherTrustStore, repositorySecurityState)
 
     /** ADR-0002 D5: the user's own block list, device-local. */
-    private val pluginBlocklist: LocalPluginBlocklist = LocalPluginBlocklist(keyValueStore)
+    private val pluginBlocklist: LocalPluginBlocklist = LocalPluginBlocklist(keyValueStore, commitGuard = publisherTrustStore)
 
     /** ADR-0002 §8.1: device-local developer mode for loading unsigned packages from a dev server. */
     private val pluginDeveloperMode: PluginDeveloperModeStore = PluginDeveloperModeStore(keyValueStore)

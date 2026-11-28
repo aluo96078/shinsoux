@@ -1,6 +1,18 @@
 package dev.shinsou.kmp.ui
 
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.platform.testTag
+import dev.shinsou.kmp.contract.LocalBatchImportLog
+import dev.shinsou.kmp.contract.LocalImportResult
+import dev.shinsou.kmp.contract.ZipNameEncoding
+import dev.shinsou.kmp.contract.LocalImportFailure
+import dev.shinsou.kmp.contract.PickedDocument
+import dev.shinsou.kmp.contract.LocalBookTextAction
+import dev.shinsou.kmp.contract.LocalEpubLayoutReason
+import dev.shinsou.kmp.contract.LocalTextSplitQuestion
+import dev.shinsou.kmp.domain.model.LOCAL_SOURCE_ID
 import dev.shinsou.kmp.ui.components.ShinsouLoadingIndicator
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
@@ -126,7 +138,12 @@ import dev.shinsou.kmp.plugin.contracts.ContentAcquisition
 import dev.shinsou.kmp.contract.ContentCallbacks
 import dev.shinsou.kmp.plugin.contracts.ExtensionLibraryBinding
 import dev.shinsou.kmp.plugin.contracts.ExtensionPublicationCatalog
+import dev.shinsou.kmp.contract.ImportedDocument
 import dev.shinsou.kmp.contract.ImportedDocumentLimits
+import dev.shinsou.kmp.ui.work.formatWorkBytes
+import dev.shinsou.kmp.ui.work.LocalWorkTracker
+import dev.shinsou.kmp.ui.work.LocalWorkResult
+import dev.shinsou.kmp.contract.LocalWorkKind
 import dev.shinsou.kmp.plugin.contracts.SourceAuth
 import dev.shinsou.kmp.plugin.contracts.SourceCatalog
 import dev.shinsou.kmp.contract.SourceLoginRequest
@@ -480,43 +497,36 @@ internal fun SectionPane(
                 ),
                 navigation = browse.navigation,
             )
-            MainSection.MORE -> MoreScreen(
+            MainSection.MORE -> {
+                // What an import that did not finish left in the store (docs/architecture/0011 section 3.8): looked at when this screen is
+                // shown and each time a work ends, since a cancelled import is what leaves it.
+                val running by LocalWorkTracker.shared.state.collectAsState()
+                var interruptedBytes by remember { mutableStateOf(0L) }
+                LaunchedEffect(running == null) {
+                    if (running == null) {
+                        interruptedBytes = runCatchingCancellable { withContext(workDispatcher) { appServices.content.interruptedImportBytes() } }
+                            .onFailure { Log.warn("Library", it) { "Looking for the data of an unfinished import failed" } }
+                            .getOrDefault(0L)
+                    }
+                }
+                MoreScreen(
                 downloadCount = pendingDownloadCount(repository, appServices.browse),
                 lastBackupLabel = snapshot.backupState.lastFileName,
                 syncLabel = syncSummary(appServices.sync),
                 incognitoMode = snapshot.settings.security.incognitoMode,
                 downloadOnlyMode = snapshot.settings.library.downloadOnly,
                 onOpen = onOpenMore,
-                localImportInProgress = LocalImportActivity.running,
-                onImportLocal = { syncContentBodies, chooseTextEncoding ->
-                    if (!LocalImportActivity.running) {
-                        actions.onUi {
-                            LocalImportActivity.track {
-                                val documents = appServices.pickLocalFiles(
-                                    acceptedExtensions = LOCAL_CONTENT_EXTENSIONS,
-                                    limits = LOCAL_IMPORTED_DOCUMENT_LIMITS,
-                                )
-                                // Parsing runs beside the serial store queue: a large import takes
-                                // long enough that every library, settings and progress write
-                                // queued behind it would stall. Its library writes still join the
-                                // queue, and each title's content commit is part of its write, so
-                                // a reset or restore cannot run between them.
-                                val ui = checkNotNull(currentCoroutineContext()[ContinuationInterceptor])
-                                val imported = handOverPickedDocuments(documents, workDispatcher) {
-                                    appServices.content.importLocalDocuments(
-                                        documents = documents,
-                                        syncContentBodies = syncContentBodies,
-                                        writeLibrary = { write -> actions.stores { write() } },
-                                        chooseTextEncoding = { question ->
-                                            withContext(ui) { LocalImportActivity.chooseTextEncoding(question) }
-                                        },
-                                        alwaysChooseTextEncoding = chooseTextEncoding,
-                                    )
-                                }
-                                imported.firstOrNull()?.let { onOpenManga(it.mangaId) }
-                            }
-                        }
+                localImportInProgress = LocalImportActivity.running || running != null,
+                interruptedImportBytes = interruptedBytes,
+                onDiscardInterruptedImports = {
+                    actions.onUi {
+                        val freed = withContext(workDispatcher) { appServices.content.discardInterruptedImports() }
+                        interruptedBytes = 0L
+                        actions.showMessage(StringKey.INTERRUPTED_IMPORT_DISCARDED, formatWorkBytes(freed))
                     }
+                },
+                onImportLocal = { syncContentBodies, chooseTextEncoding ->
+                    startLocalImport(syncContentBodies, chooseTextEncoding, ZipNameEncoding.AUTO, actions, appServices, workDispatcher, onOpenManga)
                 },
                 onIncognitoModeChange = { enabled ->
                     actions.inStores {
@@ -532,7 +542,8 @@ internal fun SectionPane(
                         }
                     }
                 },
-            )
+                )
+            }
         }
     }
 }
@@ -601,6 +612,8 @@ internal fun DetailPane(
      * title meanwhile, which stays open.
      */
     onUnfavorited: () -> Unit = onBack,
+    /** The title was replaced by another one (a local text cut into other chapters): shows [Long], the new title. */
+    onReplaced: (Long) -> Unit = {},
 ) {
     val pluginImages = LocalPluginImageLoader.current
     val strings = LocalShinsouStrings.current
@@ -724,10 +737,105 @@ internal fun DetailPane(
             .getOrDefault(emptySet())
         translatedChapterIds = if (keys.isEmpty()) emptySet() else chapters.filter { dev.shinsou.kmp.ui.reader.mangaChapterKey(it) in keys }.mapTo(hashSetOf()) { it.id }
     }
+    // What the menu of a local book offers (re-split, read as rich text and why not, upgrade, back to the EPUB) and whether its text is on the
+    // device (docs/architecture/0010, 0011 stage S8): looked at again each time a long work ends, so the page is right without being reopened.
+    val bookFlags = rememberLocalBookFlags(appServices.content, mangaId, manga.source == LOCAL_SOURCE_ID, workDispatcher)
+    val canResplit = bookFlags.canResplit
+    val textAction = bookFlags.textAction
+    val richTextBlocker = bookFlags.richTextBlocker
+    val needsReimport = bookFlags.needsReimport
+    val canConvertToText = textAction == LocalBookTextAction.READ_AS_RICH_TEXT && richTextBlocker == null
+    var confirming by remember(mangaId) { mutableStateOf<LocalBookTextAction?>(null) }
+    var resplitQuestion by remember(mangaId) { mutableStateOf<LocalTextSplitQuestion?>(null) }
+    var convertQuestion by remember(mangaId) { mutableStateOf<LocalTextSplitQuestion?>(null) }
+    var resplitting by remember(mangaId) { mutableStateOf(false) }
+    // Leaving the page gives back what a question about this book kept for its answer (the large book read into a scratch file).
+    val contentForDiscard = rememberUpdatedState(appServices.content)
+    DisposableEffect(mangaId) {
+        onDispose {
+            if (resplitQuestion != null || convertQuestion != null) {
+                actions.onUi { withContext(workDispatcher) { contentForDiscard.value.discardSplitQuestion(mangaId) } }
+            }
+        }
+    }
+    // A maintenance of the book runs as a long work: its card shows the stage and a cancel button after a second (docs/architecture/0011
+    // stage S8). A cancel (or the system's stop) ends it without a result, and the user is told; nothing is changed by it.
+    suspend fun <T> maintainResult(kind: LocalWorkKind, block: suspend () -> T): LocalWorkResult<T> =
+        LocalWorkTracker.shared.run(kind, manga.title) { withContext(workDispatcher) { block() } }.also { outcome ->
+            when (outcome) {
+                is LocalWorkResult.Completed -> Unit
+                LocalWorkResult.Cancelled -> actions.showMessage(StringKey.WORK_CANCELLED)
+                LocalWorkResult.StoppedBySystem -> actions.showMessage(StringKey.WORK_STOPPED_BY_SYSTEM)
+            }
+        }
+    suspend fun <T> maintain(kind: LocalWorkKind, block: suspend () -> T): T? =
+        (maintainResult(kind, block) as? LocalWorkResult.Completed)?.value
     MangaDetailScreen(
         manga = manga,
         chapters = chapters,
         downloads = downloads,
+        onResplit = if (canResplit) {
+            {
+                // The question is built from the whole text and the EPUB cut takes a while: no second run starts meanwhile.
+                if (!resplitting && !LocalWorkTracker.shared.isRunning) {
+                    resplitting = true
+                    actions.onUi {
+                        try {
+                            val asked = maintainResult(LocalWorkKind.RESPLIT) { appServices.content.localTextSplitQuestion(mangaId) }
+                            val question = (asked as? LocalWorkResult.Completed)?.value
+                            if (asked !is LocalWorkResult.Completed) {
+                                // Cancelled (or stopped): nothing more is done, and the user was told.
+                            } else if (question != null) {
+                                resplitQuestion = question
+                            } else {
+                                // An EPUB imported as one unit is cut by its navigation: there is nothing to choose, so nothing to ask.
+                                val result = maintain(LocalWorkKind.RESPLIT) {
+                                    appServices.content.resplitLocalEpub(
+                                        mangaId = manga.id,
+                                        writeLibrary = { write -> actions.stores { write() } },
+                                    )
+                                }
+                                if (result != null && result.changed) onReplaced(result.mangaId)
+                            }
+                        } finally {
+                            resplitting = false
+                        }
+                    }
+                }
+            }
+        } else {
+            null
+        },
+        onConvertToText = if (canConvertToText) {
+            {
+                // The question is built from the whole text of the book: no second run starts meanwhile.
+                if (!resplitting && !LocalWorkTracker.shared.isRunning) {
+                    resplitting = true
+                    actions.onUi {
+                        try {
+                            convertQuestion = maintain(LocalWorkKind.READ_AS_RICH_TEXT) { appServices.content.localEpubTextSplitQuestion(mangaId) }
+                        } finally {
+                            resplitting = false
+                        }
+                    }
+                }
+            }
+        } else {
+            null
+        },
+        onUpgradeToRich = if (textAction == LocalBookTextAction.UPGRADE_TO_RICH_TEXT) {
+            { if (!resplitting && !LocalWorkTracker.shared.isRunning) confirming = LocalBookTextAction.UPGRADE_TO_RICH_TEXT }
+        } else {
+            null
+        },
+        onRevertToEpub = if (textAction == LocalBookTextAction.BACK_TO_EPUB_LAYOUT) {
+            { if (!resplitting && !LocalWorkTracker.shared.isRunning) confirming = LocalBookTextAction.BACK_TO_EPUB_LAYOUT }
+        } else {
+            null
+        },
+        resplitBusy = resplitting,
+        convertToTextBlockedReason = richTextBlocker?.let { strings.text(it.label()) },
+        needsReimport = needsReimport,
         translationStatus = translationStatus,
         translatedChapterIds = translatedChapterIds,
         onTranslateChapters = if (mangaTranslation != null && textTranslation != null) {
@@ -750,7 +858,7 @@ internal fun DetailPane(
         } else {
             null
         },
-        refreshingFromSource = refreshingFromSource,
+        refreshingFromSource = refreshingFromSource || resplitting,
         wideLayout = wideLayout,
         selectedChapterIds = selectedChapterIds,
         onSelectionChange = onSelectionChange,
@@ -823,6 +931,101 @@ internal fun DetailPane(
         loadCoverBytes = coverBinding?.let { pluginImages.load(it.sourceKey, manga.thumbnailUrl) }
             ?: pluginImages.load(manga.source, manga.thumbnailUrl),
     )
+
+    resplitQuestion?.let { question ->
+        ResplitDialog(
+            question = question,
+            onDismiss = {
+                resplitQuestion = null
+                actions.onUi { withContext(workDispatcher) { appServices.content.discardSplitQuestion(mangaId) } }
+            },
+            onConfirm = { choice ->
+                resplitQuestion = null
+                resplitting = true
+                actions.onUi {
+                    try {
+                        val result = maintain(LocalWorkKind.RESPLIT) {
+                            appServices.content.resplitLocalText(
+                                mangaId = manga.id,
+                                choice = choice,
+                                writeLibrary = { write -> actions.stores { write() } },
+                            )
+                        }
+                        // The title was replaced by another one: its page is shown instead of this one.
+                        if (result != null && result.changed) onReplaced(result.mangaId)
+                    } finally {
+                        resplitting = false
+                    }
+                }
+            },
+        )
+    }
+
+    convertQuestion?.let { question ->
+        ResplitDialog(
+            question = question,
+            onDismiss = {
+                convertQuestion = null
+                actions.onUi { withContext(workDispatcher) { appServices.content.discardSplitQuestion(mangaId) } }
+            },
+            onConfirm = { choice ->
+                convertQuestion = null
+                resplitting = true
+                actions.onUi {
+                    try {
+                        val result = maintain(LocalWorkKind.READ_AS_RICH_TEXT) {
+                            appServices.content.convertLocalEpubToText(
+                                mangaId = manga.id,
+                                choice = choice,
+                                writeLibrary = { write -> actions.stores { write() } },
+                            )
+                        }
+                        // The EPUB left the library for its text: that title's page is shown instead of this one.
+                        if (result != null && result.changed) onReplaced(result.mangaId)
+                    } finally {
+                        resplitting = false
+                    }
+                }
+            },
+            intro = strings.text(StringKey.READ_AS_TEXT_INTRO, question.documentName),
+            confirmLabel = strings.text(StringKey.READ_AS_TEXT_CONFIRM),
+        )
+    }
+
+    confirming?.let { action ->
+        val upgrade = action == LocalBookTextAction.UPGRADE_TO_RICH_TEXT
+        AlertDialog(
+            onDismissRequest = { confirming = null },
+            title = { Text(strings.text(if (upgrade) StringKey.UPGRADE_TO_RICH_TEXT else StringKey.REVERT_TO_EPUB_LAYOUT)) },
+            text = { Text(strings.text(if (upgrade) StringKey.UPGRADE_TO_RICH_TEXT_INTRO else StringKey.REVERT_TO_EPUB_LAYOUT_INTRO, manga.title)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirming = null
+                        resplitting = true
+                        actions.onUi {
+                            try {
+                                val result = maintain(if (upgrade) LocalWorkKind.UPGRADE_TO_RICH_TEXT else LocalWorkKind.BACK_TO_EPUB_LAYOUT) {
+                                    val write: suspend (suspend () -> Unit) -> Unit = { write -> actions.stores { write() } }
+                                    if (upgrade) {
+                                        appServices.content.upgradeLocalTextToRich(manga.id, write)
+                                    } else {
+                                        appServices.content.revertLocalRichToEpub(manga.id, write)
+                                    }
+                                }
+                                // The title was replaced by another one: its page is shown instead of this one.
+                                if (result != null && result.changed) onReplaced(result.mangaId)
+                            } finally {
+                                resplitting = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm-text-action"),
+                ) { Text(strings.text(if (upgrade) StringKey.UPGRADE_TO_RICH_TEXT else StringKey.REVERT_TO_EPUB_LAYOUT)) }
+            },
+            dismissButton = { TextButton(onClick = { confirming = null }) { Text(strings.text(StringKey.CANCEL)) } },
+        )
+    }
 
     if (categoryPickerVisible) {
         CategoryPickerDialog(
@@ -923,6 +1126,7 @@ internal fun MoreDestinationPane(
     onNestedBackAvailabilityChanged: (Boolean) -> Unit = {},
     onBack: () -> Unit,
     actions: UserActions,
+    workDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     val strings = LocalShinsouStrings.current
     var automaticBackups by remember(autoBackupService) {
@@ -1060,6 +1264,12 @@ internal fun MoreDestinationPane(
                 actions.inStores { repository.reorderCategories(listOf(Category.Default.id) + ids) }
             },
             authenticate = appServices::authenticate,
+            pluginDeveloper = rememberPluginDeveloperControls(
+                trust = appServices.browse,
+                active = destination == MoreDestination.Settings,
+                workDispatcher = workDispatcher,
+                actions = actions,
+            ),
         )
         MoreDestination.Backup -> {
             val backupTranslations = remember(appServices) {
@@ -1384,6 +1594,199 @@ internal fun DesktopSidebar(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(11.dp),
             )
+        }
+    }
+}
+
+/**
+ * Whether the picked [documents] are imported as a batch: more than one file, or a ZIP (which may hold any number of books) or a CBZ, whose names the user
+ * can have read as another code page from the summary, which only a batch has.
+ */
+internal fun isBatchImport(documents: List<ImportedDocument>): Boolean =
+    documents.size > 1 || documents.singleOrNull()?.name?.substringAfterLast('.', "")?.lowercase() in BATCH_SINGLE_EXTENSIONS
+
+private val BATCH_SINGLE_EXTENSIONS: Set<String> = setOf("zip", "cbz")
+
+/**
+ * Picks the files to import and imports them; [zipNameEncoding] is how the names inside a ZIP are read (the user can change it from the summary). Nothing starts
+ * while an import or another long work runs (false is returned and nothing was asked of the user); [onPickerStarting] runs on the UI thread just before the picker
+ * opens, which is when a request that asked for this (the re-read of the names from the summary) is let go.
+ */
+@Suppress("LongParameterList") // The services and options a picked import needs; the same arguments the import has everywhere else.
+internal fun startLocalImport(
+    syncContentBodies: Boolean,
+    chooseTextEncoding: Boolean,
+    zipNameEncoding: ZipNameEncoding,
+    actions: UserActions,
+    appServices: ShinsouAppServices,
+    workDispatcher: CoroutineDispatcher,
+    onOpenManga: (Long) -> Unit,
+    onPickerStarting: () -> Unit = {},
+): Boolean {
+    if (LocalImportActivity.running || LocalWorkTracker.shared.isRunning) return false
+    // What a retry from the summary (another code page for the names) keeps of this import's options.
+    LocalImportActivity.rememberImportOptions(syncContentBodies, chooseTextEncoding)
+    actions.onUi {
+        LocalImportActivity.track {
+            onPickerStarting()
+            // File by file: one that cannot be read (over its size limit...) does not take the others with it.
+            val picked = appServices.pickLocalFileResults(
+                acceptedExtensions = LOCAL_CONTENT_EXTENSIONS,
+                limits = LOCAL_IMPORTED_DOCUMENT_LIMITS,
+            )
+            importPicked(picked, syncContentBodies, chooseTextEncoding, zipNameEncoding, actions, appServices, workDispatcher, onOpenManga)
+        }
+    }
+    return true
+}
+
+/** The documents of what the picker returned that are to be imported; null when there is nothing to import (what is to be told was told here). */
+private fun documentsToImport(picked: List<PickedDocument>): List<ImportedDocument>? {
+    val documents = picked.filterIsInstance<PickedDocument.Read>().map(PickedDocument.Read::document)
+    val rejected = picked.filterIsInstance<PickedDocument.Rejected>()
+    // One file that cannot be read is told as it always was (its failure is the import's).
+    if (picked.size == 1 && !LocalWorkTracker.shared.isRunning) rejected.firstOrNull()?.let { throw it.error }
+    return when {
+        picked.isEmpty() -> null
+        LocalWorkTracker.shared.isRunning -> {
+            // Another long work started while the picker was open: the files are let go, and the user picks again.
+            documents.forEach(ImportedDocument::close)
+            null
+        }
+        documents.isEmpty() -> {
+            LocalImportActivity.showSummary(LocalBatchImportLog().also { log -> rejected.forEach { log.recordFailed(LocalImportFailure(it.name, it.error)) } })
+            null
+        }
+        else -> documents
+    }
+}
+
+/** What is done with the files the picker returned: told, imported as a batch, or imported as the one file they are. */
+@Suppress("LongParameterList") // The services and options of a picked import.
+private suspend fun importPicked(
+    picked: List<PickedDocument>,
+    syncContentBodies: Boolean,
+    chooseTextEncoding: Boolean,
+    zipNameEncoding: ZipNameEncoding,
+    actions: UserActions,
+    appServices: ShinsouAppServices,
+    workDispatcher: CoroutineDispatcher,
+    onOpenManga: (Long) -> Unit,
+) {
+    val documents = documentsToImport(picked) ?: return
+    val rejected = picked.filterIsInstance<PickedDocument.Rejected>()
+    // Parsing runs beside the serial store queue: a large import takes long enough that every library, settings and progress write queued behind it would stall.
+    // Its library writes still join the queue, and each title's content commit is part of its write, so a reset or restore cannot run between them.
+    val ui = checkNotNull(currentCoroutineContext()[ContinuationInterceptor])
+    // Several files, or a ZIP (which may hold several books), are a batch (docs/architecture/0011 section 8): one work
+    // in which each book is imported by itself and a summary follows. One file is imported as it always was.
+    if (picked.size > 1 || isBatchImport(documents)) {
+        importBatch(documents, rejected, syncContentBodies, chooseTextEncoding, zipNameEncoding, ui, workDispatcher, actions, appServices, onOpenManga)
+    } else {
+        importOne(documents, syncContentBodies, chooseTextEncoding, ui, workDispatcher, actions, appServices, onOpenManga)
+    }
+}
+
+/** Imports the one file picked, as it always was: its questions are asked, and the title is opened. */
+@Suppress("LongParameterList") // The services and options of a picked import.
+private suspend fun importOne(
+    documents: List<ImportedDocument>,
+    syncContentBodies: Boolean,
+    chooseTextEncoding: Boolean,
+    ui: ContinuationInterceptor,
+    workDispatcher: CoroutineDispatcher,
+    actions: UserActions,
+    appServices: ShinsouAppServices,
+    onOpenManga: (Long) -> Unit,
+) {
+    val outcome = LocalWorkTracker.shared.run(LocalWorkKind.IMPORT, documents.first().name) {
+        handOverPickedDocuments(documents, workDispatcher) {
+            appServices.content.importLocalDocuments(
+                documents = documents,
+                syncContentBodies = syncContentBodies,
+                writeLibrary = { write -> actions.stores { write() } },
+                chooseTextEncoding = { question -> withContext(ui) { LocalImportActivity.chooseTextEncoding(question) } },
+                alwaysChooseTextEncoding = chooseTextEncoding,
+                chooseTextSplit = { question -> withContext(ui) { LocalImportActivity.chooseTextSplit(question) } },
+            )
+        }
+    }
+    when (outcome) {
+        is LocalWorkResult.Completed -> {
+            outcome.value.firstOrNull()?.let { onOpenManga(it.mangaId) }
+            if (outcome.resumedChapters > 0) actions.showMessage(StringKey.WORK_DONE_RESUMED, outcome.resumedChapters)
+        }
+        LocalWorkResult.Cancelled -> actions.showMessage(StringKey.WORK_CANCELLED_IMPORT)
+        LocalWorkResult.StoppedBySystem -> actions.showMessage(StringKey.WORK_STOPPED_BY_SYSTEM)
+    }
+}
+
+/**
+ * Imports [documents] as one tracked work: each book one after another, shown as "book i of N" with its own progress. Each TXT and EPUB is asked
+ * about as in a single import (the split preview, which in a batch also offers "the rest automatically"); cancelling that preview skips only that book.
+ * It ends with the summary of the books imported, failed and skipped; a book that fails does not stop the others, and cancelling keeps the books already done.
+ */
+@Suppress("LongParameterList") // What the single-file import below it is given too: the services, the dispatchers and where to go next.
+private suspend fun importBatch(
+    documents: List<ImportedDocument>,
+    rejected: List<PickedDocument.Rejected>,
+    syncContentBodies: Boolean,
+    chooseTextEncoding: Boolean,
+    zipNameEncoding: ZipNameEncoding,
+    ui: ContinuationInterceptor,
+    workDispatcher: CoroutineDispatcher,
+    actions: UserActions,
+    appServices: ShinsouAppServices,
+    onOpenManga: (Long) -> Unit,
+) {
+    // The files the picker could not read are failures of this batch, told in its summary with the reason of each.
+    val log = LocalBatchImportLog().also { log -> rejected.forEach { log.recordFailed(LocalImportFailure(it.name, it.error)) } }
+    val outcome = LocalWorkTracker.shared.run(LocalWorkKind.IMPORT, documents.first().name) {
+        handOverPickedDocuments(documents, workDispatcher) {
+            appServices.content.importLocalBatch(
+                documents = documents,
+                log = log,
+                syncContentBodies = syncContentBodies,
+                writeLibrary = { write -> actions.stores { write() } },
+                chooseTextEncoding = { question -> withContext(ui) { LocalImportActivity.chooseTextEncoding(question) } },
+                alwaysChooseTextEncoding = chooseTextEncoding,
+                zipNameEncoding = zipNameEncoding,
+                chooseTextSplit = { question -> withContext(ui) { LocalImportActivity.chooseTextSplit(question) } },
+            )
+        }
+    }
+    showBatchOutcome(outcome, log, actions, onOpenManga)
+}
+
+/**
+ * The book a batch opens at once: the only one, when nothing is to be told. Not when the names inside its archive were read by a guessed legacy code
+ * page ([LocalBatchImportLog.guessedNames]): the summary, which lets the user change the code page, is shown instead.
+ */
+internal fun soleBookToOpen(log: LocalBatchImportLog): LocalImportResult? =
+    log.imported.singleOrNull()?.takeIf { log.failed.isEmpty() && log.skipped.isEmpty() && !log.guessedNames }
+
+/** What the user is told when a batch import ends: the book itself when it is the only one and nothing went wrong, else the summary, and how it ended. */
+private fun <T> showBatchOutcome(outcome: LocalWorkResult<T>, log: LocalBatchImportLog, actions: UserActions, onOpenManga: (Long) -> Unit) {
+    val onlyBook = soleBookToOpen(log)
+    when (outcome) {
+        is LocalWorkResult.Completed -> {
+            if (onlyBook != null) {
+                onOpenManga(onlyBook.mangaId)
+                // Names that were not flagged as UTF-8 may have been read as the wrong code page even when they read plausibly: the way to read them as another one stays.
+                if (log.legacyNames) actions.showMessageWithAction(StringKey.IMPORT_NAME_ENCODING_NOTICE, StringKey.IMPORT_NAME_ENCODING_ACTION) { LocalImportActivity.showSummary(log) }
+            } else if (log.total > 0 || log.skipped.isNotEmpty() || log.failed.isNotEmpty()) {
+                LocalImportActivity.showSummary(log)
+            }
+            if (outcome.resumedChapters > 0) actions.showMessage(StringKey.WORK_DONE_RESUMED, outcome.resumedChapters)
+        }
+        LocalWorkResult.Cancelled -> {
+            // The books done stay in the library: the message says how many, and what went wrong with the others is still told.
+            if (log.imported.isEmpty()) actions.showMessage(StringKey.WORK_CANCELLED_IMPORT) else actions.showMessage(StringKey.WORK_CANCELLED_IMPORT_BATCH, log.imported.size)
+            if (log.failed.isNotEmpty()) LocalImportActivity.showSummary(log)
+        }
+        LocalWorkResult.StoppedBySystem -> {
+            actions.showMessage(StringKey.WORK_STOPPED_BY_SYSTEM)
+            if (log.imported.isNotEmpty() || log.failed.isNotEmpty()) LocalImportActivity.showSummary(log)
         }
     }
 }

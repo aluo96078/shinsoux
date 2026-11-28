@@ -1,7 +1,15 @@
 package dev.shinsou.kmp.ui.reader
 
+import dev.shinsou.kmp.domain.content.BlobRef
+import dev.shinsou.kmp.domain.content.ContentRepresentation
+import dev.shinsou.kmp.domain.content.PlainTextNavigation
+import dev.shinsou.kmp.domain.content.ResourceRef
+import dev.shinsou.kmp.domain.content.TextBlock
+import dev.shinsou.kmp.domain.model.PublicationKey
 import dev.shinsou.kmp.domain.model.ReaderSettings
 import dev.shinsou.kmp.domain.model.ReadingMode
+import dev.shinsou.kmp.domain.model.ReadingScope
+import dev.shinsou.kmp.domain.model.UnitKey
 import dev.shinsou.kmp.reader.ReaderPosition
 import dev.shinsou.kmp.reader.ReaderTapAction
 import kotlin.test.Test
@@ -240,5 +248,165 @@ class ReaderScreenStateTest {
         state.selectChapter(9L)
         assertEquals(listOf("chapter:9"), host.events)
         assertEquals(listOf(2), host.positions)
+    }
+
+    private fun tocFixture(): Triple<ReaderScreenState, PlainTextNavigation, ReaderTocItem> {
+        val state = ReaderScreenState()
+        state.bind(inputs(), Host().callbacks)
+        val text = "x".repeat(1_000)
+        val publication = PublicationKey("88888888-8888-4888-8888-888888888888")
+        val scope = ReadingScope(
+            schemaVersion = ReadingScope.CURRENT_SCHEMA_VERSION,
+            publicationId = publication,
+            acquisitionId = "99999999-9999-4999-8999-999999999999",
+            unitId = UnitKey(publication, "dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
+            contentRevision = 7,
+        )
+        val representation = ContentRepresentation.PlainText(
+            representationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            resource = ResourceRef(
+                "text-body",
+                BlobRef(
+                    blobId = "33333333-3333-4333-8333-333333333333",
+                    schemaVersion = BlobRef.CURRENT_SCHEMA_VERSION,
+                    digestAlgorithm = BlobRef.SHA_256,
+                    plaintextDigest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    byteSize = 0,
+                    mediaType = "text/plain",
+                ),
+            ),
+            canonicalUtf16Length = text.length,
+            blocks = listOf(TextBlock("whole", 0, text.length)),
+        )
+        val item = ReaderTocItem("text-1", "二", ReaderTocKind.HEADING, null, 1, ReaderTocTarget.TextOffset(100))
+        return Triple(state, PlainTextNavigation(scope, representation, text), item)
+    }
+
+    @Test
+    fun aTocPickOfThePageShownIsDroppedByTheNextPageTurnReport() {
+        val (state, navigation, item) = tocFixture()
+        state.observeLocator(navigation.locatorForOffset(60), navigation)
+        state.jumpToToc(item)
+        assertEquals(60, state.tocJumpOverride?.previous)
+        // Nothing is reported for a pick of the page shown; the reader then turns forward.
+        state.observeLocator(navigation.locatorForOffset(60), navigation)
+        assertEquals(100, state.tocJumpOverride?.target)
+        state.observeLocator(navigation.locatorForOffset(160), navigation)
+        assertNull(state.tocJumpOverride)
+    }
+
+    @Test
+    fun aPageTurnOrTheSliderDropsTheTocPick() {
+        val (state, navigation, item) = tocFixture()
+        state.observeLocator(navigation.locatorForOffset(60), navigation)
+        state.jumpToToc(item)
+        state.requestPage(1)
+        assertNull(state.tocJumpOverride)
+        state.jumpToToc(item)
+        state.seekPage(3)
+        assertNull(state.tocJumpOverride)
+        state.jumpToToc(item)
+        state.handlePageAction(ReaderTapAction.NEXT_PAGE)
+        assertNull(state.tocJumpOverride)
+    }
+
+    @Test
+    fun aLinkToAnotherChapterOpensItAndGoesToThePlaceOnceItIsOpen() {
+        val host = Host()
+        val state = ReaderScreenState()
+        state.bind(inputs(chapterId = 1L), host.callbacks)
+        val serial = state.tocJumpSerial
+        state.openLinkedChapter(chapterId = 2L, offset = 340)
+        assertEquals(listOf("chapter:2"), host.events)
+        assertEquals(2L to 340, state.pendingLinkJump)
+        // The jump is made when the shell has opened the chapter: it is a request for a text position, as a pick in the table of contents is.
+        state.jumpToOffset(340)
+        assertEquals(340, state.tocJumpPosition)
+        assertEquals(serial + 1, state.tocJumpSerial)
+        assertNull(state.tocJumpOverride)
+        // A link to the chapter that is open is only a jump.
+        state.openLinkedChapter(chapterId = 1L, offset = 12)
+        assertEquals(12, state.tocJumpPosition)
+        assertEquals(listOf("chapter:2"), host.events)
+    }
+
+    @Test
+    fun aUnitIdFindsTheChapterOfItsUrl() {
+        val publication = PublicationKey("88888888-8888-4888-8888-888888888888")
+        fun chapter(id: Long, unit: String) = dev.shinsou.kmp.domain.model.Chapter(
+            id = id,
+            url = dev.shinsou.kmp.domain.model.encodeTypedLocalChapterUrl(
+                publication,
+                "99999999-9999-4999-8999-999999999999",
+                UnitKey(publication, unit),
+            ),
+        )
+        val chapters = listOf(
+            chapter(10, "dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
+            chapter(11, "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"),
+            dev.shinsou.kmp.domain.model.Chapter(id = 12, url = "https://example.invalid/not-local"),
+        )
+        assertEquals(11L, linkedChapterId(chapters, "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"))
+        assertNull(linkedChapterId(chapters, "ffffffff-ffff-4fff-8fff-ffffffffffff"))
+    }
+
+    @Test
+    fun aVerticalTextTurnsItsPagesFromRightToLeftAndKeepsTheSetting() {
+        // The paging modes become right to left, the scrolling modes stay; horizontal text is left as it is.
+        assertEquals(ReadingMode.PAGER_RTL, effectiveNovelReadingMode(ReadingMode.PAGER_LTR, vertical = true))
+        assertEquals(ReadingMode.PAGER_RTL, effectiveNovelReadingMode(ReadingMode.PAGER_RTL, vertical = true))
+        assertEquals(ReadingMode.PAGER_VERTICAL, effectiveNovelReadingMode(ReadingMode.PAGER_VERTICAL, vertical = true))
+        assertEquals(ReadingMode.WEBTOON, effectiveNovelReadingMode(ReadingMode.WEBTOON, vertical = true))
+        assertEquals(ReadingMode.CONTINUOUS_VERTICAL, effectiveNovelReadingMode(ReadingMode.CONTINUOUS_VERTICAL, vertical = true))
+        ReadingMode.entries.forEach { assertEquals(it, effectiveNovelReadingMode(it, vertical = false)) }
+    }
+
+    @Test
+    fun theWritingDirectionSettingFollowsTheBookOrOverridesIt() {
+        val follow = dev.shinsou.kmp.domain.model.NovelWritingModePreference.FOLLOW_BOOK
+        val horizontal = dev.shinsou.kmp.domain.model.NovelWritingModePreference.HORIZONTAL
+        val vertical = dev.shinsou.kmp.domain.model.NovelWritingModePreference.VERTICAL
+        assertTrue(novelVerticalActive(follow, bookVertical = true))
+        assertFalse(novelVerticalActive(follow, bookVertical = false))
+        assertFalse(novelVerticalActive(horizontal, bookVertical = true))
+        // Every text book, a text file included, can be set vertically.
+        assertTrue(novelVerticalActive(vertical, bookVertical = false))
+    }
+
+    @Test
+    fun aVerticalTextTapsAndKeysTurnPagesFromTheLeft() {
+        // Taps: the left edge is the next page, as in right-to-left paging.
+        assertEquals(ReaderTapAction.NEXT_PAGE, novelTapAction(10f, 100f, ReadingMode.PAGER_RTL))
+        assertEquals(ReaderTapAction.PREVIOUS_PAGE, novelTapAction(90f, 100f, ReadingMode.PAGER_RTL))
+        assertEquals(ReaderTapAction.TOGGLE_CHROME, novelTapAction(50f, 100f, ReadingMode.PAGER_RTL))
+        val left = androidx.compose.ui.input.key.Key.DirectionLeft
+        val right = androidx.compose.ui.input.key.Key.DirectionRight
+        // Keys: left is next and right previous; down, Page Down and space are next, up and Page Up previous.
+        assertEquals(ReaderTapAction.NEXT_PAGE, readerKeyAction(left, ReadingMode.PAGER_LTR, verticalText = true))
+        assertEquals(ReaderTapAction.PREVIOUS_PAGE, readerKeyAction(right, ReadingMode.PAGER_LTR, verticalText = true))
+        assertEquals(ReaderTapAction.NEXT_PAGE, readerKeyAction(androidx.compose.ui.input.key.Key.DirectionDown, ReadingMode.PAGER_RTL, verticalText = true))
+        assertEquals(ReaderTapAction.NEXT_PAGE, readerKeyAction(androidx.compose.ui.input.key.Key.Spacebar, ReadingMode.PAGER_RTL, verticalText = true))
+        assertEquals(ReaderTapAction.NEXT_PAGE, readerKeyAction(androidx.compose.ui.input.key.Key.PageDown, ReadingMode.CONTINUOUS_VERTICAL, verticalText = true))
+        assertEquals(ReaderTapAction.PREVIOUS_PAGE, readerKeyAction(androidx.compose.ui.input.key.Key.DirectionUp, ReadingMode.PAGER_LTR, verticalText = true))
+        // Horizontal text keeps its keys.
+        assertEquals(ReaderTapAction.NEXT_PAGE, readerKeyAction(right, ReadingMode.PAGER_LTR))
+        assertEquals(ReaderTapAction.TOGGLE_CHROME, readerKeyAction(androidx.compose.ui.input.key.Key.DirectionDown, ReadingMode.PAGER_LTR))
+    }
+
+    @Test
+    fun linkAndTocJumpsShareOneCountThatChangesWithEither() {
+        val jumps = NovelJumps(tocSerial = 5L)
+        val start = jumps.serial(5L)
+        assertNull(jumps.offset)
+        jumps.jumpToLink(77)
+        assertEquals(77, jumps.offset)
+        assertTrue(jumps.serial(5L) != start)
+        val afterLink = jumps.serial(5L)
+        // A pick in the table of contents is a jump to its position, and the latest of the two wins.
+        jumps.observeToc(6L, 900)
+        assertEquals(900, jumps.offset)
+        assertTrue(jumps.serial(6L) != afterLink)
+        jumps.jumpToLink(3)
+        assertEquals(3, jumps.offset)
     }
 }

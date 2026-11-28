@@ -63,7 +63,7 @@ class RepositoryTrustTest {
     }
 
     @Test
-    fun anUnsignedRepositoryAtTheOfficialUrlIsRefusedUnlessDeveloperModeAdmitsIt() = runTest {
+    fun anUnsignedRepositoryIsRefusedUnlessDeveloperModeAdmitsIt() = runTest {
         var requests = 0
         val http = HttpClient(MockEngine {
             requests++
@@ -77,22 +77,22 @@ class RepositoryTrustTest {
         )
         val client = ExtensionRepositoryClient(client = http, cacheToken = { 1L }, repositoryTrustPolicy = policy)
 
-        // The official URL has no exemption of its own.
+        // No URL has an exemption of its own.
         assertFailsWith<RepositoryTrustException.UntrustedRepository> {
-            policy.decisionFor(OFFICIAL_SHINSOU_REPOSITORY_BASE_URL)
+            policy.decisionFor(REPOSITORY)
         }
         assertFailsWith<RepositoryTrustException.UntrustedRepository> {
-            client.fetchIndex(OFFICIAL_SHINSOU_REPOSITORY_BASE_URL)
+            client.fetchIndex(REPOSITORY)
         }
         assertEquals(0, requests, "A refused repository must fail before transport")
 
         // Only what developer mode admits (here: that exact URL) is read unsigned.
-        admitted += OFFICIAL_SHINSOU_REPOSITORY_BASE_URL
+        admitted += REPOSITORY
         assertIs<RepositoryTrustDecision.UnsignedDeveloperCompatibility>(
-            policy.decisionFor(OFFICIAL_SHINSOU_REPOSITORY_BASE_URL),
+            policy.decisionFor(REPOSITORY),
         )
         assertFailsWith<RepositoryTrustException.UntrustedRepository> {
-            policy.decisionFor("$OFFICIAL_SHINSOU_REPOSITORY_BASE_URL/extra")
+            policy.decisionFor("$REPOSITORY/extra")
         }
     }
 
@@ -101,7 +101,7 @@ class RepositoryTrustTest {
         val keys = SodiumPrimitives.generateEd25519KeyPair()
         try {
             val roots = KeyValueRepositoryTrustRootStore(InMemoryPluginKeyValueStore())
-            roots.put(OFFICIAL_SHINSOU_REPOSITORY_BASE_URL, root(keys))
+            roots.put(REPOSITORY, root(keys))
             val policy = ConfiguredRepositoryTrustPolicy(
                 roots = roots,
                 allowUnsignedDeveloperCompatibility = { true },
@@ -109,7 +109,7 @@ class RepositoryTrustTest {
 
             assertEquals(
                 RepositoryTrustDecision.RequirePinnedSignature(root(keys)),
-                policy.decisionFor(OFFICIAL_SHINSOU_REPOSITORY_BASE_URL),
+                policy.decisionFor(REPOSITORY),
             )
         } finally {
             SodiumPrimitives.destroy(keys.privateKey)

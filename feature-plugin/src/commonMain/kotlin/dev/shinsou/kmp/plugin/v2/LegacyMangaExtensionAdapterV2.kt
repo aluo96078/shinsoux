@@ -59,7 +59,8 @@ internal class LegacyMangaExtensionSourceV2(
      * through `getChapterText` (only for a [TextChapterSource] that implements it).
      */
     contentKinds: Set<ContentKind> = setOf(ContentKind.IMAGE_SEQUENCE),
-) : ExtensionSourceV2, WebChallengeUserAgentSourceV2 {
+) : ExtensionSourceV2, WebChallengeUserAgentSourceV2, RuntimeIdentifiedExtensionSourceV2 {
+    override val runtimeIdentity: Any get() = source
     private val extraProviders = additionalRepresentations.toList()
     private val ownKinds: Set<ContentKind> = contentKinds intersect supportedKindsOf(source)
     private val contentResolver = MultiRepresentationContentResolverV2(

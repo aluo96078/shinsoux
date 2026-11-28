@@ -1,12 +1,12 @@
 package dev.shinsou.kmp.reader
 
-import dev.shinsou.kmp.content.acquisition.BoundedXmlParser
-import dev.shinsou.kmp.content.acquisition.StrictTextDecoder
-import dev.shinsou.kmp.content.acquisition.XmlContentNode
+import dev.shinsou.kmp.content.acquisition.SemanticXmlHandler
+import dev.shinsou.kmp.content.acquisition.SemanticXmlStream
 import dev.shinsou.kmp.content.acquisition.XmlElement
 import dev.shinsou.kmp.content.blob.ContentBlobStore
 import dev.shinsou.kmp.content.blob.ContentBlobStoreException
 import dev.shinsou.kmp.crypto.Sha256
+import dev.shinsou.kmp.domain.content.BlobRef
 import dev.shinsou.kmp.domain.content.EpubSpineNavigation
 import dev.shinsou.kmp.domain.model.cfiWithTextOffset
 import kotlinx.coroutines.currentCoroutineContext
@@ -317,55 +317,14 @@ public object EpubSemanticExtractor {
         require(xhtmlBytes.size.toLong() <= MAX_EPUB_SEMANTIC_XHTML_BYTES) {
             "EPUB XHTML exceeds the semantic extraction limit"
         }
-        val spine = navigation.representation.documents.getOrNull(documentIndex)
-            ?: throw IllegalArgumentException("EPUB semantic document index is out of range")
-        val semanticXml = semanticXmlBytes(xhtmlBytes, cancellationCheckpoint)
-        val root = BoundedXmlParser.parse(
-            semanticXml,
-            MAX_EPUB_SEMANTIC_XHTML_BYTES,
-            cancellationCheckpoint,
-        )
-        require(root.localName.equals("html", ignoreCase = true)) {
-            "EPUB content document has the wrong root element"
+        val extraction = EpubSemanticStreamExtraction(navigation, documentIndex, xhtmlBytes.size, cancellationCheckpoint)
+        var offset = 0
+        while (offset < xhtmlBytes.size) {
+            val count = minOf(SEMANTIC_SLICE_BYTES, xhtmlBytes.size - offset)
+            extraction.feed(xhtmlBytes, offset, count)
+            offset += count
         }
-        val collected = ArrayList<CollectedTextRun>()
-        collectRootContent(root, navigation, documentIndex, collected, cancellationCheckpoint)
-        require(collected.isNotEmpty()) { "EPUB content document contains no readable body text" }
-        require(collected.size <= MAX_EPUB_SEMANTIC_BLOCKS) {
-            "EPUB content document has too many text nodes"
-        }
-
-        val canonical = StringBuilder(minOf(MAX_EPUB_SEMANTIC_TEXT_UTF16, xhtmlBytes.size))
-        val blocks = ArrayList<EpubSemanticTextBlock>(collected.size)
-        collected.forEachIndexed { index, run ->
-            if (index % SEMANTIC_CANCELLATION_INTERVAL == 0) cancellationCheckpoint()
-            if (index > 0 && collected[index - 1].blockGroupPath != run.blockGroupPath) {
-                canonical.append('\n')
-            }
-            val start = canonical.length
-            canonical.append(run.text)
-            require(canonical.length <= MAX_EPUB_SEMANTIC_TEXT_UTF16) {
-                "EPUB semantic text exceeds the configured limit"
-            }
-            val end = canonical.length
-            blocks += EpubSemanticTextBlock(
-                blockId = Sha256.hex(
-                    "epub-semantic:${navigation.representationId}:${spine.resourceId}:${run.cfiBase}"
-                        .encodeToByteArray(),
-                ),
-                startUtf16 = start,
-                endUtf16 = end,
-                cfiBase = run.cfiBase,
-            )
-        }
-        return EpubSemanticDocument(
-            representationId = navigation.representationId,
-            resourceId = spine.resourceId,
-            resourceHref = spine.href,
-            documentIndex = documentIndex,
-            canonicalText = canonical.toString(),
-            blocks = blocks,
-        ).also { cancellationCheckpoint() }
+        return extraction.finish().also { cancellationCheckpoint() }
     }
 
     public suspend fun extractCancellable(
@@ -377,82 +336,137 @@ public object EpubSemanticExtractor {
         yield()
         return extract(navigation, documentIndex, xhtmlBytes) { context.ensureActive() }
     }
+}
 
-    private fun collectRootContent(
-        root: XmlElement,
-        navigation: EpubSpineNavigation,
-        documentIndex: Int,
-        output: MutableList<CollectedTextRun>,
-        cancellationCheckpoint: () -> Unit,
-    ) {
-        var elementOrdinal = 0
-        root.content.forEach { node ->
-            cancellationCheckpoint()
-            if (node !is XmlContentNode.Element) return@forEach
-            elementOrdinal++
-            val child = node.value
-            if (child.localName.equals("body", ignoreCase = true)) {
-                collectElement(
-                    element = child,
-                    elementPath = "/${elementOrdinal * 2}",
-                    blockGroupPath = "/${elementOrdinal * 2}",
-                    packageStep = (documentIndex + 1) * 2,
-                    ignored = false,
-                    output = output,
-                    cancellationCheckpoint = cancellationCheckpoint,
+/**
+ * The semantic text and CFI identities of one XHTML document, made as its bytes come ([feed], then [finish]) without a tree of the document
+ * (docs/reports/0012, second round, item 1): the heap this takes is the text and the text nodes it finds (at most
+ * [MAX_EPUB_SEMANTIC_TEXT_UTF16] characters and [MAX_EPUB_SEMANTIC_BLOCKS] nodes), whatever the size of the document, so that a document of the
+ * size the extractor reads ([MAX_EPUB_SEMANTIC_XHTML_BYTES]) is read or refused by its limits, never by the heap. What it makes of a document is
+ * what the extractor that built a tree of it made, which [ReferenceEpubSemanticExtractor] (the test oracle) shows for every document it is given.
+ *
+ * A text node is the characters between element boundaries, as the tree of the bounded parser had it (comments and processing instructions
+ * between two pieces of character data do not part them); its CFI step is `2n + 1` for the `n` elements before it in its parent.
+ */
+internal class EpubSemanticStreamExtraction(
+    private val navigation: EpubSpineNavigation,
+    private val documentIndex: Int,
+    sizeHint: Int,
+    cancellationCheckpoint: () -> Unit,
+) : SemanticXmlHandler {
+    private class Frame(val path: String, val group: String, val skip: Boolean) {
+        /** How many elements this one has had so far: the number of the element a text node after them is in the CFI of. */
+        var children = 0
+        val text = StringBuilder()
+        var hasNonBlank = false
+
+        /** The text was blank and longer than the semantic text may be: it is not kept, and it is refused if anything that is not blank follows it. */
+        var overlongBlank = false
+    }
+
+    private val spine = navigation.representation.documents.getOrNull(documentIndex)
+        ?: throw IllegalArgumentException("EPUB semantic document index is out of range")
+    private val packageStep = (documentIndex + 1) * 2
+    private val canonical = StringBuilder(minOf(MAX_EPUB_SEMANTIC_TEXT_UTF16, maxOf(sizeHint, MIN_CANONICAL_CAPACITY)))
+    private val blocks = ArrayList<EpubSemanticTextBlock>()
+    private val frames = ArrayList<Frame>()
+    private var rootChildren = 0
+    private var inBody = false
+    private var lastGroup: String? = null
+    private val stream = SemanticXmlStream(this, cancellationCheckpoint, MAX_EPUB_SEMANTIC_XHTML_BYTES)
+
+    fun feed(bytes: ByteArray, offset: Int, count: Int) = stream.feed(bytes, offset, count)
+
+    fun finish(): EpubSemanticDocument {
+        stream.finish()
+        require(blocks.isNotEmpty()) { "EPUB content document contains no readable body text" }
+        return EpubSemanticDocument(
+            representationId = navigation.representationId,
+            resourceId = spine.resourceId,
+            resourceHref = spine.href,
+            documentIndex = documentIndex,
+            canonicalText = canonical.toString(),
+            blocks = blocks,
+        )
+    }
+
+    override fun startElement(element: XmlElement, depth: Int) {
+        when {
+            depth == 0 -> require(element.localName.equals("html", ignoreCase = true)) {
+                "EPUB content document has the wrong root element"
+            }
+            depth == 1 -> {
+                rootChildren++
+                if (element.localName.equals("body", ignoreCase = true)) {
+                    val path = "/${rootChildren * 2}"
+                    frames += Frame(path = path, group = path, skip = false)
+                    inBody = true
+                }
+            }
+            inBody -> {
+                val parent = frames.last()
+                // The text before this element is a node of its own, which comes before what is in the element.
+                flush(parent)
+                parent.children++
+                val name = element.localName.lowercase()
+                val path = "${parent.path}/${parent.children * 2}"
+                frames += Frame(
+                    path = path,
+                    group = if (name in SEMANTIC_BLOCK_ELEMENTS) path else parent.group,
+                    skip = parent.skip || name in NON_SEMANTIC_ELEMENTS,
                 )
             }
         }
-        require(output.isNotEmpty()) {
-            "EPUB content document has no readable body element"
+    }
+
+    override fun text(text: String) {
+        val frame = frames.lastOrNull()?.takeUnless { it.skip } ?: return
+        val blank = text.all { it.isWhitespace() }
+        if (frame.overlongBlank) {
+            require(blank) { "EPUB semantic text exceeds the configured limit" }
+            return
+        }
+        frame.text.append(text)
+        if (!blank) frame.hasNonBlank = true
+        if (frame.hasNonBlank) {
+            // It is a text node of the document, so it has to fit what is left of the text the document may have.
+            require(canonical.length.toLong() + frame.text.length <= MAX_EPUB_SEMANTIC_TEXT_UTF16) {
+                "EPUB semantic text exceeds the configured limit"
+            }
+        } else if (frame.text.length > MAX_EPUB_SEMANTIC_TEXT_UTF16) {
+            frame.text.setLength(0)
+            frame.text.trimToSize()
+            frame.overlongBlank = true
         }
     }
 
-    private fun collectElement(
-        element: XmlElement,
-        elementPath: String,
-        blockGroupPath: String,
-        packageStep: Int,
-        ignored: Boolean,
-        output: MutableList<CollectedTextRun>,
-        cancellationCheckpoint: () -> Unit,
-    ) {
-        cancellationCheckpoint()
-        val localName = element.localName.lowercase()
-        val skip = ignored || localName in NON_SEMANTIC_ELEMENTS
-        val currentBlockGroup = if (localName in SEMANTIC_BLOCK_ELEMENTS) elementPath else blockGroupPath
-        var elementOrdinal = 0
-        element.content.forEach { node ->
-            cancellationCheckpoint()
-            when (node) {
-                is XmlContentNode.Text -> {
-                    // EPUB CFI character-data steps are positioned between element siblings:
-                    // `/1` before the first element, `/3` after it, `/5` after the second, etc.
-                    // The bounded parser coalesces adjacent character data, so the number of
-                    // preceding element siblings is the authoritative DOM text-node identity.
-                    val textStep = elementOrdinal * 2 + 1
-                    if (!skip && node.value.isNotBlank()) {
-                        output += CollectedTextRun(
-                            text = node.value,
-                            cfiBase = "epubcfi(/6/$packageStep!$elementPath/$textStep:0)",
-                            blockGroupPath = currentBlockGroup,
-                        )
-                    }
-                }
-                is XmlContentNode.Element -> {
-                    elementOrdinal++
-                    collectElement(
-                        element = node.value,
-                        elementPath = "$elementPath/${elementOrdinal * 2}",
-                        blockGroupPath = currentBlockGroup,
-                        packageStep = packageStep,
-                        ignored = skip,
-                        output = output,
-                        cancellationCheckpoint = cancellationCheckpoint,
-                    )
-                }
-            }
+    override fun endElement(element: XmlElement, depth: Int) {
+        if (depth == 0 || !inBody) return
+        flush(frames.last())
+        frames.removeAt(frames.lastIndex)
+        if (depth == 1) inBody = false
+    }
+
+    /** Makes a text node of what [frame] has read since its last element, if it is not blank. */
+    private fun flush(frame: Frame) {
+        if (frame.hasNonBlank) {
+            require(blocks.size < MAX_EPUB_SEMANTIC_BLOCKS) { "EPUB content document has too many text nodes" }
+            val cfiBase = "epubcfi(/6/$packageStep!${frame.path}/${frame.children * 2 + 1}:0)"
+            if (blocks.isNotEmpty() && lastGroup != frame.group) canonical.append('\n')
+            val start = canonical.length
+            canonical.append(frame.text)
+            require(canonical.length <= MAX_EPUB_SEMANTIC_TEXT_UTF16) { "EPUB semantic text exceeds the configured limit" }
+            blocks += EpubSemanticTextBlock(
+                blockId = Sha256.hex("epub-semantic:${navigation.representationId}:${spine.resourceId}:$cfiBase".encodeToByteArray()),
+                startUtf16 = start,
+                endUtf16 = canonical.length,
+                cfiBase = cfiBase,
+            )
+            lastGroup = frame.group
         }
+        frame.text.setLength(0)
+        if (frame.text.capacity() > FRAME_TEXT_KEPT_CAPACITY) frame.text.trimToSize()
+        frame.hasNonBlank = false
     }
 }
 
@@ -472,7 +486,10 @@ public interface EpubSemanticDocuments {
     ): EpubSemanticDocument
 }
 
-/** Reads one immutable XHTML body and verifies its declared digest before semantic parsing. */
+/**
+ * Reads one immutable XHTML body, in slices, and makes its semantic document as the slices come; the declared digest and size are verified
+ * once the whole body has been read, before the document is given out (a body that fails is never given, whatever it parsed as).
+ */
 public class EpubSemanticDocumentFactory(
     private val blobStore: ContentBlobStore,
 ) : EpubSemanticDocuments {
@@ -481,31 +498,29 @@ public class EpubSemanticDocumentFactory(
         documentIndex: Int,
         resourceReadGate: EpubResourceReadGate,
     ): EpubSemanticDocument {
-        val document = navigation.representation.documents.getOrNull(documentIndex)
-            ?: throw IllegalArgumentException("EPUB semantic document index is out of range")
-        val resource = navigation.representation.packageGraph.resources.singleOrNull { candidate ->
-            candidate.id == document.resourceId && candidate.href == document.href
-        } ?: throw IllegalArgumentException("EPUB semantic spine resource is unavailable")
-        require(
-            resource.mediaType.equals("application/xhtml+xml", ignoreCase = true) ||
-                resource.mediaType.equals("text/html", ignoreCase = true),
-        ) { "EPUB semantic resource is not an HTML document" }
-        val reference = resource.resource.blob
-        require(reference.byteSize <= MAX_EPUB_SEMANTIC_XHTML_BYTES) {
-            "EPUB XHTML exceeds the semantic extraction limit"
-        }
-        val bytes = requireNotNull(resourceReadGate.read { blobStore.read(reference) }) {
-            "EPUB semantic resource read was denied or unavailable"
-        }
-        try {
-            require(
-                bytes.size.toLong() == reference.byteSize &&
-                    Sha256.hex(bytes) == reference.plaintextDigest,
-            ) { "EPUB semantic resource failed integrity verification" }
-            return EpubSemanticExtractor.extract(navigation, documentIndex, bytes)
-        } finally {
-            bytes.fill(0)
-        }
+        val reference = bodyOf(navigation, documentIndex)
+        var document: EpubSemanticDocument? = null
+        requireNotNull(
+            resourceReadGate.read {
+                val lease = blobStore.openRead(reference)
+                if (lease == null) {
+                    null
+                } else {
+                    try {
+                        val read = VerifiedSemanticRead(reference, navigation, documentIndex) {}
+                        while (true) {
+                            val chunk = lease.readChunk() ?: break
+                            read.feed(chunk)
+                        }
+                        document = read.finish()
+                        byteArrayOf(1)
+                    } finally {
+                        lease.close()
+                    }
+                }
+            },
+        ) { "EPUB semantic resource read was denied or unavailable" }
+        return checkNotNull(document)
     }
 
     override suspend fun createCancellable(
@@ -513,6 +528,34 @@ public class EpubSemanticDocumentFactory(
         documentIndex: Int,
         resourceReadGate: EpubResourceReadGate,
     ): EpubSemanticDocument {
+        val reference = bodyOf(navigation, documentIndex)
+        val authorizationProbe = requireNotNull(resourceReadGate.read { byteArrayOf(1) }) {
+            "EPUB semantic resource read was denied or unavailable"
+        }
+        authorizationProbe.fill(0)
+        if (reference.byteSize > blobStore.maximumBlobSizeBytes) {
+            throw ContentBlobStoreException.SizeLimitExceeded(reference.byteSize, blobStore.maximumBlobSizeBytes)
+        }
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        val lease = blobStore.openRead(reference) ?: throw ContentBlobStoreException.CorruptBlob(reference.blobId)
+        try {
+            val read = VerifiedSemanticRead(reference, navigation, documentIndex) { context.ensureActive() }
+            while (true) {
+                context.ensureActive()
+                val chunk = lease.readChunk() ?: break
+                read.feed(chunk)
+                yield()
+            }
+            context.ensureActive()
+            return read.finish()
+        } finally {
+            lease.close()
+        }
+    }
+
+    /** The body of the XHTML resource of the document [documentIndex], which must be one the extraction reads. */
+    private fun bodyOf(navigation: EpubSpineNavigation, documentIndex: Int): BlobRef {
         val document = navigation.representation.documents.getOrNull(documentIndex)
             ?: throw IllegalArgumentException("EPUB semantic document index is out of range")
         val resource = navigation.representation.packageGraph.resources.singleOrNull { candidate ->
@@ -523,24 +566,63 @@ public class EpubSemanticDocumentFactory(
                 resource.mediaType.equals("text/html", ignoreCase = true),
         ) { "EPUB semantic resource is not an HTML document" }
         val reference = resource.resource.blob
+        reference.validate()
         require(reference.byteSize <= MAX_EPUB_SEMANTIC_XHTML_BYTES) {
             "EPUB XHTML exceeds the semantic extraction limit"
         }
-        val authorizationProbe = requireNotNull(resourceReadGate.read { byteArrayOf(1) }) {
-            "EPUB semantic resource read was denied or unavailable"
-        }
-        authorizationProbe.fill(0)
-        val bytes = blobStore.readSemanticBodyCancellable(reference)
+        return reference
+    }
+}
+
+/**
+ * The slices of one body made into its semantic document, and counted and digested as they go. A document that is not valid is not given up at
+ * once: the rest of the body is still read, because a body that is not what it was published as is refused for that, whatever it parsed as.
+ */
+private class VerifiedSemanticRead(
+    private val reference: BlobRef,
+    navigation: EpubSpineNavigation,
+    documentIndex: Int,
+    cancellationCheckpoint: () -> Unit,
+) {
+    private val digest = Sha256.Incremental()
+    private val extraction = EpubSemanticStreamExtraction(
+        navigation,
+        documentIndex,
+        reference.byteSize.coerceAtMost(MAX_EPUB_SEMANTIC_XHTML_BYTES).toInt(),
+        cancellationCheckpoint,
+    )
+    private var count = 0L
+    private var invalid: IllegalArgumentException? = null
+
+    /** Takes [chunk], which is cleared when it has been read. */
+    fun feed(chunk: ByteArray) {
         try {
-            currentCoroutineContext().ensureActive()
-            require(Sha256.hex(bytes) == reference.plaintextDigest) {
-                "EPUB semantic resource failed integrity verification"
+            require(chunk.isNotEmpty()) { "Blob reader returned an empty chunk before EOF" }
+            count += chunk.size
+            if (count > reference.byteSize) throw ContentBlobStoreException.SizeMismatch(reference.byteSize, count)
+            digest.update(chunk)
+            if (invalid == null) {
+                try {
+                    extraction.feed(chunk, 0, chunk.size)
+                } catch (refused: IllegalArgumentException) {
+                    invalid = refused
+                }
             }
-            currentCoroutineContext().ensureActive()
-            return EpubSemanticExtractor.extractCancellable(navigation, documentIndex, bytes)
         } finally {
-            bytes.fill(0)
+            chunk.fill(0)
         }
+    }
+
+    fun finish(): EpubSemanticDocument {
+        if (count != reference.byteSize) throw ContentBlobStoreException.SizeMismatch(reference.byteSize, count)
+        val hash = digest.finish().joinToString("") { byte -> byte.toUByte().toString(HEX_RADIX).padStart(2, '0') }
+        require(hash == reference.plaintextDigest) { "EPUB semantic resource failed integrity verification" }
+        invalid?.let { throw it }
+        return extraction.finish()
+    }
+
+    private companion object {
+        const val HEX_RADIX = 16
     }
 }
 
@@ -561,52 +643,6 @@ public fun ReadingLocator.Epub.withRelativeTextOffset(
         offsetHint = currentDocumentOffset + deltaUtf16,
         quote = quote,
     )
-}
-
-private data class CollectedTextRun(
-    val text: String,
-    val cfiBase: String,
-    val blockGroupPath: String,
-)
-
-/**
- * EPUB XHTML commonly carries a legacy public DOCTYPE. We never resolve it (or any entity from
- * it), but the semantic parser may safely discard one bounded declaration without weakening the
- * stricter OPF/container parser used during acquisition.
- */
-private fun semanticXmlBytes(source: ByteArray, cancellationCheckpoint: () -> Unit): ByteArray {
-    var text = StrictTextDecoder.decode(
-        source,
-        normalizeLineEndings = true,
-        cancellationCheckpoint = cancellationCheckpoint,
-    ).text
-    cancellationCheckpoint()
-    val doctypeStart = text.indexOf("<!DOCTYPE", ignoreCase = true)
-    if (doctypeStart >= 0) {
-        val doctypeEnd = text.indexOf('>', doctypeStart + 9)
-        require(doctypeEnd >= 0 && doctypeEnd - doctypeStart <= MAX_EPUB_DOCTYPE_CHARS) {
-            "EPUB XHTML DOCTYPE is invalid or too large"
-        }
-        val declaration = text.substring(doctypeStart, doctypeEnd + 1)
-        require('[' !in declaration && ']' !in declaration && declaration.count { it == '<' } == 1) {
-            "EPUB XHTML internal entity subsets are not supported"
-        }
-        require(text.substring(0, doctypeStart).none { it == '<' } ||
-            text.substring(0, doctypeStart).trimStart().startsWith("<?xml")) {
-            "EPUB XHTML DOCTYPE must precede the document element"
-        }
-        text = text.removeRange(doctypeStart, doctypeEnd + 1)
-    }
-    // The bounded parser receives canonical UTF-8 bytes, so keep an optional declaration honest.
-    XML_DECLARATION_ENCODING.find(text.take(MAX_XML_DECLARATION_SCAN_CHARS))?.let { match ->
-        cancellationCheckpoint()
-        text = text.replaceRange(
-            match.range,
-            match.groupValues[1] + "UTF-8" + match.groupValues[3],
-        )
-    }
-    cancellationCheckpoint()
-    return text.encodeToByteArray()
 }
 
 private fun cfiTextOffset(cfi: String): Int {
@@ -646,46 +682,6 @@ private fun isWellFormedSelection(value: String): Boolean {
     return true
 }
 
-private suspend fun ContentBlobStore.readSemanticBodyCancellable(
-    reference: dev.shinsou.kmp.domain.content.BlobRef,
-): ByteArray {
-    reference.validate()
-    if (reference.byteSize > Int.MAX_VALUE.toLong() || reference.byteSize > maximumBlobSizeBytes) {
-        throw ContentBlobStoreException.SizeLimitExceeded(
-            reference.byteSize,
-            minOf(Int.MAX_VALUE.toLong(), maximumBlobSizeBytes),
-        )
-    }
-    currentCoroutineContext().ensureActive()
-    val lease = openRead(reference) ?: throw ContentBlobStoreException.CorruptBlob(reference.blobId)
-    val output = ByteArray(reference.byteSize.toInt())
-    var offset = 0
-    // A failed or cancelled read must not leave partial plaintext behind in the buffer.
-    var complete = false
-    try {
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            val chunk = lease.readChunk() ?: break
-            require(chunk.isNotEmpty()) { "Blob reader returned an empty chunk before EOF" }
-            if (chunk.size > output.size - offset) {
-                throw ContentBlobStoreException.SizeMismatch(reference.byteSize, (offset + chunk.size).toLong())
-            }
-            chunk.copyInto(output, destinationOffset = offset)
-            offset += chunk.size
-            chunk.fill(0)
-            yield()
-        }
-        if (offset != output.size) {
-            throw ContentBlobStoreException.SizeMismatch(reference.byteSize, offset.toLong())
-        }
-        complete = true
-        return output
-    } finally {
-        if (!complete) output.fill(0)
-        lease.close()
-    }
-}
-
 private val NON_SEMANTIC_ELEMENTS: Set<String> = setOf(
     "head",
     "script",
@@ -710,8 +706,7 @@ private const val MAX_EPUB_POINT_QUOTE_EXACT_UTF16: Int = 48
 private const val MAX_EPUB_QUOTE_CONTEXT_UTF16: Int = 64
 private const val MAX_SELECTION_OCCURRENCES: Int = 10_000
 private const val MAX_SELECTION_SEARCH_WINDOW_UTF16: Int = 128 * 1024
-private const val SEMANTIC_CANCELLATION_INTERVAL: Int = 256
-private const val MAX_EPUB_DOCTYPE_CHARS: Int = 2_048
-private const val MAX_XML_DECLARATION_SCAN_CHARS: Int = 1_024
-private val XML_DECLARATION_ENCODING =
-    Regex("(?i)(<\\?xml[^>]*?encoding\\s*=\\s*([\"']))[^\"']+([\"'][^>]*?\\?>)")
+/** The bytes of the document the extraction is given at a time when it has them all. */
+private const val SEMANTIC_SLICE_BYTES: Int = 64 * 1024
+private const val MIN_CANONICAL_CAPACITY: Int = 256
+private const val FRAME_TEXT_KEPT_CAPACITY: Int = 8 * 1024

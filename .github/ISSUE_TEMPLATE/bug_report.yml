@@ -9,8 +9,8 @@ body:
         **安全漏洞請勿在此回報**，請依 [SECURITY.md](https://github.com/aluo96078/shinsoux/blob/master/SECURITY.md) 寄信。
         **Do not report security vulnerabilities here.** Follow SECURITY.md instead.
 
-        外掛抓不到內容、網站改版等來源問題，請回報至 [shinsou_plugin](https://github.com/aluo96078/shinsou_plugin/issues)。
-        Source issues (broken sources, site changes) belong in shinsou_plugin.
+        外掛抓不到內容、網站改版等來源問題，請回報給該外掛的發佈者（外掛所在的儲存庫）。
+        Source issues (broken sources, site changes) belong with the plugin's publisher (the repository it came from).
 
   - type: dropdown
     id: platform
@@ -46,7 +46,7 @@ body:
     attributes:
       label: 相關的外掛與來源（若有）/ Related plugin and source (if any)
       description: 套件 ID、版本與儲存庫 / Package ID, version, and repository
-      placeholder: dev.shinsou.example 1.2.0 (shinsou_plugin)
+      placeholder: dev.shinsou.example 1.2.0 (https://example.com/plugins/index.json)
 
   - type: textarea
     id: steps

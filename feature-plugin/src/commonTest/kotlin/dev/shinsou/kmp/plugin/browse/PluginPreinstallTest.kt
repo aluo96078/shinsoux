@@ -10,12 +10,15 @@ import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -33,6 +36,9 @@ import dev.shinsou.kmp.plugin.model.PluginInstallKeys
 import dev.shinsou.kmp.plugin.model.PluginManifest
 import dev.shinsou.kmp.plugin.model.PluginRuntimePermission
 import dev.shinsou.kmp.plugin.model.SourceIndexEntry
+import dev.shinsou.kmp.plugin.network.PluginHostResolution
+import dev.shinsou.kmp.plugin.network.PluginHostResolver
+import dev.shinsou.kmp.plugin.network.PluginHttpRequest
 import dev.shinsou.kmp.plugin.network.PluginHttpResponse
 import dev.shinsou.kmp.plugin.network.PluginHttpTransport
 import dev.shinsou.kmp.plugin.network.PluginNetworkClient
@@ -56,6 +62,7 @@ import dev.shinsou.kmp.plugin.trust.PluginDeveloperModeStore
 import dev.shinsou.kmp.plugin.trust.PluginPackageSecurity
 import dev.shinsou.kmp.plugin.trust.PluginVerifier
 import dev.shinsou.kmp.plugin.trust.PublisherExecutionTierGate
+import dev.shinsou.kmp.plugin.trust.PublisherRepositoryTrustPolicy
 import dev.shinsou.kmp.plugin.trust.PublisherRevocationStore
 import dev.shinsou.kmp.plugin.trust.PublisherTrustStore
 import dev.shinsou.kmp.plugin.trust.RepositoryTrustPolicies
@@ -86,8 +93,16 @@ class PluginPreinstallTest {
         override val packages: StateFlow<List<AccountPackage>> = flow
     }
 
-    /** [onRequest] sees every URL the repository client asks for, before it is answered. */
-    private inner class Harness(directory: Directory, onRequest: suspend (String) -> Unit = {}) {
+    /**
+     * [onRequest] sees every URL the repository client asks for, before it is answered. With
+     * [publisherDocuments] the client pins the trusted publisher's key and answers every request
+     * of the repository through it (the publisher documents and the downloads alike).
+     */
+    private inner class Harness(
+        directory: Directory,
+        publisherDocuments: (suspend (String) -> PluginHttpResponse)? = null,
+        onRequest: suspend (String) -> Unit = {},
+    ) {
         val keyValues = InMemoryPluginKeyValueStore()
         val packages = InMemoryPluginPackageStore()
         val sandbox = Engine()
@@ -98,12 +113,30 @@ class PluginPreinstallTest {
         val storage = KeyValuePluginStorage(keyValues)
         val developer = PluginDeveloperModeStore(keyValues)
         val repositories = KeyValueExtensionRepositoryStore(keyValues)
-        val client = ExtensionRepositoryClient(
-            HttpClient(MockEngine { request -> onRequest(request.url.toString()); respond(SCRIPT) }),
-            cacheToken = { 1L },
-            repositoryTrustPolicy = RepositoryTrustPolicies.UNSIGNED_DEVELOPER_COMPATIBILITY,
-            developerRepository = developer::admitsRepository,
-        )
+        val client = if (publisherDocuments == null) {
+            ExtensionRepositoryClient(
+                HttpClient(MockEngine { request -> onRequest(request.url.toString()); respond(SCRIPT) }),
+                cacheToken = { 1L },
+                repositoryTrustPolicy = RepositoryTrustPolicies.UNSIGNED_DEVELOPER_COMPATIBILITY,
+                developerRepository = developer::admitsRepository,
+            )
+        } else {
+            ExtensionRepositoryClient(
+                HttpClient(MockEngine { respond(SCRIPT) }),
+                cacheToken = { 1L },
+                repositoryTrustPolicy = PublisherRepositoryTrustPolicy(
+                    publishers, blocklist, RepositoryTrustPolicies.UNSIGNED_DEVELOPER_COMPATIBILITY,
+                ),
+                repositorySecurityState = state,
+                repositoryHostResolver = PluginHostResolver { listOf("93.184.216.34") },
+                repositoryTransport = object : PluginHttpTransport {
+                    override suspend fun execute(request: PluginHttpRequest): PluginHttpResponse = error("resolved transport only")
+                    override suspend fun executeResolved(request: PluginHttpRequest, resolution: PluginHostResolution): PluginHttpResponse =
+                        publisherDocuments(request.url)
+                },
+                developerRepository = developer::admitsRepository,
+            )
+        }
         val manager = PluginManager(
             repositoryClient = client,
             packageStore = packages,
@@ -155,7 +188,7 @@ class PluginPreinstallTest {
         }
 
         fun packageFor(publisher: String, pluginId: String = PLUGIN_ID) = AccountPackage(
-            packageId = PluginInstallKeys.installKey(pluginId, publisher, fromLegacyCommunityRepository = false),
+            packageId = PluginInstallKeys.installKey(pluginId, publisher),
             repositoryUrl = REPOSITORY.baseUrl,
             name = "Tier fixture",
             version = "1.0.0",
@@ -317,8 +350,44 @@ class PluginPreinstallTest {
         assertEquals(1, h.packages.list().size, "tried again once the wait is over")
     }
 
+    @Test
+    fun aPublisherWhoseRotationDoesNotArriveInstallsNothingAndTheIndexIsNotFetched() = runTest {
+        var rotationArrives = false
+        val h = Harness(Directory(), publisherDocuments = { url ->
+            if (PublisherTrustStore.ROTATION_DOCUMENT_ID in url && !rotationArrives) awaitCancellation()
+            PluginHttpResponse(404, ByteArray(0))
+        })
+        val publisher = h.trustPublisher()
+        h.repositories.put(REPOSITORY)
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val adapter = h.withDirectory(Directory(listOf(h.packageFor(publisher))), dispatcher)
+        val clock = TestTimeSource()
+        adapter.preinstallClock = clock
+        adapter.preinstallRetryDelay = 10.minutes
+        var fetches = 0
+        adapter.indexSnapshotFetcher = { _ ->
+            fetches++
+            RepositoryIndexSnapshot(RepositoryIndex.Plugins(listOf(entry())), RepositoryIndexAdmission())
+        }
+
+        // The repository was never refreshed, so the pre-install fetches its own index; before that it
+        // must resolve the publisher's documents, and the rotation never answers (a 4s deadline).
+        adapter.preinstallAccountPackages()
+        assertEquals(0, fetches, "no index is fetched under a key that may already be rotated away")
+        assertTrue(h.packages.list().isEmpty())
+
+        // Once the documents answer (404: nothing published), the pre-install reaches the index again.
+        rotationArrives = true
+        clock += 11.minutes
+        adapter.preinstallAccountPackages()
+        assertEquals(1, fetches)
+    }
+
     /** The harness adapter with its directory replaced (the directory is a constructor argument). */
-    private fun Harness.withDirectory(directory: Directory): PluginBrowseAdapter = PluginBrowseAdapter(
+    private fun Harness.withDirectory(
+        directory: Directory,
+        dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    ): PluginBrowseAdapter = PluginBrowseAdapter(
         manager = manager,
         repositoryClient = client,
         repositoryStore = repositories,
@@ -327,6 +396,7 @@ class PluginPreinstallTest {
         trustStore = KeyValuePluginTrustStore(keyValues),
         packageSecurity = PluginPackageSecurity(publishers, revocations, blocklist, client),
         accountPackages = directory,
+        defaultDispatcher = dispatcher,
     ).also { adapter ->
         adapter.indexSnapshotFetcher = { _ ->
             RepositoryIndexSnapshot(RepositoryIndex.Plugins(listOf(entry())), if (signed) RepositoryIndexAdmission() else null)

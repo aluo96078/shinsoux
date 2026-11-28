@@ -47,6 +47,8 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
+import dev.shinsou.kmp.ui.work.formatWorkBytes
+import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
@@ -134,6 +136,12 @@ public fun MoreScreen(
     modifier: Modifier = Modifier,
     /** A local import is still running: the card shows it and does not start another. */
     localImportInProgress: Boolean = false,
+    /**
+     * Bytes an import that did not finish left in the content store (docs/architecture/0011 section 3.8): importing the same file again continues
+     * from them. A card says so, and offers [onDiscardInterruptedImports]; nothing is shown for none, or for a few bytes.
+     */
+    interruptedImportBytes: Long = 0L,
+    onDiscardInterruptedImports: () -> Unit = {},
 ) {
     val strings = LocalShinsouStrings.current
     val rows = listOf(
@@ -185,10 +193,63 @@ public fun MoreScreen(
             item("local-content-import-encoding") {
                 LocalImportEncodingRow(enabled = !localImportInProgress, onClick = { onImportLocal(false, true) })
             }
+            if (interruptedImportBytes >= INTERRUPTED_IMPORT_NOTICE_MIN_BYTES && !localImportInProgress) {
+                item("interrupted-import") {
+                    InterruptedImportCard(interruptedImportBytes, onDiscardInterruptedImports)
+                }
+            }
             items(rows, key = { it.destination.name }) { row ->
                 MoreRowCard(row, onClick = { onOpen(row.destination) })
             }
         }
+    }
+}
+
+/** What an interrupted import leaves must be at least this much to be worth a card (a mebibyte). */
+internal const val INTERRUPTED_IMPORT_NOTICE_MIN_BYTES: Long = 1024L * 1024L
+
+/**
+ * Says that an import which did not finish left [bytes] of its chapters in storage, that importing the same file again continues
+ * from them, and lets the user give them up (after a confirmation: the next import then starts over).
+ */
+@Composable
+private fun InterruptedImportCard(bytes: Long, onDiscard: () -> Unit) {
+    val strings = LocalShinsouStrings.current
+    var confirming by remember { mutableStateOf(false) }
+    Surface(
+        shape = RoundedCornerShape(13.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth().testTag("interrupted-import-card"),
+    ) {
+        Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(strings.text(StringKey.INTERRUPTED_IMPORT_TITLE), style = MaterialTheme.typography.titleSmall)
+            Text(
+                strings.text(StringKey.INTERRUPTED_IMPORT_BODY, formatWorkBytes(bytes)),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = { confirming = true }, modifier = Modifier.testTag("interrupted-import-discard")) {
+                    Text(strings.text(StringKey.INTERRUPTED_IMPORT_DISCARD))
+                }
+            }
+        }
+    }
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            text = { Text(strings.text(StringKey.INTERRUPTED_IMPORT_DISCARD_CONFIRM)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirming = false
+                        onDiscard()
+                    },
+                    modifier = Modifier.testTag("interrupted-import-confirm"),
+                ) { Text(strings.text(StringKey.INTERRUPTED_IMPORT_DISCARD)) }
+            },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text(strings.cancel) } },
+        )
     }
 }
 

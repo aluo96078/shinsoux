@@ -454,6 +454,10 @@ internal class NovelSectionedPagination(
         return real[local].sourceStartUtf16
     }
 
+    /** Whether the section holding [offsetUtf16] is measured and has pages to show (an empty one is skipped by [reveal]). */
+    fun hasMeasuredPagesAt(offsetUtf16: Int): Boolean =
+        !measured[novelSectionIndexFor(sectionStarts, offsetUtf16)].isNullOrEmpty()
+
     /**
      * The reader, at [fromOffsetUtf16] until now, arrived on [page]: [reveal]s it in the
      * direction of travel (backward when the placeholder lies before where the reader was, as
@@ -561,7 +565,9 @@ internal class NovelSectionedPagination(
         // A text page that another text page follows is full: what it holds is what a page
         // holds. Not an image, not text an image cut short, not a section's last page.
         pages.zipWithNext().forEach { (page, next) ->
-            if (page is NovelVisualPage.Text && next is NovelVisualPage.Text) {
+            val full = page is NovelVisualPage.Text && next is NovelVisualPage.Text ||
+                page is NovelVisualPage.Rich && !page.fullPage && next is NovelVisualPage.Rich
+            if (full) {
                 fullChars += next.sourceStartUtf16 - page.sourceStartUtf16
                 fullPages++
             }

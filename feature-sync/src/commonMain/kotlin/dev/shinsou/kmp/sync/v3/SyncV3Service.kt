@@ -4,6 +4,7 @@ import app.cash.sqldelight.db.SqlDriver
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.domain.model.Manga
+import dev.shinsou.kmp.content.acquisition.SyncedLocalSource
 import dev.shinsou.kmp.domain.model.Publication
 import dev.shinsou.kmp.domain.model.PublicationKey
 import dev.shinsou.kmp.domain.model.SourceKey
@@ -90,7 +91,7 @@ public class SyncV3Service internal constructor(
     private val dirty = SyncDirtyTracker(context, clocks, triggers::signalDirty)
     private val promoter = SyncPromoter(context) { dirty.installedPackages }
     private val puller = SyncPuller(context, tokens, clocks, SyncPullHooks(resolveCreatableSource, triggers::signalDirty))
-    private val pusher = SyncPusher(context, tokens, puller)
+    private val pusher = SyncPusher(context, tokens, puller, clocks)
     private val social = SyncSocialClient(context, tokens)
     @Volatile private var lastApplySources: String? = null
 
@@ -546,6 +547,23 @@ public class SyncV3Service internal constructor(
         if (store.meta(META_SIGNED_IN) != "1" || url.isBlank()) return@offCaller
         dirty.markRepositoryForgotten(url)
         triggers.signalDirty()
+    }
+
+    /**
+     * How the local texts the account's other devices hold were made, for the books this device has not imported yet ([SyncLocalSource]):
+     * importing the file under any name then makes the very publication they hold, and what sync parked for it is applied. Reads the
+     * sync tables, so not for the UI thread; empty when signed out.
+     */
+    public fun waitingLocalSources(): List<SyncedLocalSource> {
+        if (store.meta(META_SIGNED_IN) != "1") return emptyList()
+        return runCatching {
+            store.localLibraryWaitingForContent().mapNotNull { record ->
+                SyncLocalSource.parse(record.key, record.state.fields[SyncLocalSource.FIELD]?.value)
+            }
+        }.getOrElse {
+            Log.warn("Sync", it) { "Reading the books other devices hold failed" }
+            emptyList()
+        }
     }
 
     /** Re-evaluates server records that were waiting for a title, chapter or source (no network). */

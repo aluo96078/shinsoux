@@ -49,7 +49,6 @@ import dev.shinsou.kmp.plugin.storage.PluginPackageStore
 import dev.shinsou.kmp.plugin.trust.ExecutionTierResolver
 import dev.shinsou.kmp.plugin.trust.KeyValueRepositorySecurityStateStore
 import dev.shinsou.kmp.plugin.trust.LocalPluginBlocklist
-import dev.shinsou.kmp.plugin.trust.OFFICIAL_SHINSOU_REPOSITORY_BASE_URL
 import dev.shinsou.kmp.plugin.trust.PluginBlockEntry
 import dev.shinsou.kmp.plugin.trust.PluginDeveloperModeStore
 import dev.shinsou.kmp.plugin.trust.PluginPackageSecurity
@@ -94,7 +93,8 @@ class PluginManagerExecutionTierTest {
         val state = KeyValueRepositorySecurityStateStore(keyValues)
         val publishers = PublisherTrustStore(keyValues, state)
         val revocations = PublisherRevocationStore(keyValues, publishers, state)
-        val blocklist = LocalPluginBlocklist(keyValues)
+        val blocklist = LocalPluginBlocklist(keyValues, commitGuard = publishers)
+        val trustTokens = HookedTrustTokens(KeyValuePluginTrustStore(keyValues))
         val storage = KeyValuePluginStorage(keyValues)
         val developer = PluginDeveloperModeStore(keyValues)
         val admission = KeyValuePluginEventGrantAdmission(keyValues, MutablePluginSystemEventAuthorizer())
@@ -108,7 +108,7 @@ class PluginManagerExecutionTierTest {
         val manager = PluginManager(
             repositoryClient = client,
             packageStore = packages,
-            verifier = PluginVerifier(KeyValuePluginTrustStore(keyValues)),
+            verifier = PluginVerifier(trustTokens),
             runtimeFactory = SandboxOnlyScriptPluginRuntimeFactory(sandbox.takeIf { withSandbox }),
             environment = ScriptPluginEnvironment(
                 network = PluginNetworkClient(transport = PluginHttpTransport { PluginHttpResponse(200, ByteArray(0)) }, storage = storage),
@@ -314,6 +314,137 @@ class PluginManagerExecutionTierTest {
         assertNotNull(again.manager.source(again.sourceId()))
     }
 
+    /** The publisher's key-revocation document, signed by its current key. */
+    private suspend fun keyRevocation(key: dev.shinsou.kmp.crypto.SodiumKeyPair, publisher: String) = signedPublisherEnvelope(
+        key, REPOSITORY.baseUrl, RepositorySignedDocumentType.KEY_REVOKED, PublisherTrustStore.KEY_REVOKED_DOCUMENT_ID, 1,
+        kotlinx.serialization.json.buildJsonObject {
+            put("publisherId", kotlinx.serialization.json.JsonPrimitive(publisher))
+            put("revokedKeyFingerprint", kotlinx.serialization.json.JsonPrimitive(publisherRoot(key).fingerprint))
+        },
+    )
+
+    /**
+     * Runs [change] once, inside the install, after its first trust check and before its commit (the
+     * verifier's trust-token lookup sits between the two), then asserts that nothing was installed.
+     */
+    private suspend fun Host.assertChangeDuringInstallStopsIt(expected: kotlin.reflect.KClass<out Throwable>, change: suspend () -> Unit) {
+        var applied = false
+        trustTokens.beforeLookup = {
+            trustTokens.beforeLookup = null
+            change()
+            applied = true
+        }
+        val error = assertFails { manager.install(REPOSITORY, entry()) }
+        assertTrue(applied, "the change ran between the checks")
+        assertTrue(expected.isInstance(error), "expected ${expected.simpleName}, got $error")
+        assertTrue(packages.list().isEmpty(), "no package is left behind")
+        assertTrue(manager.installedPlugins().isEmpty())
+        assertTrue(sandbox.created.isEmpty())
+    }
+
+    @Test
+    fun aWithdrawalStoredAfterTheFirstCheckStopsTheInstallBeforeItsCommit() = runTest {
+        val host = Host()
+        val publisher = host.trustPublisher()
+        val key = keys.last()
+        val digest = Sha256.hex(SCRIPT.encodeToByteArray())
+        host.assertChangeDuringInstallStopsIt(PublisherTrustException.NotInstallable::class) {
+            host.revocations.applyRevocations(
+                REPOSITORY.baseUrl,
+                signedRevocations(key, REPOSITORY.baseUrl, publisher, artifacts = listOf(digest), expiresAt = 10_000, sequence = 2),
+            )
+        }
+    }
+
+    @Test
+    fun aKeyRevocationStoredAfterTheFirstCheckStopsTheInstallBeforeItsCommit() = runTest {
+        val host = Host()
+        val publisher = host.trustPublisher()
+        val key = keys.last()
+        host.assertChangeDuringInstallStopsIt(PublisherTrustException.KeyRevoked::class) {
+            host.publishers.applyKeyRevocation(REPOSITORY.baseUrl, keyRevocation(key, publisher))
+        }
+    }
+
+    @Test
+    fun aBlockAddedAfterTheFirstCheckStopsTheInstallBeforeItsCommit() = runTest {
+        val host = Host()
+        host.trustPublisher()
+        val digest = Sha256.hex(SCRIPT.encodeToByteArray())
+        host.assertChangeDuringInstallStopsIt(PublisherTrustException.Blocked::class) {
+            host.blocklist.block(PluginBlockEntry.Artifact(digest))
+        }
+    }
+
+    @Test
+    fun anUpdateWithdrawnDuringItsInstallLeavesTheInstalledVersion() = runTest {
+        val host = Host()
+        val publisher = host.trustPublisher()
+        val key = keys.last()
+        host.manager.install(REPOSITORY, entry())
+        val installed = assertNotNull(host.packages.get(host.key()))
+        host.script = "var source = { version: 2 };"
+        val updateDigest = Sha256.hex(host.script.encodeToByteArray())
+        host.trustTokens.beforeLookup = {
+            host.trustTokens.beforeLookup = null
+            host.revocations.applyRevocations(
+                REPOSITORY.baseUrl,
+                signedRevocations(key, REPOSITORY.baseUrl, publisher, artifacts = listOf(updateDigest), expiresAt = 10_000, sequence = 2),
+            )
+        }
+        assertFailsWith<PublisherTrustException.NotInstallable> { host.manager.install(REPOSITORY, entry("1.1.0", 2)) }
+        val kept = assertNotNull(host.packages.get(host.key()))
+        assertEquals(installed.metadata, kept.metadata)
+        assertTrue(installed.scriptBytes.contentEquals(kept.scriptBytes))
+    }
+
+    @Test
+    fun aWithdrawalOrBlockArrivingDuringTheCommitWaitsForIt() = runTest {
+        val packages = StallingPackageStore()
+        val host = Host(packages = packages)
+        val publisher = host.trustPublisher()
+        val key = keys.last()
+        val digest = Sha256.hex(SCRIPT.encodeToByteArray())
+        packages.stallNextPut = true
+        val install = launch { host.manager.install(REPOSITORY, entry()) }
+        packages.stalled.await()
+        // The install is inside its commit: a withdrawal must wait for it, not land in the middle.
+        val withdrawal = launch {
+            host.revocations.applyRevocations(
+                REPOSITORY.baseUrl,
+                signedRevocations(key, REPOSITORY.baseUrl, publisher, artifacts = listOf(digest), expiresAt = 10_000, sequence = 2),
+            )
+        }
+        val block = launch { host.blocklist.block(PluginBlockEntry.Artifact(digest)) }
+        try {
+            testScheduler.advanceUntilIdle()
+            assertTrue(digest !in host.revocations.revocations(publisher)!!.revokedArtifacts, "the withdrawal waits for the commit")
+            assertTrue(host.blocklist.entries().isEmpty(), "the block waits for the commit")
+        } finally {
+            // The stalled write runs NonCancellable: release it even when an assertion failed.
+            packages.release.complete(Unit)
+        }
+        install.join()
+        withdrawal.join()
+        block.join()
+        // Committed before both: installed, and they then make it inert at the next load.
+        assertNotNull(host.packages.get(host.key()))
+        assertTrue(digest in host.revocations.revocations(publisher)!!.revokedArtifacts)
+        assertEquals(listOf<PluginBlockEntry>(PluginBlockEntry.Artifact(digest)), host.blocklist.entries())
+    }
+
+    @Test
+    fun anInstallWithNoTrustChangeDuringItStillCommits() = runTest {
+        val host = Host()
+        val publisher = host.trustPublisher()
+        var looked = false
+        host.trustTokens.beforeLookup = { looked = true }
+        host.manager.install(REPOSITORY, entry())
+        assertTrue(looked)
+        assertEquals(publisher, assertNotNull(host.packages.get(host.key())).metadata.publisherId)
+        assertNotNull(host.manager.pendingEventGrantReview(host.key()))
+    }
+
     @Test
     fun aBlockedPublisherInstallsNothingNew() = runTest {
         val host = Host()
@@ -358,6 +489,27 @@ class PluginManagerExecutionTierTest {
         blocking.cancel()
         blocking.join()
         assertNull(host.manager.source(host.sourceId()))
+    }
+
+    @Test
+    fun anUpdateCancelledAfterItsCommitStillHydratesAndKeepsTheNewRuntime() = runTest {
+        val keyValues = CancellationPointKeyValueStore()
+        val packages = CancelAfterPutPackageStore()
+        val host = Host(keyValues, packages)
+        host.trustPublisher()
+        host.manager.install(REPOSITORY, entry())
+        host.manager.approveCurrentEventGrantReview(host.key(), emptySet())
+        assertNotNull(host.manager.source(host.sourceId()))
+        val createdBefore = host.sandbox.created.size
+        keyValues.yieldOnRead = true
+        lateinit var update: kotlinx.coroutines.Job
+        packages.afterNextPut = { update.cancel() }
+        update = launch { host.manager.install(REPOSITORY, entry("1.1.0", 2)) }
+        update.join()
+        assertTrue(update.isCancelled)
+        assertEquals("1.1.0", host.manager.installedPlugins().single().manifest.version)
+        assertTrue(host.sandbox.created.size > createdBefore, "the new runtime was built")
+        assertNotNull(host.manager.source(host.sourceId()), "a cancel after the commit must not unload the new runtime")
     }
 
     @Test
@@ -630,32 +782,7 @@ class PluginManagerExecutionTierTest {
     }
 
     @Test
-    fun aLegacyCommunityInstallKeepsItsGrantOnItsFirstSignedUpdate() = runTest {
-        val host = Host()
-        val withCookies = entry().copy(
-            runtimePermissions = setOf(PluginRuntimePermission.EXECUTE_SCRIPT, PluginRuntimePermission.NETWORK, PluginRuntimePermission.COOKIE_STORAGE),
-        )
-        // Installed while the community repository was unsigned: bare key, no publisher.
-        host.manager.install(COMMUNITY_REPOSITORY, withCookies)
-        assertNull(host.packages.get(PLUGIN_ID)!!.metadata.publisherId)
-        val review = assertNotNull(host.manager.pendingEventGrantReview(PLUGIN_ID))
-        val selection = dev.shinsou.kmp.plugin.events.PluginGrantSelection(emptySet(), review.requestedRuntimePermissions, emptySet())
-        // As the user approved it then (it ran in the reviewed tier, which this fixture is not in).
-        host.admission.approve(review.artifact, emptySet(), selection)
-
-        // The user trusts the publisher that now signs the URL; its update asks for nothing new.
-        val publisher = host.trustPublisher(COMMUNITY_REPOSITORY)
-        host.script = "var source = { version: 2 };"
-        host.manager.install(COMMUNITY_REPOSITORY, withCookies.copy(version = "1.1.0", versionCode = 2))
-        val signed = host.packages.get(PLUGIN_ID)!!
-        assertEquals(publisher, signed.metadata.publisherId)
-        assertNull(host.manager.pendingEventGrantReview(PLUGIN_ID))
-        assertEquals(selection, host.manager.grantedSelection(PLUGIN_ID))
-        assertNotNull(host.manager.source(SOURCE_ID))
-    }
-
-    @Test
-    fun anUnsignedPackageFromAnotherUrlDoesNotContinueIntoAPublisher() = runTest {
+    fun anUnsignedPackageDoesNotContinueIntoAPublisher() = runTest {
         val host = Host()
         host.manager.install(REPOSITORY, entry())
         host.admission.approve(assertNotNull(host.manager.pendingEventGrantReview(PLUGIN_ID)).artifact, emptySet())
@@ -735,7 +862,6 @@ class PluginManagerExecutionTierTest {
         val REPOSITORY = ExtensionRepository("https://repo.example", "Repo")
         val OTHER_REPOSITORY = ExtensionRepository("https://other-repo.example", "Other repo")
         val DEV_REPOSITORY = ExtensionRepository("http://127.0.0.1:8787", "Dev server")
-        val COMMUNITY_REPOSITORY = ExtensionRepository(OFFICIAL_SHINSOU_REPOSITORY_BASE_URL, "Community")
     }
 }
 
@@ -751,4 +877,49 @@ private class StallingKeyValueStore(private val delegate: KeyValueStore = InMemo
         }
     }
     override suspend fun remove(key: String) = delegate.remove(key)
+}
+
+private class HookedTrustTokens(private val delegate: dev.shinsou.kmp.plugin.storage.PluginTrustStore) :
+    dev.shinsou.kmp.plugin.storage.PluginTrustStore by delegate {
+    var beforeLookup: (suspend () -> Unit)? = null
+    override suspend fun isTrusted(pluginId: String, versionCode: Int, sha256: String): Boolean {
+        beforeLookup?.invoke()
+        return delegate.isTrusted(pluginId, versionCode, sha256)
+    }
+}
+
+private class StallingPackageStore(private val delegate: PluginPackageStore = InMemoryPluginPackageStore()) : PluginPackageStore by delegate {
+    var stallNextPut = false
+    val stalled = kotlinx.coroutines.CompletableDeferred<Unit>()
+    val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+    override suspend fun put(plugin: dev.shinsou.kmp.plugin.model.StoredPlugin) {
+        if (stallNextPut) {
+            stallNextPut = false
+            stalled.complete(Unit)
+            release.await()
+        }
+        delegate.put(plugin)
+    }
+}
+
+/** Every read is a cancellation point, as a real disk-backed store is. */
+private class CancellationPointKeyValueStore(private val delegate: KeyValueStore = InMemoryPluginKeyValueStore()) : KeyValueStore {
+    var yieldOnRead = false
+    override suspend fun getString(key: String): String? {
+        if (yieldOnRead) kotlinx.coroutines.yield()
+        return delegate.getString(key)
+    }
+    override suspend fun putString(key: String, value: String) = delegate.putString(key, value)
+    override suspend fun remove(key: String) = delegate.remove(key)
+}
+
+private class CancelAfterPutPackageStore(private val delegate: PluginPackageStore = InMemoryPluginPackageStore()) : PluginPackageStore by delegate {
+    var afterNextPut: (() -> Unit)? = null
+    override suspend fun put(plugin: dev.shinsou.kmp.plugin.model.StoredPlugin) {
+        delegate.put(plugin)
+        afterNextPut?.let { hook ->
+            afterNextPut = null
+            hook()
+        }
+    }
 }

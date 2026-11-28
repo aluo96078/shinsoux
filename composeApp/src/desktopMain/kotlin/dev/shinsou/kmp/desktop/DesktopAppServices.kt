@@ -19,7 +19,11 @@ import dev.shinsou.kmp.ui.DeepLinkSection
 import dev.shinsou.kmp.contract.ImportedDocument
 import dev.shinsou.kmp.contract.ImportedDocumentLimits
 import dev.shinsou.kmp.contract.ImportedDocumentReadException
-import dev.shinsou.kmp.contract.ImportedDocumentSource
+import dev.shinsou.kmp.contract.ImportedDocumentReadKind
+import dev.shinsou.kmp.contract.PickedDocument
+import dev.shinsou.kmp.contract.closeReadDocuments
+import dev.shinsou.kmp.contract.readEachPicked
+import dev.shinsou.kmp.contract.readOrThrow
 import dev.shinsou.kmp.ui.AppLifecycleState
 import dev.shinsou.kmp.ui.settings.PlatformSecurityCapabilities
 import dev.shinsou.kmp.ui.settings.SecurityFeatureCapability
@@ -43,8 +47,6 @@ import java.awt.datatransfer.StringSelection
 import java.awt.datatransfer.DataFlavor
 import java.net.URI
 import java.nio.charset.StandardCharsets
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -66,6 +68,7 @@ internal class DesktopAppServices(
     override val browse: BrowseCallbacks = BrowseCallbacks.None,
     override val content: ContentCallbacks = ContentCallbacks.None,
     override val contentFeatures: ContentFeatures? = null,
+    override val localLibraryMaintenance: dev.shinsou.kmp.contract.LocalLibraryMaintenance? = null,
     override val mangaTranslation: dev.shinsou.kmp.manga.MangaTranslation? = null,
     override val appUpdates: dev.shinsou.kmp.update.AppUpdateChecker? = null,
     override val tracking: TrackingCoordinator? = null,
@@ -199,15 +202,30 @@ internal class DesktopAppServices(
     override suspend fun pickLocalFiles(
         acceptedExtensions: Set<String>,
         limits: ImportedDocumentLimits,
-    ): List<ImportedDocument> {
+    ): List<ImportedDocument> = pickLocalFileResults(acceptedExtensions, limits).readOrThrow()
+
+    override suspend fun pickLocalFileResults(
+        acceptedExtensions: Set<String>,
+        limits: ImportedDocumentLimits,
+    ): List<PickedDocument> {
         val selected = chooseFiles(stringsProvider().text(StringKey.CHOOSE_LOCAL_MANGA), acceptedExtensions)
-        return withContext(ioDispatcher) {
-            var acceptedBytes = 0L
-            selected.map { path ->
-                readImportedDocument(path, limits, acceptedBytes).also { acceptedBytes += it.byteSize }
-            }
+        // Registered inside the block: a cancellation after it returned must not drop documents nobody can close.
+        val read = ArrayList<PickedDocument>()
+        var delivered = false
+        try {
+            val results = withContext(ioDispatcher) { readPickedFiles(selected, limits).also { read += it } }
+            delivered = true
+            return results
+        } finally {
+            if (!delivered) read.closeReadDocuments()
         }
     }
+
+    /** Each of [paths] read on its own: one that cannot be (over its limit, gone) is rejected with its reason and the others are still read. */
+    internal fun readPickedFiles(paths: List<Path>, limits: ImportedDocumentLimits): List<PickedDocument> =
+        readEachPicked(paths, limits, { path -> path.fileName?.toString().orEmpty().ifBlank { "document" } }) { path, accepted ->
+            readImportedDocument(path, limits, accepted)
+        }
 
     override suspend fun authenticate(reason: String): Boolean = false
 
@@ -221,7 +239,7 @@ internal class DesktopAppServices(
         val name = path.fileName?.toString().orEmpty().ifBlank { "document" }
         try {
             if (!Files.isRegularFile(path)) {
-                throw ImportedDocumentReadException("“$name” is not a readable regular file.")
+                throw ImportedDocumentReadException("“$name” is not a readable regular file.", kind = ImportedDocumentReadKind.NOT_A_FILE, documentName = name)
             }
             val declaredSize = Files.size(path)
             if (limits.prefersRandomAccess(name)) {
@@ -243,45 +261,7 @@ internal class DesktopAppServices(
         } catch (error: ImportedDocumentReadException) {
             throw error
         } catch (error: Throwable) {
-            throw ImportedDocumentReadException("Unable to read “$name”.", error)
-        }
-    }
-
-    private class DesktopPathImportedDocumentSource(
-        private val path: Path,
-        override val byteSize: Long,
-    ) : ImportedDocumentSource {
-        override fun read(offset: Long, byteCount: Int): ByteArray = synchronized(this) {
-            require(offset in 0..byteSize && byteCount >= 0 &&
-                byteCount.toLong() <= byteSize - offset) { "Imported document read is out of bounds" }
-            if (!Files.isRegularFile(path) || Files.size(path) != byteSize) {
-                throw ImportedDocumentReadException("The selected file changed while it was being imported.")
-            }
-            val output = ByteArray(byteCount)
-            if (byteCount == 0) return@synchronized output
-            try {
-                FileChannel.open(path, StandardOpenOption.READ).use { channel ->
-                    val buffer = ByteBuffer.wrap(output)
-                    var position = offset
-                    while (buffer.hasRemaining()) {
-                        val count = channel.read(buffer, position)
-                        if (count <= 0) {
-                            throw ImportedDocumentReadException(
-                                "The selected file changed while it was being imported.",
-                            )
-                        }
-                        position += count
-                    }
-                }
-                if (Files.size(path) != byteSize) {
-                    throw ImportedDocumentReadException("The selected file changed while it was being imported.")
-                }
-                output
-            } catch (error: ImportedDocumentReadException) {
-                throw error
-            } catch (error: Throwable) {
-                throw ImportedDocumentReadException("Unable to read the selected file.", error)
-            }
+            throw ImportedDocumentReadException("Unable to read “$name”.", error, kind = ImportedDocumentReadKind.UNREADABLE, documentName = name)
         }
     }
 

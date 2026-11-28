@@ -25,23 +25,96 @@ public object Sha256 {
         byte.toUByte().toString(16).padStart(2, '0')
     }
 
-    public fun digest(input: ByteArray): ByteArray {
-        val bitLength = input.size.toLong() * 8L
-        val paddedLength = ((input.size + 9 + 63) / 64) * 64
-        val padded = ByteArray(paddedLength)
-        input.copyInto(padded)
-        padded[input.size] = 0x80.toByte()
-        for (i in 0 until 8) {
-            padded[padded.lastIndex - i] = (bitLength ushr (8 * i)).toByte()
+    public fun digest(input: ByteArray): ByteArray = Incremental().also { it.update(input) }.finish()
+
+    /**
+     * SHA-256 over input given in pieces, so a large input never has to be held (or copied and
+     * padded) whole. [update] any number of times, then [finish] once. Computed by the platform's own
+     * implementation ([PlatformSha256]: `MessageDigest` on the JVM, CommonCrypto on iOS), which is several
+     * times faster than [Portable] and uses the CPU's SHA instructions where there are any.
+     */
+    public class Incremental {
+        private val digest = PlatformSha256()
+        private var finished = false
+
+        public fun update(input: ByteArray, offset: Int = 0, length: Int = input.size - offset) {
+            check(!finished) { "SHA-256 is finished" }
+            require(offset >= 0 && length >= 0 && offset + length <= input.size) { "SHA-256 range is invalid" }
+            digest.update(input, offset, length)
         }
 
-        val hash = intArrayOf(
+        public fun finish(): ByteArray {
+            check(!finished) { "SHA-256 is finished" }
+            finished = true
+            return digest.finish()
+        }
+    }
+
+    /**
+     * SHA-256 in plain Kotlin, over input given in pieces: what runs where a platform has nothing better, and
+     * what the platform implementations are checked against.
+     */
+    internal class Portable {
+        private val hash = intArrayOf(
             0x6a09e667, 0xbb67ae85.toInt(), 0x3c6ef372, 0xa54ff53a.toInt(),
             0x510e527f, 0x9b05688c.toInt(), 0x1f83d9ab, 0x5be0cd19,
         )
-        val words = IntArray(64)
-        var offset = 0
-        while (offset < padded.size) {
+        private val words = IntArray(64)
+        private val block = ByteArray(64)
+        private var blockFill = 0
+        private var totalBytes = 0L
+        private var finished = false
+
+        fun update(input: ByteArray, offset: Int = 0, length: Int = input.size - offset) {
+            check(!finished) { "SHA-256 is finished" }
+            require(offset >= 0 && length >= 0 && offset + length <= input.size) { "SHA-256 range is invalid" }
+            totalBytes += length
+            var at = offset
+            var remaining = length
+            if (blockFill > 0) {
+                val take = minOf(remaining, 64 - blockFill)
+                input.copyInto(block, blockFill, at, at + take)
+                blockFill += take
+                at += take
+                remaining -= take
+                if (blockFill < 64) return
+                compress(block, 0)
+                blockFill = 0
+            }
+            while (remaining >= 64) {
+                compress(input, at)
+                at += 64
+                remaining -= 64
+            }
+            if (remaining > 0) {
+                input.copyInto(block, 0, at, at + remaining)
+                blockFill = remaining
+            }
+        }
+
+        fun finish(): ByteArray {
+            check(!finished) { "SHA-256 is finished" }
+            val bitLength = totalBytes * 8L
+            val tail = ByteArray(if (blockFill < 56) 64 else 128)
+            block.copyInto(tail, 0, 0, blockFill)
+            tail[blockFill] = 0x80.toByte()
+            for (i in 0 until 8) {
+                tail[tail.lastIndex - i] = (bitLength ushr (8 * i)).toByte()
+            }
+            compress(tail, 0)
+            if (tail.size == 128) compress(tail, 64)
+            finished = true
+            return ByteArray(32).also { output ->
+                hash.forEachIndexed { index, value ->
+                    output[index * 4] = (value ushr 24).toByte()
+                    output[index * 4 + 1] = (value ushr 16).toByte()
+                    output[index * 4 + 2] = (value ushr 8).toByte()
+                    output[index * 4 + 3] = value.toByte()
+                }
+            }
+        }
+
+        private fun compress(padded: ByteArray, offset: Int) {
             for (i in 0 until 16) {
                 val at = offset + i * 4
                 words[i] = ((padded[at].toInt() and 0xff) shl 24) or
@@ -89,16 +162,6 @@ public object Sha256 {
             hash[5] += f
             hash[6] += g
             hash[7] += h
-            offset += 64
-        }
-
-        return ByteArray(32).also { output ->
-            hash.forEachIndexed { index, value ->
-                output[index * 4] = (value ushr 24).toByte()
-                output[index * 4 + 1] = (value ushr 16).toByte()
-                output[index * 4 + 2] = (value ushr 8).toByte()
-                output[index * 4 + 3] = value.toByte()
-            }
         }
     }
 

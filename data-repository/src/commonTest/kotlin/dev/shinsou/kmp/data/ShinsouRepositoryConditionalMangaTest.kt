@@ -2,6 +2,7 @@ package dev.shinsou.kmp.data
 
 import dev.shinsou.kmp.domain.model.Category
 import dev.shinsou.kmp.domain.model.Chapter
+import dev.shinsou.kmp.domain.model.ChapterPatch
 import dev.shinsou.kmp.domain.model.Manga
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -172,5 +173,80 @@ class ShinsouRepositoryConditionalMangaTest {
         val again = assertNotNull(repository.upsertMangaWithChapterAfter(manga, chapter, commitContent = { true }))
         assertEquals(written.manga, again.before)
         assertEquals(written.chapter.id, again.chapter.id)
+    }
+
+    @Test
+    fun aTitleAndAllItsChaptersAreWrittenInOneCommitUnderTheSameCondition() = runTest {
+        val repository = ShinsouRepository()
+        val manga = Manga(source = 0, url = "local://typed/v1/pub", title = "A", favorite = true)
+        val chapters = { mangaId: Long ->
+            (0 until 3).map { Chapter(mangaId = mangaId, url = "local://typed/v1/pub/u$it", name = "C$it", chapterNumber = it + 1.0) }
+        }
+
+        assertNull(repository.upsertMangaWithChaptersAfter(manga, chapters, commitContent = { false }))
+        assertTrue(repository.currentSnapshot.mangas.isEmpty())
+        assertTrue(repository.currentSnapshot.chapters.isEmpty())
+
+        val revision = repository.currentSnapshot.revision
+        val written = assertNotNull(repository.upsertMangaWithChaptersAfter(manga, chapters, commitContent = { true }))
+        assertNull(written.before)
+        assertEquals(listOf("C0", "C1", "C2"), written.chapters.map { it.name })
+        assertEquals(written.chapters, repository.currentSnapshot.chapters)
+        assertEquals(revision + 1, repository.currentSnapshot.revision, "one commit")
+        assertEquals(repository.snapshotReplacementCount, written.replacementCount)
+        assertEquals(3, written.chapters.map { it.id }.distinct().size)
+    }
+
+    @Test
+    fun writingTheChaptersAgainKeepsTheirIdsAndWhereTheReaderWas() = runTest {
+        val repository = ShinsouRepository()
+        val manga = Manga(source = 0, url = "local://typed/v1/pub", title = "A", favorite = true)
+        val chapters = { mangaId: Long ->
+            (0 until 3).map { Chapter(mangaId = mangaId, url = "u$it", name = "C$it") }
+        }
+        val first = assertNotNull(repository.upsertMangaWithChaptersAfter(manga, chapters, commitContent = { true }))
+        repository.patchChapter(first.chapters[1].id, ChapterPatch(read = true, bookmark = true, lastPageRead = 4))
+        val other = repository.upsertManga(Manga(source = 0, url = "local://other", title = "B"))
+        val otherChapter = repository.upsertChapter(Chapter(mangaId = other.id, url = "u1", name = "same URL, other title"))
+
+        val again = assertNotNull(
+            repository.upsertMangaWithChaptersAfter(
+                manga,
+                { mangaId -> chapters(mangaId) + Chapter(mangaId = mangaId, url = "u3", name = "C3") },
+                commitContent = { true },
+            ),
+        )
+
+        assertEquals(first.manga, again.before)
+        assertEquals(first.chapters.map { it.id }, again.chapters.take(3).map { it.id })
+        assertEquals(Triple(true, true, 4), again.chapters[1].let { Triple(it.read, it.bookmark, it.lastPageRead) })
+        assertEquals(Triple(false, false, 0), again.chapters[0].let { Triple(it.read, it.bookmark, it.lastPageRead) })
+        assertEquals(4, repository.currentSnapshot.chapters.count { it.mangaId == first.manga.id })
+        assertEquals(otherChapter, repository.chapter(otherChapter.id), "a chapter of another title with the same URL is not touched")
+        assertEquals(5, repository.currentSnapshot.chapters.map { it.id }.distinct().size)
+    }
+
+    @Test
+    fun aTitleOfTwoThousandChaptersIsWrittenInOneBatchInReasonableTime() = runTest {
+        val repository = ShinsouRepository()
+        val other = repository.upsertManga(Manga(source = 0, url = "local://other", title = "B"))
+        repository.upsertChapters((0 until 3_000).map { Chapter(mangaId = other.id, url = "o$it", name = "O$it") })
+        val manga = Manga(source = 0, url = "local://typed/v1/pub", title = "A", favorite = true)
+        val chapters = { mangaId: Long ->
+            (0 until 2_000).map { Chapter(mangaId = mangaId, url = "u$it", name = "C$it", chapterNumber = it + 1.0) }
+        }
+        val revision = repository.currentSnapshot.revision
+
+        val started = kotlin.time.TimeSource.Monotonic.markNow()
+        val written = assertNotNull(repository.upsertMangaWithChaptersAfter(manga, chapters, commitContent = { true }))
+        val again = assertNotNull(repository.upsertMangaWithChaptersAfter(manga, chapters, commitContent = { true }))
+        val elapsed = started.elapsedNow()
+
+        assertEquals(2_000, written.chapters.size)
+        assertEquals(written.chapters.map { it.id }, again.chapters.map { it.id })
+        assertEquals(5_000, repository.currentSnapshot.chapters.size)
+        assertEquals(5_000, repository.currentSnapshot.chapters.map { it.id }.distinct().size)
+        assertEquals(revision + 2, repository.currentSnapshot.revision)
+        assertTrue(elapsed < kotlin.time.Duration.parse("10s"), "two writes of 2000 chapters took $elapsed")
     }
 }

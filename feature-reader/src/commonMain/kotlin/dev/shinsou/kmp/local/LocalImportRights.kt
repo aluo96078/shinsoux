@@ -6,6 +6,7 @@ import dev.shinsou.kmp.content.acquisition.LocalAcquisitionIdentityDeriver
 import dev.shinsou.kmp.content.acquisition.LocalAcquisitionTarget
 import dev.shinsou.kmp.content.acquisition.LocalContentFormat
 import dev.shinsou.kmp.domain.model.RightsGrantRef
+import dev.shinsou.kmp.domain.content.distinctBlobBytes
 import dev.shinsou.kmp.rights.ContentAccessRequest
 import dev.shinsou.kmp.rights.ContentOperation
 import dev.shinsou.kmp.rights.ProtectionScheme
@@ -29,6 +30,11 @@ internal class LocalImportRights(
      * The staging was authorized under the import's grant, but [bodyless] keeps the grant a
      * restore gave it, if any: storing the body offline must be allowed under that one too.
      */
+    fun requireOfflineStoreUnderRestoredGrant(bodyless: List<BodylessUnit>, importGrant: RightsGrant) {
+        bodyless.forEach { requireOfflineStoreUnderRestoredGrant(it, importGrant) }
+    }
+
+    /** [requireOfflineStoreUnderRestoredGrant] for one unit: it is asked for that unit and its manifest exactly. */
     fun requireOfflineStoreUnderRestoredGrant(bodyless: BodylessUnit, importGrant: RightsGrant) {
         val manifest = bodyless.unit.latestManifest ?: return
         operationGate.requireAllowed(
@@ -42,7 +48,7 @@ internal class LocalImportRights(
                     contentRevision = manifest.contentRevision,
                 ),
                 context = RightsOperationContext(
-                    offlineBytes = manifest.referencedBlobs.distinctBy { it.blobId }.sumOf { it.byteSize },
+                    offlineBytes = listOf(manifest).distinctBlobBytes(),
                 ),
             ),
             ContentOperation.OFFLINE_STORE,
@@ -74,6 +80,10 @@ internal class LocalImportRights(
      * to them allows it, one scoped to other content does not); for a new title, its acquisition.
      * Always the acquisition the import stages ([target] in [format]), never the one a grant
      * names: a grant for another acquisition then covers nothing that is asked here.
+     *
+     * An acquisition of several units (a split text) is asked for as a whole, since its bodies are
+     * authorized once for their total size; each restored unit is asked for by itself when its body
+     * is given back ([requireOfflineStoreUnderRestoredGrant]).
      */
     fun stagingScope(target: LocalAcquisitionTarget, format: LocalContentFormat): RightsScope {
         val acquisitionId = identityDeriver.acquisitionId(target, format)

@@ -1,6 +1,6 @@
 package dev.shinsou.kmp.content.acquisition
 
-import kotlinx.coroutines.CancellationException
+import dev.shinsou.kmp.crypto.Sha256
 
 /**
  * Immutable random-access EPUB input owned by the host.
@@ -34,57 +34,138 @@ public class ByteArrayEpubArchiveSource(
 }
 
 /**
- * Exact expanded file returned by a platform ZIP adapter.
+ * One file of an EPUB archive, of [byteSize] expanded bytes.
  *
- * Compatibility extractors may keep a bounded in-memory body. The production extractor instead
- * supplies a verified replay loader, so a large EPUB retains only central-directory metadata and
- * materializes at most one expanded entry while parsing or publishing.
+ * The production extractor gives a streaming entry (docs/architecture/0011 stage S6): nothing of its body is held, and each
+ * read of it ([expand], [bytesWithin], [sha256Hex]) inflates it again from the archive, checking its declared size and
+ * CRC-32 as it goes. The first full expansion also takes its SHA-256, which is kept (64 characters), so
+ * the digest pass of an import and the verification of the entry are one expansion; publishing it is the second.
+ * Compatibility extractors (and tests) give an entry that holds a bounded in-memory body.
  */
 public class EpubArchiveEntry private constructor(
     public val path: String,
     public val byteSize: Long,
     public val compressedSizeBytes: Long,
-    private val bodyLoader: () -> ByteArray,
+    private val body: ByteArray?,
+    private val stream: ((ExpansionSink) -> Unit)?,
 ) {
     public constructor(path: String, bytes: ByteArray, compressedSizeBytes: Long) : this(
         path = path,
         byteSize = bytes.size.toLong(),
         compressedSizeBytes = compressedSizeBytes,
-        bodyLoader = defensiveBodyLoader(bytes),
+        body = bytes.copyOf(),
+        stream = null,
     )
 
-    public val bytes: ByteArray get() = unsafeBytes().copyOf()
+    private var verifiedSha256: String? = null
+
+    /** The expanded body as a new array: only for an entry that fits one, which an in-memory (compatibility) entry always does. */
+    public val bytes: ByteArray get() = bytesWithin(Int.MAX_VALUE.toLong()).copyOf()
 
     init {
         require(compressedSizeBytes >= 0) { "EPUB compressed entry size must be non-negative" }
+        require((body == null) != (stream == null)) { "An EPUB entry has either a body or a stream" }
     }
 
-    internal fun unsafeBytes(): ByteArray = bodyLoader().also { body ->
-        check(body.size.toLong() == byteSize) { "EPUB entry replay returned a different size: $path" }
+    /**
+     * The expanded body, which must be at most [maximum] bytes (and fit one array), else [EpubAcquisitionException.InvalidArchive]
+     * without reading anything. A streaming entry is expanded into an array of exactly its size. For an in-memory entry the
+     * array is the entry's own: the caller must not modify it.
+     */
+    internal fun bytesWithin(maximum: Long): ByteArray {
+        requireArchive(byteSize <= maximum && byteSize <= Int.MAX_VALUE.toLong()) { "EPUB entry is too large to be read whole: $path" }
+        body?.let { return it }
+        val output = ByteArray(byteSize.toInt())
+        var written = 0
+        val hash = if (verifiedSha256 == null) Sha256.Incremental() else null
+        expand { buffer, offset, count ->
+            requireArchive(count <= output.size - written) { "EPUB entry expanded further than declared: $path" }
+            buffer.copyInto(output, written, offset, offset + count)
+            hash?.update(buffer, offset, count)
+            written += count
+        }
+        requireArchive(written == output.size) { "EPUB entry replay returned a different size: $path" }
+        hash?.let { verifiedSha256 = it.finish().toLowerHex() }
+        return output
+    }
+
+    /**
+     * The first [maxBytes] bytes of the expanded body (all of it when that is less): a streaming entry is inflated until they are out
+     * and no further, so a header is read without the entry. A body read to its end is verified as any expansion is.
+     */
+    internal fun head(maxBytes: Int): ByteArray {
+        val wanted = minOf(byteSize, maxBytes.toLong()).toInt()
+        val output = ByteArray(wanted)
+        val owned = body
+        if (owned != null) {
+            owned.copyInto(output, 0, 0, wanted)
+        } else if (wanted > 0) {
+            expandHead(output, wanted)
+        }
+        return output
+    }
+
+    private fun expandHead(output: ByteArray, wanted: Int) {
+        var written = 0
+        try {
+            expand { buffer, offset, count ->
+                val take = minOf(count, wanted - written)
+                buffer.copyInto(output, written, offset, offset + take)
+                written += take
+                if (written >= wanted && wanted < byteSize) throw HeadComplete
+            }
+        } catch (_: HeadComplete) {
+            // Enough: the rest of the entry is not read.
+        }
+    }
+
+    /**
+     * The SHA-256 (lowercase hex) of the expanded body. A streaming entry is inflated once, with its size and CRC-32
+     * checked, and the digest is kept: the entry is verified by this, so an import hashes every entry in one expansion.
+     */
+    internal fun sha256Hex(): String {
+        verifiedSha256?.let { return it }
+        val hash = Sha256.Incremental()
+        expand { buffer, offset, count -> hash.update(buffer, offset, count) }
+        return hash.finish().toLowerHex().also { verifiedSha256 = it }
+    }
+
+    /** Gives the expanded body to [sink] in slices of at most 64 KiB; a streaming entry is verified when the last slice is out. */
+    internal fun expand(sink: ExpansionSink) {
+        val owned = body
+        if (owned != null) {
+            var offset = 0
+            while (offset < owned.size) {
+                val count = minOf(EXPANSION_SLICE_BYTES, owned.size - offset)
+                sink.accept(owned, offset, count)
+                offset += count
+            }
+        } else {
+            checkNotNull(stream)(sink)
+        }
     }
 
     internal companion object {
-        fun fromOwnedBytes(path: String, bytes: ByteArray, compressedSizeBytes: Long): EpubArchiveEntry =
-            EpubArchiveEntry(path, bytes.size.toLong(), compressedSizeBytes) { bytes }
-
-        fun fromVerifiedReplay(
+        fun fromStream(
             path: String,
             byteSize: Long,
             compressedSizeBytes: Long,
-            bodyLoader: () -> ByteArray,
-        ): EpubArchiveEntry = EpubArchiveEntry(path, byteSize, compressedSizeBytes, bodyLoader)
+            stream: (ExpansionSink) -> Unit,
+        ): EpubArchiveEntry = EpubArchiveEntry(path, byteSize, compressedSizeBytes, body = null, stream = stream)
     }
 }
 
-private fun defensiveBodyLoader(bytes: ByteArray): () -> ByteArray {
-    val snapshot = bytes.copyOf()
-    return { snapshot }
-}
+private const val EXPANSION_SLICE_BYTES: Int = 64 * 1024
+
+/** What [EpubArchiveEntry.head] stops an expansion with when it has the bytes it wanted. */
+private object HeadComplete : RuntimeException("The head of the entry is read")
+
+private fun ByteArray.toLowerHex(): String = joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
 
 /**
- * Platform seam for ZIP inflation. Compatibility implementations receive the exact archive bytes
- * and may return bounded expanded bodies. The production implementation returns verified replay
- * entries over the random-access source; the common acquisition service revalidates every limit.
+ * Platform seam for ZIP extraction. Compatibility implementations receive the exact archive bytes
+ * and may return bounded expanded bodies. The production implementation returns streaming entries
+ * over the random-access source; the common acquisition service revalidates every limit.
  */
 public fun interface EpubArchiveExtractor {
     public fun extract(archiveBytes: ByteArray, limits: EpubArchiveLimits): List<EpubArchiveEntry>
@@ -102,13 +183,15 @@ public fun interface EpubArchiveExtractor {
 }
 
 /**
- * Production OCF ZIP reader shared by every target.
+ * Production OCF ZIP reader shared by every target (docs/architecture/0011 stage S6).
  *
- * The central directory is parsed and fully bounded before any entry is inflated.  Only the two
- * methods required by OCF (stored and raw DEFLATE) are accepted, encrypted/ZIP64/multi-disk
- * archives fail closed, local headers must agree with their central records, and every expanded
- * body is checked against its declared size and CRC-32.  [platformInflateRawDeflate] is the only
- * platform-specific operation.
+ * The central directory (ZIP or ZIP64) and every local header are parsed and bounded before any entry is inflated, and
+ * an entry is not inflated here at all: the entries returned stream their body from the archive when they are read, each
+ * checked against its declared size and CRC-32 at the end of an expansion (the digest pass of an import is the first one).
+ * Only the two methods required by OCF (stored and raw DEFLATE) are accepted; encrypted and multi-disk archives fail
+ * closed; local headers must agree with their central records (every 64-bit value of a ZIP64 entry included), entries
+ * must not overlap, and the sizes and ratio declared are limited before anything is expanded. The raw inflater
+ * ([RawInflater]) is the only platform-specific operation.
  */
 public class BoundedEpubArchiveExtractor : EpubArchiveExtractor {
     override fun extract(archiveBytes: ByteArray, limits: EpubArchiveLimits): List<EpubArchiveEntry> {
@@ -119,116 +202,212 @@ public class BoundedEpubArchiveExtractor : EpubArchiveExtractor {
         if (archive.byteSize > limits.maximumArchiveBytes) {
             throw invalidArchive("EPUB archive exceeds the configured size limit")
         }
-        val records = parseCentralDirectory(archive, limits)
-        return records.filterNot(ZipCentralRecord::directory).map { record ->
-            val replay = { readVerifiedEntry(archive, record) }
-            // Validate every CRC and declared size before acquisition publishes the archive or a
-            // resource. The expanded body is immediately released; later parsing/publishing
-            // replays one entry at a time instead of retaining the complete expanded package.
-            replay()
-            EpubArchiveEntry.fromVerifiedReplay(
-                path = record.path,
-                byteSize = record.expandedSize,
-                compressedSizeBytes = record.compressedSize,
-                bodyLoader = replay,
-            )
+        val directory = readZipCentralDirectory(archive, limits)
+        return planZipEntries(archive, directory).map { plan ->
+            EpubArchiveEntry.fromStream(
+                path = plan.record.path,
+                byteSize = plan.record.expandedSize,
+                compressedSizeBytes = plan.record.compressedSize,
+            ) { sink -> expandZipEntry(archive, plan, sink) }
         }.sortedBy(EpubArchiveEntry::path)
     }
 }
 
-private fun readVerifiedEntry(
-    archive: EpubArchiveSource,
-    record: ZipCentralRecord,
-): ByteArray {
-    val compressed = readCompressedBody(archive, record)
-    val expanded = when (record.compressionMethod) {
-        ZIP_METHOD_STORED -> {
-            if (record.compressedSize != record.expandedSize) {
-                throw invalidArchive("Stored EPUB entry has mismatched sizes: ${record.path}")
-            }
-            compressed
-        }
-        ZIP_METHOD_DEFLATE -> try {
-            platformInflateRawDeflate(
-                compressed,
-                record.expandedSize.toInt(),
-                archive::cancellationCheckpoint,
-            )
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: EpubAcquisitionException.InvalidArchive) {
-            throw error
-        } catch (error: Throwable) {
-            throw invalidArchive("EPUB entry could not be inflated: ${record.path}", error)
-        }
-        else -> throw invalidArchive(
-            "EPUB entry uses unsupported ZIP compression method ${record.compressionMethod}: ${record.path}",
-        )
-    }
-    if (expanded.size.toLong() != record.expandedSize) {
-        throw invalidArchive("EPUB entry expanded size does not match its central record: ${record.path}")
-    }
-    if (crc32(expanded) != record.crc32) {
-        throw invalidArchive("EPUB entry failed CRC-32 verification: ${record.path}")
-    }
-    return expanded
-}
-
 public data class EpubArchiveLimits(
-    val maximumArchiveBytes: Long = 512L * 1024 * 1024,
-    val maximumEntries: Int = 10_000,
-    val maximumEntryBytes: Long = 64L * 1024 * 1024,
-    val maximumExpandedBytes: Long = 512L * 1024 * 1024,
+    /** The most of an archive file (docs/architecture/0011 stage S6: 256 GiB; the disk, checked before an import, is the real limit). */
+    val maximumArchiveBytes: Long = DEFAULT_MAXIMUM_EPUB_ARCHIVE_BYTES,
+    /** The most entries (100,000, what the content manifest takes at most). */
+    val maximumEntries: Int = 100_000,
+    val maximumEntryBytes: Long = DEFAULT_MAXIMUM_EPUB_ARCHIVE_BYTES,
+    /** The most of all entries expanded together. */
+    val maximumExpandedBytes: Long = 2 * DEFAULT_MAXIMUM_EPUB_ARCHIVE_BYTES,
     val maximumCompressionRatio: Double = 200.0,
+    /** What a container, an encryption document or the XML of any other part may be, and what a package or navigation document may be to be read as a tree: parsed whole. */
     val maximumXmlBytes: Long = 4L * 1024 * 1024,
-    /** Hard bound for the largest compressed body materialized for the inflater. */
-    val maximumCompressedEntryBytes: Long = 65L * 1024 * 1024,
+    /**
+     * What a package document, a navigation document or an NCX may be (64 MiB): one larger than [maximumXmlBytes] is read as a stream, of which
+     * only what an import needs is kept ([StreamingXmlParser]); a larger one is refused (a navigation document is then left out, and the book is
+     * cut by its NCX or its spine).
+     */
+    val maximumLargeXmlBytes: Long = 64L * 1024 * 1024,
+    /** The most of one entry's compressed data (read in slices; a bound on what a declared size can claim). */
+    val maximumCompressedEntryBytes: Long = DEFAULT_MAXIMUM_EPUB_ARCHIVE_BYTES,
+    /**
+     * The most the central directory may be (8 MiB: names, extra fields and comments of every entry). Its records are held while the book is
+     * read, and an entry may have a name of 4,096 characters, so the count of entries alone does not bound what is held.
+     */
+    val maximumCentralDirectoryBytes: Long = 8L * 1024 * 1024,
 ) {
     init {
-        require(maximumArchiveBytes > 0 && maximumArchiveBytes <= Int.MAX_VALUE) {
-            "Maximum EPUB archive size must be positive and addressable"
-        }
+        require(maximumArchiveBytes > 0) { "Maximum EPUB archive size must be positive" }
         require(maximumEntries in 1..100_000) { "Maximum EPUB entry count must fit the content manifest" }
-        require(maximumEntryBytes > 0 && maximumEntryBytes <= Int.MAX_VALUE) {
-            "Maximum EPUB entry size must be positive and addressable"
-        }
-        require(maximumExpandedBytes > 0 && maximumExpandedBytes <= Int.MAX_VALUE) {
-            "Maximum EPUB expanded size must be positive and addressable"
-        }
+        require(maximumEntryBytes > 0) { "Maximum EPUB entry size must be positive" }
+        require(maximumExpandedBytes > 0) { "Maximum EPUB expanded size must be positive" }
         require(maximumCompressionRatio.isFinite() && maximumCompressionRatio >= 1.0) {
             "Maximum EPUB compression ratio must be finite and at least one"
         }
-        require(maximumXmlBytes > 0 && maximumXmlBytes <= maximumEntryBytes) {
-            "Maximum EPUB XML size must be positive and no larger than an entry"
+        require(maximumXmlBytes > 0 && maximumXmlBytes <= maximumEntryBytes && maximumXmlBytes <= Int.MAX_VALUE) {
+            "Maximum EPUB XML size must be positive, addressable and no larger than an entry"
         }
-        require(maximumCompressedEntryBytes > 0 && maximumCompressedEntryBytes <= Int.MAX_VALUE) {
-            "Maximum compressed EPUB entry size must be positive and addressable"
-        }
+        require(maximumLargeXmlBytes >= maximumXmlBytes) { "Maximum streamed EPUB XML size must not be smaller than the size read whole" }
+        require(maximumCompressedEntryBytes > 0) { "Maximum compressed EPUB entry size must be positive" }
+        require(maximumCentralDirectoryBytes > 0) { "Maximum EPUB central directory size must be positive" }
     }
 }
 
+/**
+ * 8 MiB: the largest spine document (XHTML or HTML) the EPUB reader's renderer loads, as one response, to show a chapter in the layout of the
+ * book. The renderer's own limit ([dev.shinsou.kmp.reader.EpubRenderMemoryPolicy.DEFAULT_MAXIMUM_DOCUMENT_BYTES]) is this constant, and an import
+ * checks the book against it ([EpubAcquisitionService.layoutBlocker]): a book is never imported to be read in its layout with a document the
+ * renderer will not open.
+ */
+public const val EPUB_RENDERER_MAX_DOCUMENT_BYTES: Long = 8L * 1024 * 1024
+
+/** The spine document of an EPUB that the reader cannot show in the layout of the book: [href] is [byteSize] bytes, over [maximumBytes]. */
+public class EpubOversizedDocument(
+    public val href: String,
+    public val byteSize: Long,
+    public val maximumBytes: Long,
+)
+
+/** 256 GiB: the largest EPUB archive an import takes (the free disk is checked first; the ZIP64 offsets reach far beyond). */
+public const val DEFAULT_MAXIMUM_EPUB_ARCHIVE_BYTES: Long = 256L * 1024 * 1024 * 1024
+
+@Suppress("LongParameterList") // One bound for each thing an import holds, each with a default; a test lowers one.
 public class EpubAcquisitionPolicy(
     public val archiveLimits: EpubArchiveLimits = EpubArchiveLimits(),
     /** Empty by default: encrypted resources fail closed until a lawful provider is installed. */
     supportedEncryptionAlgorithms: Set<String> = emptySet(),
+    /**
+     * The most one body of an EPUB (the archive, an entry) may be. Bodies are streamed into the content store
+     * (docs/architecture/0011 stage S6), so this is the blob store's own limit by default and the store's takes
+     * over when smaller.
+     */
+    public val maximumBodyBytes: Long = DEFAULT_MAXIMUM_EPUB_BODY_BYTES,
+    /**
+     * What an EPUB (its archive and each expanded entry) may be to be read as text: its documents are read into memory for that,
+     * until stage S7 reads them in parts. [LEGACY_EPUB_BODY_BYTES] (64 MiB, what an EPUB could be before stage S6); a test lowers it.
+     */
+    public val legacyBodyBytes: Long = LEGACY_EPUB_BODY_BYTES,
+    /**
+     * The most one spine document of a book larger than that may be to be read as rich text (docs/architecture/0011 stage S7): a
+     * document is read whole, one at a time ([LARGE_RICH_DOCUMENT_BYTES], 32 MiB); a book with a larger one is read in its own layout.
+     */
+    public val largeRichDocumentBytes: Long = LARGE_RICH_DOCUMENT_BYTES,
+    /**
+     * The most one spine document may be for a book to be read as text held whole (docs/architecture/0012, problem 5): [HELD_RICH_DOCUMENT_BYTES]
+     * (8 MiB, what the renderer shows too). A book with a larger document is read a document at a time, from scratch files, whatever the size of
+     * its archive, because a document that large cannot be held beside the rest of the book on a small heap.
+     */
+    public val heldDocumentBytes: Long = HELD_RICH_DOCUMENT_BYTES,
+    /**
+     * The most all the spine documents of a book together may be for it to be read as text held whole (docs/architecture/0012, second round, item 2):
+     * [HELD_RICH_MARKUP_TOTAL_BYTES] (16 MiB). A book with more markup than that is read a document at a time too, because the whole book is in
+     * memory on the held path: at -Xmx128m it takes 24 MiB of dense markup and not 32.
+     */
+    public val heldMarkupTotalBytes: Long = HELD_RICH_MARKUP_TOTAL_BYTES,
 ) {
+    /** What all the entries of an EPUB may expand to, to be read as text: 8 times [legacyBodyBytes] (512 MiB, the total the extractor took before stage S6). */
+    public val legacyExpandedBytes: Long get() = legacyBodyBytes * LEGACY_EPUB_EXPANDED_FACTOR
+
     public val supportedEncryptionAlgorithms: Set<String> = supportedEncryptionAlgorithms.toSet()
 
     init {
+        require(
+            maximumBodyBytes > 0 && legacyBodyBytes > 0 && largeRichDocumentBytes > 0 && heldDocumentBytes > 0 && heldMarkupTotalBytes > 0,
+        ) {
+            "Maximum EPUB body size must be positive"
+        }
         require(supportedEncryptionAlgorithms.all { algorithm ->
             algorithm.isNotBlank() && algorithm.length <= 2048 && algorithm.none(Char::isISOControl)
         }) { "Supported EPUB encryption algorithms must be bounded and printable" }
     }
 }
 
+/** 1 TiB: what a file-backed blob store takes of one body; a smaller store limit takes over. */
+public const val DEFAULT_MAXIMUM_EPUB_BODY_BYTES: Long = 1L shl 40
+
+/**
+ * 64 MiB: what an EPUB body could be before stage S6 (the archive and every entry were held whole). An EPUB within it
+ * (the archive and each expanded entry) keeps the rich-text reading and the text conversions, which read documents into memory
+ * until stage S7; a larger one is read in its own layout.
+ */
+public const val LEGACY_EPUB_BODY_BYTES: Long = 64L * 1024 * 1024
+
+/**
+ * 8 MiB: the largest spine document of a book read as text held whole. A book with a larger one (and a document may be [LARGE_RICH_DOCUMENT_BYTES],
+ * 32 MiB) is read in parts, the way a book of more than [LEGACY_EPUB_BODY_BYTES] is, so its import id is the id of a book read in parts.
+ */
+public const val HELD_RICH_DOCUMENT_BYTES: Long = EPUB_RENDERER_MAX_DOCUMENT_BYTES
+
+/**
+ * 16 MiB: the most the spine documents of a book may total for it to be read as text held whole (the book is in memory all at once on that path).
+ * Measured on the desktop JVM with dense documents (docs/reports/0012, second round): the held path imports 24 MiB of markup at -Xmx128m and runs
+ * out of memory at 32 MiB; at 112m it takes 16 MiB and not 24; at 96m 8 MiB and not 16. 16 MiB is what 112m takes, so 128m has a margin of one
+ * eighth. A book with more is read in parts, so its import id is the id of a book read in parts.
+ */
+public const val HELD_RICH_MARKUP_TOTAL_BYTES: Long = 2 * HELD_RICH_DOCUMENT_BYTES
+
+/** How many times [LEGACY_EPUB_BODY_BYTES] all the entries of a book may expand to, to be read as text: 512 MiB. */
+public const val LEGACY_EPUB_EXPANDED_FACTOR: Long = 8
+
+/** What a stylesheet may be in a book that was importable before stage S6 (read whole to find the resources it names); in a larger book it is as small as an XML part. */
+internal const val MAX_PARSED_EPUB_RESOURCE_BYTES: Long = LEGACY_EPUB_BODY_BYTES
+
 public sealed class EpubAcquisitionException(message: String) : IllegalArgumentException(message) {
-    public class InvalidArchive(message: String) : EpubAcquisitionException(message)
-    public class InvalidPackage(message: String) : EpubAcquisitionException(message)
+    /**
+     * Whether the book is refused for a limit it exceeds (its size, its number of parts, how much metadata it may have) and not because it
+     * is not a valid EPUB: what a screen tells apart as "too large".
+     */
+    public open val isLimitExceeded: Boolean get() = false
+
+    public class InvalidArchive(message: String) : EpubAcquisitionException(message) {
+        override val isLimitExceeded: Boolean
+            get() = LIMIT_WORDS.any { it in message.orEmpty() }
+    }
+
+    public open class InvalidPackage(message: String) : EpubAcquisitionException(message)
+
+    /**
+     * The persisted metadata of the book would be over what a stored row (or all the rows of one book) may be, not that the book is
+     * invalid: a book with chapters is stored by chapter and does not need one row; publishing it whole reports this.
+     */
+    public class PersistenceLimitExceeded(message: String) : InvalidPackage(message) {
+        override val isLimitExceeded: Boolean get() = true
+    }
+
+    /** An XML part of the package (its package document, navigation) is larger than the size it may be ([maximumBytes]). */
+    public class XmlPartTooLarge(
+        public val path: String,
+        public val byteSize: Long,
+        public val maximumBytes: Long,
+    ) : InvalidPackage(
+        "EPUB XML part $path is $byteSize bytes, over the $maximumBytes bytes a package part may be",
+    ) {
+        override val isLimitExceeded: Boolean get() = true
+    }
+
+    /**
+     * A line of the text of the document [href] (a paragraph with no break in it) is longer than the [maximumChars] a line may be, which is
+     * held whole while it is read; it was refused when it reached [chars].
+     */
+    public class LineTooLong(
+        public val href: String,
+        public val chars: Long,
+        public val maximumChars: Long,
+    ) : EpubAcquisitionException(
+        "EPUB document $href has a line of text of $chars characters or more, over the $maximumChars characters a line may be",
+    ) {
+        override val isLimitExceeded: Boolean get() = true
+    }
+
     public class ResourceMissing(public val path: String) :
         EpubAcquisitionException("EPUB resource is missing: $path")
     public class UnsupportedEncryption(public val algorithms: Set<String>) :
         EpubAcquisitionException("EPUB uses unsupported encryption: ${algorithms.sorted().joinToString()}")
 }
+
+private val LIMIT_WORDS = listOf("exceeds", "too large", "larger than", "bounded")
 
 internal fun validateArchiveEntries(
     archiveByteSize: Long,
@@ -277,300 +456,6 @@ internal fun validateArchiveEntries(
     }
     return entries.sortedBy(EpubArchiveEntry::path)
 }
-
-private data class ZipCentralRecord(
-    val path: String,
-    val rawPath: ByteArray,
-    val flags: Int,
-    val compressionMethod: Int,
-    val crc32: Long,
-    val compressedSize: Long,
-    val expandedSize: Long,
-    val localHeaderOffset: Long,
-    val directory: Boolean,
-)
-
-private fun parseCentralDirectory(
-    archive: EpubArchiveSource,
-    limits: EpubArchiveLimits,
-): List<ZipCentralRecord> {
-    val eocdOffset = findEndOfCentralDirectory(archive)
-    val endRecord = archive.readExact(eocdOffset, ZIP_EOCD_FIXED_SIZE)
-    val diskNumber = endRecord.u16(4)
-    val centralDisk = endRecord.u16(6)
-    val entriesOnDisk = endRecord.u16(8)
-    val entryCount = endRecord.u16(10)
-    val centralSize = endRecord.u32(12)
-    val centralOffset = endRecord.u32(16)
-    if (diskNumber != 0 || centralDisk != 0 || entriesOnDisk != entryCount) {
-        throw invalidArchive("Multi-disk EPUB ZIP archives are unsupported")
-    }
-    if (entryCount == ZIP64_U16_SENTINEL || centralSize == ZIP64_U32_SENTINEL ||
-        centralOffset == ZIP64_U32_SENTINEL
-    ) {
-        throw invalidArchive("ZIP64 EPUB archives are unsupported")
-    }
-    if (entryCount == 0 || entryCount > limits.maximumEntries) {
-        throw invalidArchive("EPUB must contain a bounded, non-empty entry set")
-    }
-    val centralEnd = checkedEnd(centralOffset, centralSize, archive.byteSize, "EPUB central directory")
-    if (centralEnd != eocdOffset) {
-        throw invalidArchive("EPUB central directory is not contiguous with its end record")
-    }
-
-    var cursor = centralOffset
-    var expandedTotal = 0L
-    val paths = HashSet<String>(entryCount)
-    val records = ArrayList<ZipCentralRecord>(entryCount)
-    repeat(entryCount) {
-        val header = archive.readExact(cursor, ZIP_CENTRAL_FIXED_SIZE)
-        requireSignature(header, 0, ZIP_CENTRAL_SIGNATURE, "EPUB central directory entry")
-        val flags = header.u16(8)
-        val method = header.u16(10)
-        val expectedCrc = header.u32(16)
-        val compressedSize = header.u32(20)
-        val expandedSize = header.u32(24)
-        val pathLength = header.u16(28)
-        val extraLength = header.u16(30)
-        val commentLength = header.u16(32)
-        val startingDisk = header.u16(34)
-        val localOffset = header.u32(42)
-        if (compressedSize == ZIP64_U32_SENTINEL || expandedSize == ZIP64_U32_SENTINEL ||
-            localOffset == ZIP64_U32_SENTINEL || startingDisk == ZIP64_U16_SENTINEL
-        ) {
-            throw invalidArchive("ZIP64 EPUB entries are unsupported")
-        }
-        if (startingDisk != 0) throw invalidArchive("Multi-disk EPUB entries are unsupported")
-        rejectUnsafeZipFlags(flags)
-        if (method != ZIP_METHOD_STORED && method != ZIP_METHOD_DEFLATE) {
-            throw invalidArchive("EPUB ZIP compression method $method is unsupported")
-        }
-        val variableSize = pathLength.toLong() + extraLength.toLong() + commentLength.toLong()
-        val recordEnd = checkedEnd(
-            cursor + ZIP_CENTRAL_FIXED_SIZE,
-            variableSize,
-            centralEnd,
-            "EPUB central directory entry",
-        )
-        if (pathLength == 0) throw invalidArchive("EPUB ZIP entry has an empty path")
-        val rawPath = archive.readExact(cursor + ZIP_CENTRAL_FIXED_SIZE, pathLength)
-        val decodedPath = decodeZipPath(rawPath)
-        val directory = decodedPath.endsWith('/')
-        val canonical = try {
-            canonicalArchivePath(if (directory) decodedPath.dropLast(1) else decodedPath)
-        } catch (error: IllegalArgumentException) {
-            throw invalidArchive(error.message ?: "EPUB contains an unsafe entry path", error)
-        }
-        val path = if (directory) "$canonical/" else canonical
-        if (!paths.add(path)) throw invalidArchive("EPUB contains a duplicate entry path: $path")
-        if (directory && (compressedSize != 0L || expandedSize != 0L)) {
-            throw invalidArchive("EPUB directory entry contains a body: $path")
-        }
-        if (!directory) {
-            validateDeclaredZipLimits(path, compressedSize, expandedSize, expandedTotal, limits)
-            expandedTotal += expandedSize
-        }
-        records += ZipCentralRecord(
-            path = path,
-            rawPath = rawPath,
-            flags = flags,
-            compressionMethod = method,
-            crc32 = expectedCrc,
-            compressedSize = compressedSize,
-            expandedSize = expandedSize,
-            localHeaderOffset = localOffset,
-            directory = directory,
-        )
-        cursor = recordEnd
-    }
-    if (cursor != centralEnd) {
-        throw invalidArchive("EPUB central directory size does not match its entries")
-    }
-    if (records.none { !it.directory }) throw invalidArchive("EPUB archive contains no resource entries")
-    return records
-}
-
-private fun validateDeclaredZipLimits(
-    path: String,
-    compressedSize: Long,
-    expandedSize: Long,
-    expandedTotal: Long,
-    limits: EpubArchiveLimits,
-) {
-    if (expandedSize > limits.maximumEntryBytes) {
-        throw invalidArchive("EPUB entry exceeds the configured size limit: $path")
-    }
-    if (compressedSize > limits.maximumCompressedEntryBytes) {
-        throw invalidArchive("EPUB compressed entry exceeds the configured size limit: $path")
-    }
-    if (expandedTotal > limits.maximumExpandedBytes - expandedSize) {
-        throw invalidArchive("EPUB expanded size exceeds the configured limit")
-    }
-    if (expandedSize > 0 && compressedSize == 0L) {
-        throw invalidArchive("EPUB entry has an invalid zero compressed size: $path")
-    }
-    if (expandedSize > 0) {
-        val ratio = expandedSize.toDouble() / compressedSize.toDouble()
-        if (!ratio.isFinite() || ratio > limits.maximumCompressionRatio) {
-            throw invalidArchive("EPUB entry exceeds the compression-ratio limit: $path")
-        }
-    }
-}
-
-private fun readCompressedBody(archive: EpubArchiveSource, record: ZipCentralRecord): ByteArray {
-    val offset = record.localHeaderOffset
-    val header = archive.readExact(offset, ZIP_LOCAL_FIXED_SIZE)
-    requireSignature(header, 0, ZIP_LOCAL_SIGNATURE, "EPUB local file header")
-    val localFlags = header.u16(6)
-    val localMethod = header.u16(8)
-    val pathLength = header.u16(26)
-    val extraLength = header.u16(28)
-    rejectUnsafeZipFlags(localFlags)
-    if (localFlags != record.flags || localMethod != record.compressionMethod) {
-        throw invalidArchive("EPUB local and central ZIP headers disagree: ${record.path}")
-    }
-    val pathStart = offset + ZIP_LOCAL_FIXED_SIZE
-    val dataStart = checkedEnd(
-        pathStart,
-        pathLength.toLong() + extraLength.toLong(),
-        archive.byteSize,
-        "EPUB local file header",
-    )
-    val localPath = archive.readExact(pathStart, pathLength)
-    if (!localPath.contentEquals(record.rawPath)) {
-        throw invalidArchive("EPUB local and central entry paths disagree: ${record.path}")
-    }
-    checkedEnd(dataStart, record.compressedSize, archive.byteSize, "EPUB compressed entry")
-    if (record.compressedSize > Int.MAX_VALUE) throw invalidArchive("EPUB compressed entry is too large")
-    return archive.readExact(dataStart, record.compressedSize.toInt())
-}
-
-private fun findEndOfCentralDirectory(archive: EpubArchiveSource): Long {
-    if (archive.byteSize < ZIP_EOCD_FIXED_SIZE) throw invalidArchive("EPUB ZIP end record is missing")
-    val tailSize = minOf(
-        archive.byteSize,
-        (ZIP_EOCD_FIXED_SIZE + ZIP_MAX_COMMENT_LENGTH).toLong(),
-    ).toInt()
-    val tailOffset = archive.byteSize - tailSize
-    val tail = archive.readExact(tailOffset, tailSize)
-    var cursor = tail.size - ZIP_EOCD_FIXED_SIZE
-    while (cursor >= 0) {
-        if (tail.hasSignature(cursor, ZIP_EOCD_SIGNATURE)) {
-            val commentLength = tail.u16(cursor + 20)
-            if (cursor + ZIP_EOCD_FIXED_SIZE + commentLength == tail.size) return tailOffset + cursor
-        }
-        cursor--
-    }
-    throw invalidArchive("EPUB ZIP end record is missing or malformed")
-}
-
-private fun rejectUnsafeZipFlags(flags: Int) {
-    if ((flags and ZIP_FLAG_ENCRYPTED) != 0 || (flags and ZIP_FLAG_STRONG_ENCRYPTION) != 0 ||
-        (flags and ZIP_FLAG_MASKED_HEADERS) != 0
-    ) {
-        throw invalidArchive("Encrypted ZIP containers are not supported for EPUB")
-    }
-}
-
-private fun decodeZipPath(rawPath: ByteArray): String = try {
-    rawPath.decodeToString(throwOnInvalidSequence = true)
-} catch (error: Throwable) {
-    throw invalidArchive("EPUB ZIP entry path is not valid UTF-8", error)
-}
-
-private fun checkedEnd(start: Long, size: Long, bound: Long, label: String): Long {
-    if (start < 0 || size < 0 || start > bound || size > bound - start) {
-        throw invalidArchive("$label exceeds the archive bounds")
-    }
-    return start + size
-}
-
-private fun EpubArchiveSource.readExact(offset: Long, byteCount: Int): ByteArray {
-    if (offset < 0 || byteCount < 0 || offset > byteSize || byteCount.toLong() > byteSize - offset) {
-        throw invalidArchive("EPUB source read exceeds the archive bounds")
-    }
-    val bytes = try {
-        read(offset, byteCount)
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (error: EpubAcquisitionException.InvalidArchive) {
-        throw error
-    } catch (error: Throwable) {
-        throw invalidArchive("EPUB source read failed", error)
-    }
-    if (bytes.size != byteCount) throw invalidArchive("EPUB source returned a truncated read")
-    return bytes
-}
-
-private fun requireAvailable(archive: ByteArray, offset: Int, size: Int, label: String) {
-    if (offset < 0 || size < 0 || offset > archive.size || size > archive.size - offset) {
-        throw invalidArchive("$label is truncated")
-    }
-}
-
-private fun requireSignature(archive: ByteArray, offset: Int, signature: Long, label: String) {
-    requireAvailable(archive, offset, 4, label)
-    if (!archive.hasSignature(offset, signature)) throw invalidArchive("$label has an invalid signature")
-}
-
-private fun ByteArray.hasSignature(offset: Int, signature: Long): Boolean =
-    offset >= 0 && offset <= size - 4 && u32(offset) == signature
-
-private fun ByteArray.u16(offset: Int): Int {
-    requireAvailable(this, offset, 2, "EPUB ZIP integer")
-    return (this[offset].toInt() and 0xff) or ((this[offset + 1].toInt() and 0xff) shl 8)
-}
-
-private fun ByteArray.u32(offset: Int): Long {
-    requireAvailable(this, offset, 4, "EPUB ZIP integer")
-    return (this[offset].toLong() and 0xffL) or
-        ((this[offset + 1].toLong() and 0xffL) shl 8) or
-        ((this[offset + 2].toLong() and 0xffL) shl 16) or
-        ((this[offset + 3].toLong() and 0xffL) shl 24)
-}
-
-@OptIn(ExperimentalUnsignedTypes::class)
-private fun crc32(bytes: ByteArray): Long {
-    var crc = 0xffffffffu
-    bytes.forEach { byte ->
-        crc = CRC32_TABLE[((crc xor byte.toUByte().toUInt()) and 0xffu).toInt()] xor (crc shr 8)
-    }
-    return (crc xor 0xffffffffu).toLong()
-}
-
-@OptIn(ExperimentalUnsignedTypes::class)
-private val CRC32_TABLE: UIntArray = UIntArray(256) { index ->
-    var value = index.toUInt()
-    repeat(8) {
-        value = if ((value and 1u) != 0u) (value shr 1) xor 0xedb88320u else value shr 1
-    }
-    value
-}
-
-@Suppress("UNUSED_PARAMETER")
-private fun invalidArchive(message: String, cause: Throwable? = null): EpubAcquisitionException.InvalidArchive =
-    EpubAcquisitionException.InvalidArchive(message)
-
-internal expect fun platformInflateRawDeflate(
-    compressed: ByteArray,
-    expectedSize: Int,
-    cancellationCheckpoint: () -> Unit,
-): ByteArray
-
-private const val ZIP_LOCAL_SIGNATURE: Long = 0x04034b50L
-private const val ZIP_CENTRAL_SIGNATURE: Long = 0x02014b50L
-private const val ZIP_EOCD_SIGNATURE: Long = 0x06054b50L
-private const val ZIP_LOCAL_FIXED_SIZE: Int = 30
-private const val ZIP_CENTRAL_FIXED_SIZE: Int = 46
-private const val ZIP_EOCD_FIXED_SIZE: Int = 22
-private const val ZIP_MAX_COMMENT_LENGTH: Int = 65_535
-private const val ZIP64_U16_SENTINEL: Int = 0xffff
-private const val ZIP64_U32_SENTINEL: Long = 0xffffffffL
-private const val ZIP_METHOD_STORED: Int = 0
-private const val ZIP_METHOD_DEFLATE: Int = 8
-private const val ZIP_FLAG_ENCRYPTED: Int = 1 shl 0
-private const val ZIP_FLAG_STRONG_ENCRYPTION: Int = 1 shl 6
-private const val ZIP_FLAG_MASKED_HEADERS: Int = 1 shl 13
 
 internal fun canonicalArchivePath(value: String): String {
     require(value.isNotBlank() && value.length <= MAX_EPUB_PATH_LENGTH) { "EPUB entry path must be bounded" }

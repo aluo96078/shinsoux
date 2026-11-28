@@ -89,6 +89,25 @@ class SyncV3IdentityTest {
     }
 
     @Test
+    fun aLocalTitleWithTheOldPublicationAcquisitionUrlHasNoWorkUntilItsUrlIsRewritten() {
+        val pub = PublicationKey("11111111-1111-4111-8111-111111111111")
+        val acquisitionId = "22222222-2222-4222-8222-222222222222"
+        val unit = UnitKey(pub, "33333333-3333-4333-8333-333333333333")
+        fixtures.publications[pub] = Publication(
+            key = pub,
+            title = "Local book",
+            acquisitions = listOf(Acquisition(acquisitionId, AcquisitionOrigin.LocalText, listOf(PublicationUnit(unit, "Body")))),
+        )
+        // Before docs/architecture/0009 stage S2 a title was named by its first chapter's URL without
+        // the unit: neither a publication URL nor a chapter URL, so the work could not be derived.
+        val old = Manga(id = 5, source = 0, url = "local://typed/v1/${pub.value}/$acquisitionId", title = "Local book", favorite = true)
+        assertNull(identity.workOf(old))
+
+        val rewritten = old.copy(url = encodeTypedLocalPublicationUrl(pub))
+        assertEquals("local:${pub.value}", assertIs<SyncedWork.Local>(identity.workOf(rewritten)).recordKey)
+    }
+
+    @Test
     fun descriptorsOnlyCarryHttpsCoversAndBoundedTitles() {
         val manga = fixtures.manga("remote-2", "x".repeat(900)).copy(thumbnailUrl = "http://insecure/cover.png", author = "  ")
         val work = assertIs<SyncedWork.Sourced>(identity.workOf(manga))

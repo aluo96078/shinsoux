@@ -74,8 +74,11 @@ import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import dev.shinsou.kmp.domain.model.Chapter
+import dev.shinsou.kmp.domain.model.isTypedLocalCompatibilityUrl
+import androidx.compose.foundation.lazy.rememberLazyListState
 import dev.shinsou.kmp.domain.model.Manga
 import dev.shinsou.kmp.domain.model.ReaderSettings
+import dev.shinsou.kmp.domain.model.ReadingLocator
 import dev.shinsou.kmp.domain.model.ReadingMode
 import dev.shinsou.kmp.reader.ReaderTapAction
 import dev.shinsou.kmp.domain.content.UnifiedReaderContent
@@ -110,6 +113,16 @@ public data class UnifiedReaderRenderState(
     val onTranslationActiveChanged: (Boolean) -> Unit = {},
     /** [requestedPageIndex] is the slider taken to its end: the last page, not a page turn onto it. */
     val requestedDocumentEnd: Boolean = false,
+    /** Bumped when an entry of the table of contents is picked, as [translationRequestSerial] is for translation. */
+    val tocJumpSerial: Long = 0L,
+    /** Where the last pick goes: a plain text's UTF-16 offset, or an EPUB's spine document index. */
+    val tocJumpPosition: Int? = null,
+    /** Told the position the reader reports, so the table of contents can show where the reader is. */
+    val onLocatorObserved: (ReadingLocator) -> Unit = {},
+    /** Leaves the reader, as the toolbar's back button does. */
+    val onClose: () -> Unit = {},
+    /** A link of a text leads to [offset] of the chapter [unitId], not the one open: the shell opens it there. */
+    val onUnitLink: (unitId: String, offset: Int) -> Unit = { _, _ -> },
 )
 
 /**
@@ -192,6 +205,7 @@ internal typealias UnifiedReaderRenderer = @Composable (
 ) -> Unit
 
 /** Typed content and the renderer that draws it; they are always supplied together. */
+@Suppress("LongParameterList") // What one opened unified chapter holds; every part but the content and its renderer has a default.
 public class UnifiedReaderSlot(
     internal val content: UnifiedReaderContent,
     internal val renderer: UnifiedReaderRenderer,
@@ -199,6 +213,10 @@ public class UnifiedReaderSlot(
     internal val initialPageCount: Int? = null,
     /** True when the unified reader can translate this chapter: the toolbar then offers it. */
     internal val translationAvailable: Boolean = false,
+    /** A plain text's canonical text, which the table of contents is found in; null for other content. */
+    internal val canonicalText: String? = null,
+    /** The title the book's contents are found under (its stored plan's), never the title it is shown under now. */
+    internal val tocTitleHint: String? = null,
 ) {
     init {
         require(initialPageIndex == null || initialPageIndex >= 0) {
@@ -239,11 +257,19 @@ public fun ReaderScreen(
     val pages = content.pages
     val loading = content.loading
     val state = remember { ReaderScreenState() }
+    val unifiedShape = unified?.let {
+        remember(it.content, it.initialPageIndex, it.initialPageCount) {
+            it.content.shape(it.initialPageIndex, it.initialPageCount)
+        }
+    }
+    // A text set vertically turns its pages from right to left, whatever direction the reader's setting names.
+    val verticalText = isVerticalText(settings, unifiedShape, state.unifiedTranslationActive)
+    val readerSettings = if (verticalText) settings.copy(readingMode = effectiveNovelReadingMode(settings.readingMode, vertical = true)) else settings
     state.bind(
         ReaderScreenInputs(
             chapterId = chapter.id,
             sessionId = session.id,
-            settings = settings,
+            settings = readerSettings,
             pageCount = pages.size,
             storedPageIndex = chapter.lastPageRead,
             initialPosition = session.initialPosition,
@@ -251,11 +277,7 @@ public fun ReaderScreen(
             hasPreviousChapter = content.previousChapter != null,
             hasNextChapter = content.nextChapter != null,
             positionReportingEnabled = session.positionReportingEnabled,
-            unified = unified?.let {
-                remember(it.content, it.initialPageIndex, it.initialPageCount) {
-                    it.content.shape(it.initialPageIndex, it.initialPageCount)
-                }
-            },
+            unified = unifiedShape,
         ),
         ReaderNavigationCallbacks(
             onClose = callbacks.onClose,
@@ -266,11 +288,14 @@ public fun ReaderScreen(
         ),
     )
     val effectiveVolumeKeysEnabled = effectiveReaderVolumeKeysEnabled(settings.volumeKeys)
+    val onUnitLink = rememberUnitLinkHandler(content.chapters, state, chapter.id, unified != null)
     val onUnifiedTranslationActive: (Boolean) -> Unit = remember(session.id) { { state.unifiedTranslationActive = it } }
     val focusRequester = remember { FocusRequester() }
+    // Found off the main thread; the button waits for it, and a closed sheet keeps it.
+    val tocItems = rememberReaderTocItems(unified?.content, unified?.canonicalText, titleHint = unified?.tocTitleHint)
     val heldNavigationKeys = remember(chapter.id, session.id) { mutableSetOf<Key>() }
 
-    ReaderScreenEffects(state, content, session, settings, unified != null, translation.sheetOpen, focusRequester, heldNavigationKeys)
+    ReaderScreenEffects(state, content, session, readerSettings, unified != null, translation.sheetOpen, focusRequester, heldNavigationKeys)
     ReaderVolumeKeyRegistration(
         chapterId = chapter.id,
         readerSessionId = session.id,
@@ -305,11 +330,11 @@ public fun ReaderScreen(
                     else -> isReaderNavigationKey(event.key)
                 }
                 if (suppressRepeat && !heldNavigationKeys.add(event.key)) return@onPreviewKeyEvent true
-                state.onKeyDown(event.key, settings.readingMode, effectiveVolumeKeysEnabled)
+                state.onKeyDown(event.key, readerSettings.readingMode, effectiveVolumeKeysEnabled, verticalText)
             },
     ) {
-        ReaderPageSurface(state, content, settings, callbacks, unified, focusRequester, onUnifiedTranslationActive)
-        ReaderOverlays(state, content, session, settings, callbacks, unified, translation)
+        ReaderPageSurface(state, content, readerSettings, callbacks, unified, focusRequester, onUnifiedTranslationActive, onUnitLink)
+        ReaderOverlays(state, content, session, readerSettings, callbacks, unified, translation, tocItems != null, verticalText)
     }
 
     if (state.settingsVisible) {
@@ -324,10 +349,32 @@ public fun ReaderScreen(
         ReaderChapterListSheet(
             chapters = content.chapters,
             currentChapterId = chapter.id,
+            // Imported books read front to back like a table of contents; source chapter lists
+            // keep the newest-first order of their detail screen.
+            readingOrder = isTypedLocalCompatibilityUrl(chapter.url),
             onSelect = state::selectChapter,
             onDismiss = { state.chapterListVisible = false },
         )
     }
+    if (state.tocVisible) ReaderTocSheetHost(state, tocItems, unified?.content)
+}
+
+/** The table of contents sheet, with the entry the reader reported last highlighted. */
+@Composable
+private fun ReaderTocSheetHost(state: ReaderScreenState, items: List<ReaderTocItem>?, content: UnifiedReaderContent?) {
+    if (items == null || content == null) return
+    ReaderTocSheet(
+        items = items,
+        currentIndex = currentTocIndex(
+            items,
+            tocHighlightPosition(
+                state.tocJumpOverride,
+                tocPositionOf(state.observedLocator ?: content.initialLocator, content.navigation),
+            ),
+        ),
+        onSelect = state::jumpToToc,
+        onDismiss = { state.tocVisible = false },
+    )
 }
 
 /** The effects that follow the chapter, the session and the sheets. */
@@ -358,12 +405,14 @@ private fun ReaderScreenEffects(
         session.id,
         state.settingsVisible,
         state.chapterListVisible,
+        state.tocVisible,
         unifiedEnabled,
         state.controlsVisible,
         overlayOpen,
     ) {
         heldNavigationKeys.clear()
-        if (!state.settingsVisible && !state.chapterListVisible && !overlayOpen) {
+        val sheetOpen = state.settingsVisible || state.chapterListVisible || state.tocVisible || overlayOpen
+        if (!sheetOpen) {
             // Throws only while the requester is not attached yet; focus then stays where it is.
             runCatchingCancellable { focusRequester.requestFocus() }
         }
@@ -429,14 +478,19 @@ private fun ReaderPagePrefetch(
 }
 
 /** A key pressed on the reader (not a repeat of a held one); true when the reader used it. */
-private fun ReaderScreenState.onKeyDown(key: Key, readingMode: ReadingMode, volumeKeysEnabled: Boolean): Boolean = when (key) {
+private fun ReaderScreenState.onKeyDown(
+    key: Key,
+    readingMode: ReadingMode,
+    volumeKeysEnabled: Boolean,
+    verticalText: Boolean = false,
+): Boolean = when (key) {
     Key.VolumeDown, Key.VolumeUp -> {
         val event = if (key == Key.VolumeDown) ReaderVolumeKeyEvent.VOLUME_DOWN else ReaderVolumeKeyEvent.VOLUME_UP
         readerVolumeKeyAction(event = event, readerOpen = true, volumeKeysEnabled = volumeKeysEnabled)
             ?.let { handleVolumeKey(event) } != null
     }
     Key.Escape, Key.Back, Key.NavigatePrevious -> handleReaderBack()
-    else -> readerKeyAction(key, readingMode)?.let { action ->
+    else -> readerKeyAction(key, readingMode, verticalText)?.let { action ->
         if (action == ReaderTapAction.TOGGLE_CHROME) toggleControls() else handlePageAction(action)
         true
     } ?: false
@@ -446,24 +500,52 @@ private fun ReaderScreenState.onKeyDown(key: Key, readingMode: ReadingMode, volu
  * What a paging key does in [readingMode]: right and left follow the reading direction, down and
  * up page vertical modes and otherwise show or hide the controls; null for any other key.
  */
-private fun readerKeyAction(key: Key, readingMode: ReadingMode): ReaderTapAction? {
-    val vertical = readingMode == ReadingMode.PAGER_VERTICAL ||
+internal fun readerKeyAction(key: Key, readingMode: ReadingMode, verticalText: Boolean = false): ReaderTapAction? {
+    // A text set vertically turns its pages from right to left, and has no scrolling up and down: its up and down keys turn pages.
+    val vertical = verticalText || readingMode == ReadingMode.PAGER_VERTICAL ||
         readingMode == ReadingMode.WEBTOON ||
         readingMode == ReadingMode.CONTINUOUS_VERTICAL
-    val rtl = readingMode == ReadingMode.PAGER_RTL
+    val rtl = verticalText || readingMode == ReadingMode.PAGER_RTL
     return when (key) {
-        Key.DirectionRight, Key.NumPadDirectionRight ->
-            if (rtl) ReaderTapAction.PREVIOUS_PAGE else ReaderTapAction.NEXT_PAGE
         Key.Spacebar, Key.PageDown, Key.NumPadPageDown -> ReaderTapAction.NEXT_PAGE
-        Key.DirectionLeft, Key.NumPadDirectionLeft ->
-            if (rtl) ReaderTapAction.NEXT_PAGE else ReaderTapAction.PREVIOUS_PAGE
         Key.PageUp, Key.NumPadPageUp -> ReaderTapAction.PREVIOUS_PAGE
-        Key.DirectionDown, Key.NumPadDirectionDown ->
-            if (vertical) ReaderTapAction.NEXT_PAGE else ReaderTapAction.TOGGLE_CHROME
-        Key.DirectionUp, Key.NumPadDirectionUp ->
-            if (vertical) ReaderTapAction.PREVIOUS_PAGE else ReaderTapAction.TOGGLE_CHROME
-        else -> null
+        else -> arrowKeyAction(key, rtl, vertical)
     }
+}
+
+private fun arrowKeyAction(key: Key, rtl: Boolean, vertical: Boolean): ReaderTapAction? {
+    val sideways = when (key) {
+        Key.DirectionRight, Key.NumPadDirectionRight -> true to ReaderTapAction.NEXT_PAGE
+        Key.DirectionLeft, Key.NumPadDirectionLeft -> true to ReaderTapAction.PREVIOUS_PAGE
+        Key.DirectionDown, Key.NumPadDirectionDown -> false to ReaderTapAction.NEXT_PAGE
+        Key.DirectionUp, Key.NumPadDirectionUp -> false to ReaderTapAction.PREVIOUS_PAGE
+        else -> return null
+    }
+    val (acrossPage, forward) = sideways
+    return when {
+        // Right and left follow the reading direction.
+        acrossPage && rtl -> if (forward == ReaderTapAction.NEXT_PAGE) ReaderTapAction.PREVIOUS_PAGE else ReaderTapAction.NEXT_PAGE
+        acrossPage || vertical -> forward
+        else -> ReaderTapAction.TOGGLE_CHROME
+    }
+}
+
+/** Whether the open text is set vertically: the setting follows the book or overrides it, and a translation is shown horizontally. */
+private fun isVerticalText(settings: ReaderSettings, shape: ReaderContentShape?, translating: Boolean): Boolean =
+    shape != null && shape.kind == ReaderContentKind.TEXT && !translating &&
+        novelVerticalActive(settings.novelWritingMode, shape.bookVertical)
+
+/** What a link of a text to another chapter does: opens it, and goes where the link goes once it is open. */
+@Composable
+private fun rememberUnitLinkHandler(chapters: List<Chapter>, state: ReaderScreenState, chapterId: Long, unifiedShown: Boolean): (String, Int) -> Unit {
+    LaunchedEffect(chapterId, unifiedShown) {
+        val pending = state.pendingLinkJump
+        if (pending != null && pending.first == chapterId && unifiedShown) {
+            state.pendingLinkJump = null
+            state.jumpToOffset(pending.second)
+        }
+    }
+    return remember(chapters, state) { { unitId, offset -> linkedChapterId(chapters, unitId)?.let { state.openLinkedChapter(it, offset) } } }
 }
 
 /** The chapter itself: loading, an error, the unified renderer or the page reader. */
@@ -476,6 +558,7 @@ private fun BoxScope.ReaderPageSurface(
     unified: UnifiedReaderSlot?,
     focusRequester: FocusRequester,
     onUnifiedTranslationActive: (Boolean) -> Unit,
+    onUnitLink: (unitId: String, offset: Int) -> Unit,
 ) {
     val strings = LocalShinsouStrings.current
     val errorMessage = content.errorMessage
@@ -524,6 +607,11 @@ private fun BoxScope.ReaderPageSurface(
                         translationRequestSerial = state.translationRequest,
                         translationToggleSerial = state.translationToggle,
                         onTranslationActiveChanged = onUnifiedTranslationActive,
+                        tocJumpSerial = state.tocJumpSerial,
+                        tocJumpPosition = state.tocJumpPosition,
+                        onLocatorObserved = { state.observeLocator(it, unified.content.navigation) },
+                        onClose = { state.handleReaderBack() },
+                        onUnitLink = onUnitLink,
                     ),
                     state::onUnifiedPageObserved,
                     { state.pageCountMeasured = false },
@@ -594,6 +682,9 @@ private fun BoxScope.ReaderOverlays(
     callbacks: ReaderScreenCallbacks,
     unified: UnifiedReaderSlot?,
     translation: PageReaderTranslation,
+    tocAvailable: Boolean,
+    /** The text is set vertically: its progress runs from right to left. */
+    verticalText: Boolean,
 ) {
     val unifiedEnabled = unified != null
     val readerPageCount = state.pageCount
@@ -638,7 +729,7 @@ private fun BoxScope.ReaderOverlays(
             onDismiss = callbacks.onDismissRemotePositionSuggestion,
         )
     }
-    ReaderToolbar(state, content, callbacks, unified, translation)
+    ReaderToolbar(state, content, callbacks, unified, translation, tocAvailable, verticalText)
 }
 
 /** The reader's controls: page slider, chapters, translation, settings. */
@@ -649,6 +740,9 @@ private fun ReaderToolbar(
     callbacks: ReaderScreenCallbacks,
     unified: UnifiedReaderSlot?,
     translation: PageReaderTranslation,
+    tocAvailable: Boolean,
+    /** The text is set vertically: its progress runs from right to left. */
+    verticalText: Boolean,
 ) {
     val unifiedEnabled = unified != null
     val unifiedTranslation = unified != null && unified.translationAvailable
@@ -661,6 +755,7 @@ private fun ReaderToolbar(
         showPageControls = !unifiedEnabled,
         minimal = state.proseReader,
         novelToolbar = state.textReader,
+        reversedProgress = verticalText,
         onTranslation = when {
             unifiedTranslation -> state::requestTranslation
             !unifiedEnabled -> translation.onOpen
@@ -682,6 +777,7 @@ private fun ReaderToolbar(
         onPreviousChapter = state::previousChapterControl,
         onNextChapter = state::nextChapterControl,
         onChapterList = { state.chapterListVisible = true },
+        onTableOfContents = if (tocAvailable) ({ state.tocVisible = true }) else null,
         onSettings = { state.settingsVisible = true },
     )
 }
@@ -826,10 +922,15 @@ private fun ReaderChapterTransitionCard(
 private fun ReaderChapterListSheet(
     chapters: List<Chapter>,
     currentChapterId: Long,
+    readingOrder: Boolean,
     onSelect: (Long) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val strings = LocalShinsouStrings.current
+    val ordered = remember(chapters, readingOrder) { readerChapterListOrder(chapters, readingOrder) }
+    val currentIndex = ordered.indexOfFirst { it.id == currentChapterId }.coerceAtLeast(0)
+    // Open at the chapter being read: a 476-chapter book otherwise starts at its far end.
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = (currentIndex - 2).coerceAtLeast(0))
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         modifier = Modifier.dismissKeyboardOnMobileBlankTap(),
@@ -842,16 +943,21 @@ private fun ReaderChapterListSheet(
                 modifier = Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
             )
             Text(
-                strings.text(StringKey.NEWEST_FIRST_X_CHAPTERS, chapters.size),
+                if (readingOrder) {
+                    strings.text(StringKey.X_CHAPTERS, chapters.size)
+                } else {
+                    strings.text(StringKey.NEWEST_FIRST_X_CHAPTERS, chapters.size)
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 22.dp),
             )
             LazyColumn(
                 Modifier.fillMaxWidth(),
+                state = listState,
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 10.dp),
             ) {
-                items(chapters.asReversed(), key = Chapter::id) { item ->
+                items(ordered, key = Chapter::id) { item ->
                     val current = item.id == currentChapterId
                     TextButton(
                         onClick = { onSelect(item.id) },
@@ -899,6 +1005,10 @@ private fun ReaderChapterListSheet(
         }
     }
 }
+
+/** Reader chapter-sheet order: reading order for imported books, newest first otherwise. */
+internal fun readerChapterListOrder(chapters: List<Chapter>, readingOrder: Boolean): List<Chapter> =
+    if (readingOrder) chapters else chapters.asReversed()
 
 @Composable
 private fun ReaderError(

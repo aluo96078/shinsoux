@@ -36,7 +36,11 @@ import dev.shinsou.kmp.tts.AndroidTextToSpeechEngine
 import dev.shinsou.kmp.contract.ImportedDocument
 import dev.shinsou.kmp.contract.ImportedDocumentLimits
 import dev.shinsou.kmp.contract.ImportedDocumentReadException
+import dev.shinsou.kmp.contract.ImportedDocumentReadKind
 import dev.shinsou.kmp.contract.ImportedDocumentSource
+import dev.shinsou.kmp.contract.PickedDocument
+import dev.shinsou.kmp.contract.closeReadDocuments
+import dev.shinsou.kmp.contract.readEachPicked
 import dev.shinsou.kmp.ui.settings.BinaryDocumentExportSink
 import dev.shinsou.kmp.ui.settings.BinaryDocumentExportSource
 import dev.shinsou.kmp.ui.settings.ByteArrayBinaryDocumentExportSource
@@ -161,6 +165,7 @@ class MainActivity : FragmentActivity() {
             browse = composition.browse,
             content = composition.content,
             contentFeatures = composition.contentFeatures,
+            localLibraryMaintenance = composition.localContent,
             mangaTranslation = composition.mangaTranslation,
             appUpdates = composition.appUpdates,
             tracking = composition.tracking,
@@ -204,6 +209,16 @@ class MainActivity : FragmentActivity() {
             // ignorable to the system; ask once per process, when downloads first start.
             composition.backgroundDownloads.status.first { it != null }
             if (!notificationsRequested) {
+                notificationsRequested = true
+                if (!appServices.notificationsAllowed()) appServices.requestNotificationPermission()
+            }
+        }
+        platformScope.launch {
+            // The same for a long import (docs/architecture/0011 stage S8): its notification shows the progress and cancels it. Without the
+            // permission the work still runs, with no notification; asked once, when a work has run long enough to have one.
+            dev.shinsou.kmp.ui.work.LocalWorkTracker.shared.state.first { it != null }
+            kotlinx.coroutines.delay(dev.shinsou.kmp.ui.work.LocalWorkHosting.DEFAULT_START_AFTER_MILLIS)
+            if (dev.shinsou.kmp.ui.work.LocalWorkTracker.shared.isRunning && !notificationsRequested) {
                 notificationsRequested = true
                 if (!appServices.notificationsAllowed()) appServices.requestNotificationPermission()
             }
@@ -356,7 +371,7 @@ class MainActivity : FragmentActivity() {
         private var exportSource: BinaryDocumentExportSource? = null
         private var importContinuation: CancellableContinuation<ImportedDocument?>? = null
         private var importLimits: ImportedDocumentLimits? = null
-        private var multipleContinuation: CancellableContinuation<List<ImportedDocument>>? = null
+        private var multipleContinuation: CancellableContinuation<List<PickedDocument>>? = null
         private var multipleLimits: ImportedDocumentLimits? = null
 
         private val createDocument = registerForActivityResult(
@@ -417,7 +432,7 @@ class MainActivity : FragmentActivity() {
                     } else {
                         withContext(Dispatchers.IO) { readDocument(uri, limits) }
                     }
-                    if (continuation.isActive) continuation.resume(document)
+                    if (continuation.isActive) continuation.resume(document) else document?.close()
                 } catch (error: Throwable) {
                     if (continuation.isActive) continuation.resumeWithException(error)
                 }
@@ -436,7 +451,8 @@ class MainActivity : FragmentActivity() {
                     } else {
                         withContext(Dispatchers.IO) { readDocuments(uris, limits) }
                     }
-                    if (continuation.isActive) continuation.resume(documents)
+                    // Cancelled before the documents reached the import: nobody else can close them.
+                    if (continuation.isActive) continuation.resume(documents) else documents.closeReadDocuments()
                 } catch (error: Throwable) {
                     if (continuation.isActive) continuation.resumeWithException(error)
                 }
@@ -491,7 +507,7 @@ class MainActivity : FragmentActivity() {
         override suspend fun pickMany(
             extensions: Set<String>,
             limits: ImportedDocumentLimits,
-        ): List<ImportedDocument> =
+        ): List<PickedDocument> =
             withContext(Dispatchers.Main.immediate) {
                 check(multipleContinuation == null) { "Another file picker is already open" }
                 suspendCancellableCoroutine { continuation ->
@@ -507,15 +523,12 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
+        /** Each of [uris] read on its own: one that cannot be (over its limit, unreadable) is rejected with its reason and the others are still read. */
         private fun readDocuments(
             uris: List<Uri>,
             limits: ImportedDocumentLimits,
-        ): List<ImportedDocument> {
-            var acceptedBytes = 0L
-            return uris.map { uri ->
-                readDocument(uri, limits, acceptedBytes).also { acceptedBytes += it.byteSize }
-            }
-        }
+        ): List<PickedDocument> =
+            readEachPicked(uris, limits, { uri -> uri.lastPathSegment ?: "document" }) { uri, accepted -> readDocument(uri, limits, accepted) }
 
         private fun readDocument(
             uri: Uri,
@@ -534,7 +547,7 @@ class MainActivity : FragmentActivity() {
                 ?: "document"
             try {
                 val descriptor = contentResolver.openFileDescriptor(uri, "r")
-                    ?: throw ImportedDocumentReadException("Unable to open “$name”.")
+                    ?: throw ImportedDocumentReadException("Unable to open “$name”.", kind = ImportedDocumentReadKind.CANNOT_OPEN, documentName = name)
                 val declaredSize = try {
                     descriptor.statSize.takeIf { it >= 0 }
                 } catch (error: Throwable) {
@@ -569,7 +582,7 @@ class MainActivity : FragmentActivity() {
             } catch (error: ImportedDocumentReadException) {
                 throw error
             } catch (error: Throwable) {
-                throw ImportedDocumentReadException("Unable to read “$name”.", error)
+                throw ImportedDocumentReadException("Unable to read “$name”.", error, kind = ImportedDocumentReadKind.UNREADABLE, documentName = name)
             }
         }
 
@@ -597,7 +610,7 @@ class MainActivity : FragmentActivity() {
                 } catch (error: ImportedDocumentReadException) {
                     throw error
                 } catch (error: Throwable) {
-                    throw ImportedDocumentReadException("Unable to read “$displayName”.", error)
+                    throw ImportedDocumentReadException("Unable to read “$displayName”.", error, kind = ImportedDocumentReadKind.UNREADABLE, documentName = displayName)
                 }
             }
 
@@ -612,18 +625,18 @@ class MainActivity : FragmentActivity() {
                 // since it was opened would otherwise import as its original prefix.
                 val currentSize = descriptor?.statSize?.takeIf { it >= 0 }
                 if (buffer.hasRemaining() || (currentSize != null && currentSize != byteSize)) {
-                    throw ImportedDocumentReadException("“$displayName” changed while it was being imported.")
+                    throw ImportedDocumentReadException("“$displayName” changed while it was being imported.", kind = ImportedDocumentReadKind.CHANGED, documentName = displayName)
                 }
             }
 
             private fun openChannel(): FileChannel {
                 channel?.let { return it }
                 val opened = contentResolver.openFileDescriptor(uri, "r")
-                    ?: throw ImportedDocumentReadException("Unable to open “$displayName”.")
+                    ?: throw ImportedDocumentReadException("Unable to open “$displayName”.", kind = ImportedDocumentReadKind.CANNOT_OPEN, documentName = displayName)
                 val actualSize = opened.statSize.takeIf { it >= 0 }
                 if (actualSize != null && actualSize != byteSize) {
                     opened.close()
-                    throw ImportedDocumentReadException("“$displayName” changed while it was being imported.")
+                    throw ImportedDocumentReadException("“$displayName” changed while it was being imported.", kind = ImportedDocumentReadKind.CHANGED, documentName = displayName)
                 }
                 descriptor = opened
                 return FileInputStream(opened.fileDescriptor).channel.also { channel = it }

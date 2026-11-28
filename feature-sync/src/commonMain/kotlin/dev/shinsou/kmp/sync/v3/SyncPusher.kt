@@ -17,6 +17,7 @@ internal class SyncPusher(
     private val context: SyncV3Context,
     private val tokens: SyncSessionTokens,
     private val puller: SyncPuller,
+    private val clocks: SyncClockKeeper,
 ) {
     private val store = context.store
     private val identity = context.identity
@@ -78,6 +79,7 @@ internal class SyncPusher(
     suspend fun pushAll(): Int {
         var applied = 0
         val url = context.baseUrl
+        reviveRecordsOverTheServerLimit()
         while (true) {
             val batch = store.pushableRecords(MAX_PUSH_RECORDS, nowMillis(), ::retryAfterMillis, context.disabledKinds())
             if (batch.isEmpty()) break
@@ -105,7 +107,41 @@ internal class SyncPusher(
         return applied
     }
 
+    /**
+     * A library record that a server refused as `invalid_record` because its fields were over what it accepts (an earlier version sent the whole plan
+     * of a text whose chapter titles were long) is sent again without the plan ([reducedSource]): the digest and the hint are what the other device needs.
+     */
+    private fun reviveRecordsOverTheServerLimit() {
+        store.rejectedRecords(SyncKinds.LIBRARY, "invalid_record").forEach { record ->
+            reducedSource(record)?.let { reduced -> store.saveRecord(reduced.copy(rejectReason = null, rejectedAt = null)) }
+        }
+        clocks.persistClock()
+    }
+
+    /** [record] with its `source` field without the full plan, newer than the one it replaces and unpushed; null when there is no plan to leave out. */
+    private fun reducedSource(record: StoredRecord): StoredRecord? {
+        val field = record.state.fields[SyncLocalSource.FIELD]
+        val reduced = field?.takeIf { record.kind == SyncKinds.LIBRARY && record.key.startsWith("local:") }?.let { SyncLocalSource.withoutPlan(it.value) }
+        return reduced?.let {
+            val fields = LinkedHashMap(record.state.fields)
+            fields[SyncLocalSource.FIELD] = LwwMerge.LocalField(it, clocks.nextClock(), dirty = true)
+            record.copy(state = record.state.copy(fields = fields))
+        }
+    }
+
+    /** What a push of [record] would hold, as the server counts it: every field the record has (the server merges the pushed ones into the ones it has). */
+    private fun overTheServerLimit(record: StoredRecord): Boolean =
+        SyncFieldsBudget.encodedSize(record.state.fields.mapValues { it.value.value }) > SyncFieldsBudget.PUSH_MAX_BYTES
+
     private fun reject(record: StoredRecord, reason: String) {
+        // A library record the server refuses for its size loses the plan it carries (see [reducedSource]) and is sent again, not parked.
+        if (reason == "invalid_record") {
+            reducedSource(record)?.let { reduced ->
+                store.saveRecord(reduced.copy(rejectReason = null, rejectedAt = null))
+                clocks.persistClock()
+                return
+            }
+        }
         // A server from before the `package` kind answers `invalid_record` for those records. Park
         // them under a reason of their own: they are retried slowly (an upgraded server accepts
         // them) and are neither a failure to show nor a reason to stop pushing the other records.
@@ -125,7 +161,9 @@ internal class SyncPusher(
         val records = ArrayList<WirePushRecord>()
         val sent = ArrayList<StoredRecord>()
         var budget = 0
-        for (record in batch) {
+        for (candidate in batch) {
+            // A record that would be over what the server accepts (many categories, a long plan) is sent without its plan.
+            val record = if (overTheServerLimit(candidate)) reducedSource(candidate)?.also { store.saveRecord(it); clocks.persistClock() } ?: candidate else candidate
             val workJson = record.workJson
             val needsWork = SyncKinds.needsWork(record.kind, record.key)
             // A work that does not decode is rejected just below as "missing_work".

@@ -20,7 +20,7 @@ import dev.shinsou.kmp.domain.content.EpubResource
 import dev.shinsou.kmp.domain.content.EpubSpineDocument
 import dev.shinsou.kmp.domain.content.ImagePage
 import dev.shinsou.kmp.domain.content.ImageTransform
-import dev.shinsou.kmp.domain.content.MAX_EPUB_AUXILIARY_GRAPH_ENTRIES
+import dev.shinsou.kmp.domain.content.MAX_EPUB_PACKAGE_AUXILIARY_ENTRIES
 import dev.shinsou.kmp.domain.content.ResourceRef
 import dev.shinsou.kmp.domain.content.TextBlock
 
@@ -232,10 +232,14 @@ class ContentManifestContractTest {
             declaredReference = "https://example.test/theme.css",
             external = true,
         )
-        val dependency = EpubPackageCssDependency(
-            stylesheetHref = stylesheet.href,
-            references = List(MAX_EPUB_AUXILIARY_GRAPH_ENTRIES) { repeatedExternalReference },
-        )
+        // One stylesheet may have at most 100,000 references; three of them together are over the 300,000 a package graph may have.
+        val perStylesheet = MAX_EPUB_PACKAGE_AUXILIARY_ENTRIES / 3
+        val dependencies = List(3) {
+            EpubPackageCssDependency(
+                stylesheetHref = stylesheet.href,
+                references = List(perStylesheet) { repeatedExternalReference },
+            )
+        }
 
         assertFailsWith<IllegalArgumentException> {
             EpubPackage(
@@ -251,7 +255,7 @@ class ContentManifestContractTest {
                         mediaType = "text/css",
                     ),
                 ),
-                cssDependencies = listOf(dependency),
+                cssDependencies = dependencies,
             )
         }
     }

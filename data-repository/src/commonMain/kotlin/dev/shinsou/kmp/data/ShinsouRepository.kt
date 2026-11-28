@@ -311,21 +311,85 @@ public class ShinsouRepository(
         manga: Manga,
         chapter: (mangaId: Long) -> Chapter,
         commitContent: () -> Boolean,
-    ): MangaWithChapterWrite? = mutateIf { state ->
-        val before = state.mangas.firstOrNull { it.source == manga.source && it.url == manga.url }
+    ): MangaWithChapterWrite? = upsertMangaWithChaptersAfter(manga, { mangaId -> listOf(chapter(mangaId)) }, commitContent)
+        ?.let { written ->
+            MangaWithChapterWrite(written.before, written.manga, written.chapters.single(), written.replacementCount)
+        }
+
+    /**
+     * [upsertMangaWithChapterAfter] for a title of several chapters (a split local text): the title
+     * and every chapter of [chapters] are written in the one commit, under the same condition
+     * ([commitContent]) and with the same replacement count. The chapters are matched to the rows
+     * of the title by URL (an id they carry is used only when it is free) and written with indexed lookups and one list rebuild, so a title
+     * of ten thousand chapters costs one pass. A chapter written over one of the same URL keeps its
+     * read and bookmark flags and its last page read; a row of the title that [chapters] does not
+     * name is left as it is. A [manga] with an id replaces the row of that id (the title of an older
+     * URL form), otherwise the row of its source and URL.
+     */
+    public suspend fun upsertMangaWithChaptersAfter(
+        manga: Manga,
+        chapters: (mangaId: Long) -> List<Chapter>,
+        commitContent: () -> Boolean,
+    ): MangaWithChaptersWrite? = mutateIf { state ->
+        val before = state.mangas.firstOrNull {
+            if (manga.id > 0) it.id == manga.id else it.source == manga.source && it.url == manga.url
+        }
         // The rows are resolved first: a row that cannot be written must not leave content behind.
         val written = upsertMangaIn(state, manga)
-        val fresh = chapter(written.result.id)
-        // Imported again, a chapter keeps where its reader was: a rollback of the import keeps it too.
-        val kept = written.snapshot.chapters.firstOrNull { it.mangaId == fresh.mangaId && it.url == fresh.url }
-            ?.let { existing -> fresh.copy(read = existing.read, bookmark = existing.bookmark, lastPageRead = existing.lastPageRead) }
-            ?: fresh
-        val chapterWritten = upsertChapterIn(written.snapshot, kept)
+        val fresh = chapters(written.result.id)
+        val chaptersWritten = upsertChaptersOfMangaIn(written.snapshot, written.result.id, fresh)
         if (!commitContent()) return@mutateIf null
         Mutation(
-            chapterWritten.snapshot,
-            MangaWithChapterWrite(before, written.result, chapterWritten.result, replacements.load()),
+            chaptersWritten.snapshot,
+            MangaWithChaptersWrite(before, written.result, chaptersWritten.result, replacements.load()),
         )
+    }
+
+    /**
+     * Writes [fresh], chapters of the title [mangaId], over its rows of the same URL (which keep
+     * their id, read and bookmark flags and last page read) or as new rows; one pass over the
+     * snapshot's chapters whatever the count.
+     */
+    private fun upsertChaptersOfMangaIn(state: AppSnapshot, mangaId: Long, fresh: List<Chapter>): Mutation<List<Chapter>> {
+        requireManga(state, mangaId)
+        val existingByUrl = HashMap<String, Int>()
+        val usedIds = HashSet<Long>()
+        var highestId = 0L
+        state.chapters.forEachIndexed { index, chapter ->
+            if (chapter.id > highestId) highestId = chapter.id
+            usedIds += chapter.id
+            if (chapter.mangaId == mangaId && chapter.url.isNotBlank()) existingByUrl[chapter.url] = index
+        }
+        val rows = state.chapters.toMutableList()
+        val seenUrls = HashMap<String, Int>()
+        var nextChapterId = highestId + 1L
+        val resolved = ArrayList<Chapter>(fresh.size)
+        fresh.forEach { chapter ->
+            if (chapter.mangaId != mangaId) throw RepositoryConstraintException("Chapter belongs to another title")
+            validateChapter(chapter)
+            // Imported again, a chapter keeps where its reader was: a rollback of the import keeps it too.
+            val index = seenUrls[chapter.url] ?: existingByUrl[chapter.url]
+            val existing = index?.let(rows::get)
+            val item = when {
+                existing != null -> chapter.copy(
+                    id = existing.id,
+                    read = existing.read,
+                    bookmark = existing.bookmark,
+                    lastPageRead = existing.lastPageRead,
+                )
+                chapter.id > 0 && usedIds.add(chapter.id) -> chapter
+                else -> chapter.copy(id = nextChapterId++).also { usedIds += it.id }
+            }
+            if (index != null) {
+                rows[index] = item
+            } else {
+                rows += item
+                if (item.url.isNotBlank()) seenUrls[item.url] = rows.lastIndex
+            }
+            resolved += item
+        }
+        val histories = state.histories.fittingPages(resolved.associate { it.id to it.lastPageRead })
+        return Mutation(state.copy(chapters = rows, histories = histories), resolved)
     }
 
     /**
@@ -534,32 +598,110 @@ public class ShinsouRepository(
         return Mutation(state.copy(chapters = chapters, histories = histories), resolved)
     }
 
+    /** Writes [chapters] in one commit; matched by id, else by title and URL, with indexed lookups (a title can have thousands). */
     public suspend fun upsertChapters(chapters: List<Chapter>): List<Chapter> = mutate { state ->
+        upsertChaptersIn(state, chapters)
+    }
+
+    /**
+     * Moves a title to another source in one commit: the row is rewritten by [transform], [chapters]
+     * are upserted and [removedChapterIds] (with their history, updates and queued downloads) go,
+     * or nothing changes. [expectedSource] guards against the row having moved meanwhile. Reading
+     * progress of [chapters] that already exist is taken from the stored rows, not from the plan.
+     * Callers that also hold a coordinator or operation lock take it before this repository's mutex.
+     */
+    public suspend fun replaceMangaWithChapters(
+        mangaId: Long,
+        expectedSource: Long,
+        transform: (Manga) -> Manga,
+        chapters: List<Chapter>,
+        removedChapterIds: Collection<Long>,
+    ): Manga = mutate { state ->
+        val index = state.mangas.indexOfFirst { it.id == mangaId }
+        if (index < 0) missing("Manga", mangaId)
+        val current = state.mangas[index]
+        if (current.source != expectedSource) {
+            throw RepositoryConstraintException("Manga $mangaId changed while it was being migrated")
+        }
+        val removed = removedChapterIds.toSet()
+        val ownedIds = state.chapters.asSequence().filter { it.mangaId == mangaId }.mapTo(mutableSetOf()) { it.id }
+        val existing = state.chapters.mapTo(mutableSetOf()) { it.id }
+        removed.firstOrNull { it !in existing }?.let { missing("Chapter", it) }
+        // The plan was made from an earlier snapshot: every row it removes or keeps by id must
+        // still belong to this title, or the chapter list changed under it.
+        removed.firstOrNull { it !in ownedIds }?.let {
+            throw RepositoryConstraintException("Chapter $it no longer belongs to manga $mangaId")
+        }
+        val keptIds = chapters.filter { it.id > 0 }.map { it.id }
+        keptIds.firstOrNull { it !in ownedIds }?.let {
+            throw RepositoryConstraintException("Chapter $it no longer belongs to manga $mangaId")
+        }
+        if (keptIds.toSet().size != keptIds.size || keptIds.any { it in removed }) {
+            throw RepositoryConstraintException("The chapter plan names a chapter twice")
+        }
+        chapters.firstOrNull { it.mangaId != mangaId }?.let {
+            throw RepositoryConstraintException("A planned chapter belongs to another manga")
+        }
+        // Only the plan's ids update an existing row. A chapter without an id is new: it gets a
+        // fresh id here, so it can never take over a row that is about to be removed just because
+        // both use the same URL.
+        var freshId = nextId(existing)
+        val planned = chapters.map { if (it.id > 0) it else it.copy(id = freshId++) }
+        val rebound = replaceMangaAt(state, index, transform(current).copy(id = current.id))
+        // The chapters were planned from an earlier snapshot: progress written since then (read
+        // mark, page, bookmark) is kept from the rows as they are now, never from the plan.
+        val currentById = state.chapters.filter { it.mangaId == mangaId }.associateBy { it.id }
+        val upserted = upsertChaptersIn(rebound.snapshot, planned.map { it.withCurrentProgress(currentById[it.id]) })
+        val next = upserted.snapshot
+        Mutation(
+            next.copy(
+                chapters = next.chapters.filterNot { it.id in removed },
+                histories = next.histories.filterNot { it.chapterId in removed },
+                updates = next.updates.filterNot { it.chapterId in removed },
+                downloadQueue = next.downloadQueue.filterNot { it.chapterId in removed },
+            ),
+            rebound.result,
+        )
+    }
+
+    private fun upsertChaptersIn(state: AppSnapshot, chapters: List<Chapter>): Mutation<List<Chapter>> {
         val mangaIds = state.mangas.mapTo(mutableSetOf()) { it.id }
         chapters.forEach {
             if (it.mangaId !in mangaIds) missing("Manga", it.mangaId)
             validateChapter(it)
         }
         val mutable = state.chapters.toMutableList()
-        var next = nextId(mutable.map { it.id })
+        val indexById = HashMap<Long, Int>(mutable.size * 2)
+        val indexByUrl = HashMap<Pair<Long, String>, Int>(mutable.size * 2)
+        mutable.forEachIndexed { index, chapter ->
+            indexById[chapter.id] = index
+            if (chapter.url.isNotBlank() && (chapter.mangaId to chapter.url) !in indexByUrl) indexByUrl[chapter.mangaId to chapter.url] = index
+        }
+        var next = nextId(indexById.keys)
         val resolved = chapters.map { chapter ->
             val index = when {
-                chapter.id > 0 -> mutable.indexOfFirst { it.id == chapter.id }
-                chapter.url.isNotBlank() -> mutable.indexOfFirst { it.mangaId == chapter.mangaId && it.url == chapter.url }
-                else -> -1
+                chapter.id > 0 -> indexById[chapter.id]
+                chapter.url.isNotBlank() -> indexByUrl[chapter.mangaId to chapter.url]
+                else -> null
             }
             val item = chapter.copy(
                 id = when {
-                    index >= 0 -> mutable[index].id
+                    index != null -> mutable[index].id
                     chapter.id > 0 -> chapter.id
                     else -> next++
                 },
             )
-            if (index >= 0) mutable[index] = item else mutable += item
+            if (index != null) {
+                mutable[index] = item
+            } else {
+                mutable += item
+                indexById[item.id] = mutable.lastIndex
+            }
+            if (item.url.isNotBlank()) indexByUrl[item.mangaId to item.url] = indexById.getValue(item.id)
             item
         }
         val histories = state.histories.fittingPages(resolved.associate { it.id to it.lastPageRead })
-        Mutation(state.copy(chapters = mutable, histories = histories), resolved)
+        return Mutation(state.copy(chapters = mutable, histories = histories), resolved)
     }
 
     public suspend fun patchChapter(chapterId: Long, patch: ChapterPatch): Chapter = mutate { state ->
@@ -1173,7 +1315,13 @@ public class ShinsouRepository(
      * chapters and the chapters without a counterpart change together or not at all. The plan was
      * made from an earlier snapshot, so it is refused when the row's URL or its chapter set has
      * changed since ([expectedUrl], and [rewrittenChapters] plus [removedChapterIds] must be
-     * exactly the title's chapters).
+     * exactly the title's chapters). Reading progress written since the plan was made (read mark,
+     * page, bookmark) is kept from the stored rows instead of the planned values.
+     *
+     * [isTargetDuplicate] is asked, inside the same commit, about every other row of the target's
+     * source; one that answers true refuses the re-bind. That makes "the target is already in the
+     * library" atomic with the write, including for URL formats the row equality below cannot see.
+     * Lock order for callers: coordinator mutex, then operation mutex, then this repository's mutex.
      */
     public suspend fun rebindLibraryTitle(
         mangaId: Long,
@@ -1181,6 +1329,7 @@ public class ShinsouRepository(
         transform: (Manga) -> Manga,
         rewrittenChapters: List<Chapter>,
         removedChapterIds: Collection<Long>,
+        isTargetDuplicate: (Manga) -> Boolean = { false },
     ): Manga = mutate { state ->
         val index = state.mangas.indexOfFirst { it.id == mangaId }
         if (index < 0) missing("Manga", mangaId)
@@ -1202,12 +1351,17 @@ public class ShinsouRepository(
             validateChapter(chapter)
         }
         val updated = transform(current).copy(id = current.id)
-        if (state.mangas.any { it.id != mangaId && it.source == updated.source && it.url == updated.url }) {
+        if (state.mangas.any {
+                it.id != mangaId && it.source == updated.source && (it.url == updated.url || isTargetDuplicate(it))
+            }
+        ) {
             throw RepositoryConstraintException("The migration target is already in the library")
         }
         val rebound = replaceMangaAt(state, index, updated)
+        val currentById = state.chapters.filter { it.mangaId == mangaId }.associateBy { it.id }
+        val merged = rewritten.mapValues { (id, chapter) -> chapter.withCurrentProgress(currentById[id]) }
         val chapters = rebound.snapshot.chapters.mapNotNull { chapter ->
-            if (chapter.id in removed) null else rewritten[chapter.id] ?: chapter
+            if (chapter.id in removed) null else merged[chapter.id] ?: chapter
         }
         if (chapters.filter { it.mangaId == mangaId }.map { it.url }.let { it.size != it.toSet().size }) {
             throw RepositoryConstraintException("Two migrated chapters share one URL")
@@ -1216,13 +1370,23 @@ public class ShinsouRepository(
             rebound.snapshot.copy(
                 chapters = chapters,
                 histories = rebound.snapshot.histories.filterNot { it.chapterId in removed }
-                    .fittingPages(rewrittenChapters.associate { it.id to it.lastPageRead }),
+                    .fittingPages(merged.mapValues { it.value.lastPageRead }),
                 updates = rebound.snapshot.updates.filterNot { it.chapterId in removed },
                 downloadQueue = rebound.snapshot.downloadQueue.filterNot { it.chapterId in removed },
             ),
             rebound.result,
         )
     }
+
+    /** [this], a planned chapter, with the reading progress of its stored row [current] (null: none yet). */
+    private fun Chapter.withCurrentProgress(current: Chapter?): Chapter =
+        if (current == null) this else copy(
+            read = current.read,
+            bookmark = current.bookmark,
+            lastPageRead = current.lastPageRead,
+            version = maxOf(version, current.version),
+            lastModifiedAt = maxOf(lastModifiedAt, current.lastModifiedAt),
+        )
 
     private fun replaceMangaAt(
         state: AppSnapshot,
@@ -1276,6 +1440,15 @@ public data class MangaWithChapterWrite(
     val before: Manga?,
     val manga: Manga,
     val chapter: Chapter,
+    /** [ShinsouRepository.snapshotReplacementCount] when the rows were written. */
+    val replacementCount: Long,
+)
+
+/** What [ShinsouRepository.upsertMangaWithChaptersAfter] wrote; [chapters] are in the order given. */
+public data class MangaWithChaptersWrite(
+    val before: Manga?,
+    val manga: Manga,
+    val chapters: List<Chapter>,
     /** [ShinsouRepository.snapshotReplacementCount] when the rows were written. */
     val replacementCount: Long,
 )

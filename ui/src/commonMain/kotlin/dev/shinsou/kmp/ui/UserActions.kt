@@ -23,6 +23,15 @@ internal interface UserActions {
 
     /** From an [onUi] action: runs [block] off the UI thread, in the same order as [inStores]. */
     suspend fun <T> stores(block: suspend () -> T): T
+
+    /**
+     * Tells the user [key] (with [values]) in the snackbar, in the language chosen at the time. A cancelled action can still tell:
+     * it is shown from the shell's own scope.
+     */
+    fun showMessage(key: StringKey, vararg values: Any?) {}
+
+    /** [showMessage] of [key] with a button [actionKey] that runs [onAction] when the user takes it. */
+    fun showMessageWithAction(key: StringKey, actionKey: StringKey, onAction: () -> Unit) {}
 }
 
 /**
@@ -31,7 +40,7 @@ internal interface UserActions {
  * ran on the UI thread (a suspended action still lets the next one start).
  */
 internal class ShellUserActions(private val environment: HolderEnvironment) : UserActions {
-    private val storeDispatcher: CoroutineDispatcher = environment.workDispatcher.limitedParallelism(1)
+    private val storeDispatcher: CoroutineDispatcher = environment.storeDispatcher
 
     override fun onUi(block: suspend () -> Unit) {
         environment.scope.launch {
@@ -43,4 +52,12 @@ internal class ShellUserActions(private val environment: HolderEnvironment) : Us
     override fun inStores(block: suspend () -> Unit) = onUi { stores(block) }
 
     override suspend fun <T> stores(block: suspend () -> T): T = withContext(storeDispatcher) { block() }
+
+    override fun showMessage(key: StringKey, vararg values: Any?) {
+        environment.scope.launch { environment.messages.show(key, *values) }
+    }
+
+    override fun showMessageWithAction(key: StringKey, actionKey: StringKey, onAction: () -> Unit) {
+        environment.scope.launch { environment.messages.showWithAction(key, actionKey, onAction) }
+    }
 }

@@ -164,6 +164,7 @@ internal class PluginInstaller(
             }
             val actualHash = Sha256.hex(scriptBytes)
             val expectedHash = entry.sha256?.trim()?.lowercase()
+            // Fails early, before verification and runtime construction; repeated, binding, at the commit.
             if (publisherId != null) executionTierGate.requireInstallable(entry.id, publisherId, actualHash)
             // Current repositories may have no digest field. Hashing the received bytes and
             // recording the resulting trust token preserves Shinsou's legacy TOFU behavior.
@@ -222,28 +223,42 @@ internal class PluginInstaller(
                 if (candidates.isNotEmpty()) {
                     state.lifecycleMutex.withLock { runtimeLoader.validateRuntimeCandidates(installKey, candidates) }
                 }
-                withContext(NonCancellable) {
-                    packageStore.put(stored)
-                    requirePersistedPackageMatches(stored)
-                    state.lifecycleMutex.withLock {
-                        if (candidates.isEmpty()) runtimeLoader.unloadPlugin(installKey)
-                        else runtimeLoader.replaceRuntimes(installKey, candidates)
-                        // The live maps have changed as soon as unload/replace returns. Mark that
-                        // boundary before committing the inert reservation: if the latter throws,
-                        // rollback must rebuild the previous runtime instead of merely closing the
-                        // candidate and leaving the live map pointing at that closed object.
-                        liveStateReplaced = true
-                        runtimeLoader.commitReservation(reservation)
+                val commit: suspend () -> Unit = {
+                    withContext(NonCancellable) {
+                        packageStore.put(stored)
+                        requirePersistedPackageMatches(stored)
+                        state.lifecycleMutex.withLock {
+                            if (candidates.isEmpty()) runtimeLoader.unloadPlugin(installKey)
+                            else runtimeLoader.replaceRuntimes(installKey, candidates)
+                            // The live maps have changed as soon as unload/replace returns. Mark that
+                            // boundary before committing the inert reservation: if the latter throws,
+                            // rollback must rebuild the previous runtime instead of merely closing the
+                            // candidate and leaving the live map pointing at that closed object.
+                            liveStateReplaced = true
+                            runtimeLoader.commitReservation(reservation)
+                        }
+                        if (entry.sha256 != null) {
+                            repositoryClient.recordCommittedArtifact(
+                                repository.baseUrl,
+                                entry,
+                                verified.sha256,
+                                repositoryAdmission,
+                            )
+                        }
+                        committed = true
                     }
-                    if (entry.sha256 != null) {
-                        repositoryClient.recordCommittedArtifact(
-                            repository.baseUrl,
-                            entry,
-                            verified.sha256,
-                            repositoryAdmission,
-                        )
-                    }
-                    committed = true
+                }
+                // The publisher's withdrawals, key and the block list may have changed since the
+                // check above (a background document sync, a block in settings): check again and
+                // commit as one step, so none of them lands between the final check and the
+                // package store write. A failed check is rolled back below like any other failure
+                // before the commit. Lock order: packageMutationMutex, then the trust-commit lock,
+                // then lifecycleMutex and the stores'; the writes that take the trust-commit lock
+                // re-evaluate packages (taking packageMutationMutex) only after releasing it.
+                if (publisherId != null) {
+                    executionTierGate.withInstallableCommit(canonicalRepository, entry.id, publisherId, actualHash, commit)
+                } else {
+                    commit()
                 }
                 // An obsolete exact-artifact grant cannot authorize the replacement runtime. It
                 // is removed only after the new durable/live state is committed, so a failed
@@ -258,7 +273,10 @@ internal class PluginInstaller(
                 // Restore a matching in-memory authorizer or stage a new review only after the
                 // replacement is durable and the old runtime has closed. A failed update cannot
                 // grant the candidate or revoke the still-installed artifact's authorization.
-                eventGrantAdmission?.hydrate(grantReview)
+                // Hydration is required post-commit work: a cancel arriving here must neither skip it
+                // nor reach the committed-error branch below (which would unload the new runtime).
+                // Cancellation still propagates at the next suspension point after this block.
+                withContext(NonCancellable) { eventGrantAdmission?.hydrate(grantReview) }
                 if (continuedGrant != null && previousStored != null) {
                     state.continuationNotices.tryEmit(
                         PluginGrantContinuationNotice(installKey, entry.name, previousStored.manifest.version, entry.version),

@@ -13,6 +13,7 @@ import dev.shinsou.kmp.domain.model.typedLocalChapterUnitKey
 import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.domain.model.decodeExtensionLibraryPublicationUrl
 import dev.shinsou.kmp.domain.model.ReadingScope
+import kotlinx.serialization.json.JsonObject
 import kotlin.concurrent.Volatile
 
 /** The cross-device identity of a title. Local ids (Manga.id, Chapter.id) never appear in it. */
@@ -79,6 +80,10 @@ internal class SyncIdentityResolver(
         if (manga.url.isBlank()) return null
         return sourced(sourceKey.packageId, sourceKey.sourceId, manga.url)
     }
+
+    /** How the local text [publicationUuid] was made ([SyncLocalSource]); null for anything else. */
+    fun localSourceOf(publicationUuid: String): JsonObject? =
+        runCatching { PublicationKey(publicationUuid) }.getOrNull()?.let { SyncLocalSource.of(publication(it)) }
 
     /** The identity of a source's title that is not (or not yet) a library entry; equals [workOf] once it is. */
     fun sourceWorkOf(sourceKey: SourceKey, remotePublicationId: String): SyncedWork.Sourced? =

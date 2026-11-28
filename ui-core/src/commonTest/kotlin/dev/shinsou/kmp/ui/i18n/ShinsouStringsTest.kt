@@ -3,6 +3,7 @@ package dev.shinsou.kmp.ui.i18n
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 class ShinsouStringsTest {
@@ -396,4 +397,35 @@ class ShinsouStringsTest {
         val pageTurnAnimation: String,
         val pageTurnAnimationDescription: String,
     )
+
+    @Test
+    fun theEpubRichTextTextsAreTranslatedWithTheirPlaceholdersInEveryLanguage() {
+        // Docs/architecture/0010 R6: the import preview's three shapes, the approximations and the menu entries.
+        val keys = StringKey.entries.filter { key ->
+            val name = key.name
+            name.startsWith("EPUB_APPROX_") || name.startsWith("EPUB_LAYOUT_") || name.startsWith("EPUB_UPGRADE_") ||
+                name == "EPUB_RICH_CHOICE_INTRO" || name == "EPUB_VERTICAL_NOTE" || name == "EPUB_IMPORT_AS_EPUB" ||
+                name.startsWith("UPGRADE_TO_RICH_TEXT") || name.startsWith("REVERT_TO_EPUB_LAYOUT")
+        }
+        assertTrue(keys.size >= 30, "the keys of the feature are found: ${keys.size}")
+        listOf("zh-TW", "zh-CN", "ja-JP", "ko-KR", "fr-FR", "de-DE", "es-ES", "pt-BR").forEach { locale ->
+            val strings = shinsouStringsFor(locale)
+            keys.forEach { key ->
+                val shown = strings.text(key, "BOOK", 7)
+                assertNotEquals(key.english.replace("{0}", "BOOK").replace("{1}", "7"), shown, "$locale does not translate ${key.name}")
+                assertFalse(shown.contains("{0}") || shown.contains("{1}"), "$locale leaves a placeholder in ${key.name}")
+                // A text that takes the title or a count shows it.
+                if ("{0}" in key.english) assertTrue("BOOK" in shown || "7" in shown, "$locale loses the argument of ${key.name}")
+            }
+        }
+    }
+
+    @Test
+    fun theExtensionDeveloperModeTextsAreLocalizedInEveryLanguage() {
+        val keys = listOf(StringKey.EXTENSION_DEVELOPER_MODE, StringKey.EXTENSION_DEVELOPER_MODE_MOVED_TO_SETTINGS)
+        listOf("zh-TW", "zh-CN", "ja-JP", "ko-KR", "fr-FR", "de-DE", "es-ES", "pt-BR").forEach { locale ->
+            keys.forEach { key -> assertTrue(key in shinsouStringsFor(locale).table, "$locale did not localize ${key.name}") }
+        }
+        assertEquals("擴充套件開發者模式", shinsouStringsFor("zh-TW").text(StringKey.EXTENSION_DEVELOPER_MODE))
+    }
 }

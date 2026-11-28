@@ -617,7 +617,33 @@ internal fun epubBrowserNavigationScript(
     }
 }
 
-/** ShuYue-style 30% / 40% / 30% zones, while preserving links, controls and text selection. */
+/** Left edge of the middle tap zone; a tap from here to [EPUB_TAP_CENTER_END] toggles the chrome. */
+internal const val EPUB_TAP_CENTER_START: Double = 0.3
+
+/** Right edge of the middle tap zone (ShuYue-style 30% / 40% / 30%). */
+internal const val EPUB_TAP_CENTER_END: Double = 0.7
+
+/**
+ * What a tap does when the page cannot be asked (no document is committed or configured yet, the
+ * page script failed or the document changed under the tap): only the middle zone is decided
+ * without the page, so the toolbar and its close button stay reachable while a chapter loads or
+ * fails. Links, selection and page turns need the document, so they are not guessed.
+ */
+internal fun epubBrowserFallbackTapAction(horizontalFraction: Double): ReaderTapAction? =
+    if (horizontalFraction in EPUB_TAP_CENTER_START..EPUB_TAP_CENTER_END) {
+        ReaderTapAction.TOGGLE_CHROME
+    } else {
+        null
+    }
+
+/**
+ * ShuYue-style 30% / 40% / 30% zones, while preserving links, controls and text selection.
+ *
+ * The middle zone toggles the chrome even while text is selected (a tap is also what the user does
+ * to reach the note button, and the platform clears or keeps the selection on its own, so the
+ * outcome must not depend on that race); a selection only suppresses the page-turn zones. An anchor
+ * without an href is a destination, not a link, and does not swallow the tap.
+ */
 internal fun epubBrowserTapScript(
     request: EpubRenderRequest,
     configuration: EpubBrowserConfiguration,
@@ -633,25 +659,27 @@ internal fun epubBrowserTapScript(
         var m=shinsouMetrics();
         var state=shinsouReaderPageState(m);
         var selection=window.getSelection?String(window.getSelection()):'';
-        if(selection.length>0)return shinsouReaderResult('IGNORED',state);
         var x=$horizontalFraction;
         var y=$verticalFraction;
+        var center=x>=$EPUB_TAP_CENTER_START&&x<=$EPUB_TAP_CENTER_END;
+        if(selection.length>0)return shinsouReaderResult(center?'TOGGLE_CHROME':'IGNORED',state);
         var node=document.elementFromPoint(
           Math.max(0,Math.min(window.innerWidth-1,x*window.innerWidth)),
           Math.max(0,Math.min(window.innerHeight-1,y*window.innerHeight))
         );
         while(node&&node!==document){
           var name=(node.localName||'').toLowerCase();
-          if(name==='a'||name==='area'||name==='button'||name==='input'||name==='textarea'||
+          var link=(name==='a'||name==='area')&&node.hasAttribute&&node.hasAttribute('href');
+          if(link||name==='button'||name==='input'||name==='textarea'||
              name==='select'||name==='option'||name==='label'||name==='video'||name==='audio'||
              name==='details'||name==='summary'||node.isContentEditable){
             return shinsouReaderResult('IGNORED',state);
           }
           node=node.parentNode;
         }
-        if(x>=0.3&&x<=0.7)return shinsouReaderResult('TOGGLE_CHROME',state);
+        if(center)return shinsouReaderResult('TOGGLE_CHROME',state);
         window.__shinsouEpubReadingMode=$mode;
-        var left=x<0.3;
+        var left=x<$EPUB_TAP_CENTER_START;
         var rtl=$mode==='PAGED_RIGHT_TO_LEFT';
         var delta=(left!==rtl)?-1:1;
         return shinsouTurnPage(delta,$animate);

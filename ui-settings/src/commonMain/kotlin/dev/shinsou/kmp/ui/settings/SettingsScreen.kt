@@ -126,6 +126,8 @@ public fun SettingsScreen(
     systemBackRequest: Long = 0L,
     backGestureProgress: Float = 0f,
     onBackAvailabilityChanged: (Boolean) -> Unit = {},
+    /** The extension developer mode switch of the Developer page; null where the app has no extensions. */
+    pluginDeveloper: PluginDeveloperSettingsControls? = null,
     modifier: Modifier = Modifier,
 ) {
     var selected by remember { mutableStateOf<SettingsSection?>(if (wideLayout) SettingsSection.General else null) }
@@ -169,6 +171,7 @@ public fun SettingsScreen(
                 onDeleteCategory = onDeleteCategory,
                 onReorderCategories = onReorderCategories,
                 authenticate = authenticate,
+                pluginDeveloper = pluginDeveloper,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -200,6 +203,7 @@ public fun SettingsScreen(
                         onDeleteCategory = onDeleteCategory,
                         onReorderCategories = onReorderCategories,
                         authenticate = authenticate,
+                        pluginDeveloper = pluginDeveloper,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -260,6 +264,7 @@ private fun SettingsDetail(
     onDeleteCategory: (Long) -> Unit,
     onReorderCategories: (List<Long>) -> Unit,
     authenticate: suspend (String) -> Boolean,
+    pluginDeveloper: PluginDeveloperSettingsControls?,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalShinsouStrings.current
@@ -293,7 +298,7 @@ private fun SettingsDetail(
                 authenticate = authenticate,
             )
             SettingsSection.Advanced -> AdvancedSettingsPane(settings, onChange)
-            SettingsSection.Developer -> DeveloperSettingsPane(settings, onChange)
+            SettingsSection.Developer -> DeveloperSettingsPane(settings, onChange, pluginDeveloper)
         }
     }
 }
@@ -751,7 +756,11 @@ private fun SecuritySettingsPane(
 }
 
 @Composable
-private fun DeveloperSettingsPane(settings: AppSettings, onChange: (SettingsEdit<AppSettings>) -> Unit) {
+private fun DeveloperSettingsPane(
+    settings: AppSettings,
+    onChange: (SettingsEdit<AppSettings>) -> Unit,
+    pluginDeveloper: PluginDeveloperSettingsControls?,
+) {
     val strings = LocalShinsouStrings.current
     val developer = settings.developer
     SettingsList {
@@ -778,6 +787,8 @@ private fun DeveloperSettingsPane(settings: AppSettings, onChange: (SettingsEdit
                 enabled = developer.enabled,
             ) { onChange { current -> current.copy(developer = current.developer.copy(showImageRequests = it)) } }
         }
+        // Its own switch with its own device-local store, not tied to the app developer mode above.
+        pluginDeveloper?.let { pluginDeveloperGroup(it) }
     }
 }
 
@@ -986,7 +997,7 @@ private fun CategoryManagementSetting(
 }
 
 @Composable
-private fun ToggleSetting(
+internal fun ToggleSetting(
     title: String,
     summary: String?,
     checked: Boolean,

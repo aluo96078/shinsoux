@@ -79,4 +79,4 @@ public data class RestoreResult(
     val counts: RestoreCounts,
 )
 
-public class BackupFormatException(message: String) : IllegalArgumentException(message)
+public class BackupFormatException(message: String, cause: Throwable? = null) : IllegalArgumentException(message, cause)

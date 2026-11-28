@@ -277,6 +277,14 @@ internal class SyncV3Store(private val driver: SqlDriver) {
         return out
     }
 
+    /** The records of [kind] that hold unpushed edits and were parked after the server refused them with [reason]. */
+    fun rejectedRecords(kind: String, reason: String): List<StoredRecord> = namedQuery(
+        RECORD_SELECT + " WHERE has_dirty = 1 AND kind = ? AND reject_reason = ? ORDER BY key",
+        "sync3_record",
+        2,
+        { bindString(0, kind); bindString(1, reason) },
+    ) { it.readRecordHead() }.map { it.withFields(loadFields(it.kind, it.key)) }
+
     /** Dirty records that were parked after a server rejection (shown in the UI). */
     fun rejectedCount(excluded: Set<String> = emptySet()): Int = namedQuery(
         "SELECT COUNT(*) AS row_count FROM sync3_record WHERE has_dirty = 1 AND reject_reason IS NOT NULL " +
@@ -340,6 +348,20 @@ internal class SyncV3Store(private val driver: SqlDriver) {
                 ?.let { at -> result[work] = at }
         }
         return result
+    }
+
+    /** The live `local:` library records parked as [PENDING_LOCAL_CONTENT_MISSING]: books another device holds that this one has not imported yet. */
+    fun localLibraryWaitingForContent(): List<StoredRecord> {
+        val heads = namedQuery(
+            RECORD_SELECT + " WHERE unapplied = 1 AND pending_reason = ? AND kind = ? AND key LIKE 'local:%'",
+            "sync3_record",
+            2,
+            {
+                bindString(0, PENDING_LOCAL_CONTENT_MISSING)
+                bindString(1, SyncKinds.LIBRARY)
+            },
+        ) { it.readRecordHead() }
+        return heads.map { it.withFields(loadFields(it.kind, it.key)) }.filter { it.state.isLive }
     }
 
     /** Marks a record as projected (or parked with [pendingReason]) without touching its fields. */

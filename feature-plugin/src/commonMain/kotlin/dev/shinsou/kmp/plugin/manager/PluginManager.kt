@@ -132,14 +132,28 @@ public class PluginManager(
         val snapshots: Map<String, RepositoryIndexSnapshot>,
         /** Added repositories that now publish signed documents from a publisher not yet trusted here. */
         val repositoriesNeedingTrust: Set<String> = emptySet(),
+        /** Repositories whose index could not be fetched or parsed; the others are unaffected. */
+        val failures: Map<String, Throwable> = emptyMap(),
     )
 
-    public suspend fun refresh(repositories: List<ExtensionRepository>): List<ExtensionDescriptor> =
-        refreshWithAdmissions(repositories).descriptors
+    public suspend fun refresh(repositories: List<ExtensionRepository>): List<ExtensionDescriptor> {
+        val result = refreshWithAdmissions(repositories)
+        // A caller that asked for one list keeps the original contract: a failure is thrown.
+        result.failures.values.firstOrNull()?.let { throw it }
+        return result.descriptors
+    }
+
+    /** Rows for the packages installed on this device, independent of any repository index. */
+    internal suspend fun installedExtensionDescriptors(): List<ExtensionDescriptor> =
+        packageStore.list().map(repositoryRefresher::installedDescriptor)
 
     internal suspend fun refreshWithAdmissions(
         repositories: List<ExtensionRepository>,
-    ): RepositoryRefreshResult = repositoryRefresher.refreshWithAdmissions(repositories)
+        perRepositoryTimeoutMillis: Long? = null,
+        beforeFetch: suspend (ExtensionRepository) -> Unit = {},
+    ): RepositoryRefreshResult = repositoryRefresher.refreshWithAdmissions(
+        repositories, perRepositoryTimeoutMillis, beforeFetch = beforeFetch,
+    )
 
     /**
      * ADR-0002 §6.3: what an update of a running, granted package would ask for, when D4 would not

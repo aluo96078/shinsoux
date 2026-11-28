@@ -78,8 +78,28 @@ class SchemaMigratorTest {
         assertEquals("content", found?.component)
         assertEquals(9, found?.found)
         val thrown = assertFailsWith<SchemaTooNewException> { ContentTransactionSchema.create(driver) }
-        assertEquals(5, thrown.supported)
+        // Format 6 is the one a database is marked with when it holds a manifest kept in a metadata blob (docs/architecture/0011 section 6.2), format 7
+        // when it holds an acquisition with source evidence (docs/reports/0013 section 9.G): this version reads up to the newer.
+        assertEquals(ContentTransactionSchema.SOURCE_EVIDENCE_VERSION, thrown.supported)
         assertEquals(9, singleton("content_transaction_schema"))
+    }
+
+    @Test
+    fun theFormatOfMetadataBlobsOpensAsItIsAndStaysMarked() {
+        createAll()
+        exec("UPDATE content_transaction_schema SET format_version = 6 WHERE singleton_id = 1")
+        assertNull(SchemaMigrator.tooNew(driver, contentSchemaComponents()))
+        ContentTransactionSchema.create(driver)
+        assertEquals(6, singleton("content_transaction_schema"))
+    }
+
+    @Test
+    fun theFormatOfSourceEvidenceOpensAsItIsAndStaysMarked() {
+        createAll()
+        exec("UPDATE content_transaction_schema SET format_version = 7 WHERE singleton_id = 1")
+        assertNull(SchemaMigrator.tooNew(driver, contentSchemaComponents()))
+        ContentTransactionSchema.create(driver)
+        assertEquals(7, singleton("content_transaction_schema"))
     }
 
     @Test

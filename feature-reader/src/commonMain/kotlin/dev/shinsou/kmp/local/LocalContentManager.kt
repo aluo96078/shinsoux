@@ -1,16 +1,38 @@
 package dev.shinsou.kmp.local
 
+import dev.shinsou.kmp.content.acquisition.DEFAULT_MAXIMUM_EPUB_ARCHIVE_BYTES
+import dev.shinsou.kmp.content.acquisition.EpubAcquisitionException
 import dev.shinsou.kmp.content.acquisition.EpubArchiveExtractor
+import dev.shinsou.kmp.content.acquisition.LEGACY_EPUB_BODY_BYTES
+import dev.shinsou.kmp.content.acquisition.LEGACY_TEXT_LIMIT_BYTES
 import dev.shinsou.kmp.content.acquisition.LocalImagePageSource
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.content.ContentFoundationRuntime
+import dev.shinsou.kmp.contract.LocalBatchImportLog
+import dev.shinsou.kmp.contract.LocalBookTextAction
+import dev.shinsou.kmp.contract.LocalEpubLayoutReason
 import dev.shinsou.kmp.contract.LocalImportResult
+import dev.shinsou.kmp.contract.LocalLibraryMaintenance
+import dev.shinsou.kmp.contract.LocalResplitResult
+import dev.shinsou.kmp.contract.LocalWorkPhase
+import dev.shinsou.kmp.contract.LocalWorkProgressSession
+import dev.shinsou.kmp.contract.localWorkReporter
+import dev.shinsou.kmp.files.KeyValueStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import dev.shinsou.kmp.contract.LocalTextEncoding
 import dev.shinsou.kmp.contract.LocalTextEncodingQuestion
+import dev.shinsou.kmp.contract.LocalTextSplitChoice
+import dev.shinsou.kmp.contract.LocalTextSplitQuestion
+import dev.shinsou.kmp.content.acquisition.TextSplitPlan
+import dev.shinsou.kmp.content.acquisition.TextSplitTooLargeException
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.domain.model.Chapter
 import dev.shinsou.kmp.domain.model.LOCAL_SOURCE_ID
 import dev.shinsou.kmp.domain.model.Manga
+import dev.shinsou.kmp.domain.model.encodeTypedLocalPublicationUrl
 import dev.shinsou.kmp.domain.model.LocalPackageKind
 import dev.shinsou.kmp.files.AppFileSystem
 import dev.shinsou.kmp.logging.Log
@@ -20,9 +42,12 @@ import dev.shinsou.kmp.contract.ImportedDocument
 import dev.shinsou.kmp.contract.ImportedDocumentLimits
 import dev.shinsou.kmp.contract.ReaderChapter
 import dev.shinsou.kmp.contract.ReaderPage
+import dev.shinsou.kmp.contract.ZipNameEncoding
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -30,29 +55,108 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import okio.FileSystem
-import okio.Path.Companion.toPath
-import okio.buffer
-import okio.openZip
 
 public data class LocalTypedProjectionRepairResult(
     val mangaRowsCreated: Int,
     val chapterRowsCreated: Int,
+    /** Titles written with the old `publication/acquisition` URL that now have the publication URL. */
+    val mangaUrlsRewritten: Int = 0,
 )
 
 /**
  * An import failed. The message names the user's documents and titles: it is shown to the user,
  * never logged ([QuotesExternalText]).
  */
-public class LocalContentImportException(message: String, cause: Throwable? = null) :
-    Exception(message, cause), QuotesExternalText {
+public open class LocalContentImportException(
+    message: String,
+    cause: Throwable? = null,
+    /** Why it failed, for a message in the user's language (the [message] itself is English); [LocalImportFailureReason.UNKNOWN] when nothing is known. */
+    public val reason: LocalImportFailureReason = LocalImportFailureReason.UNKNOWN,
+) : Exception(message, cause), QuotesExternalText {
     override val loggableSummary: String get() = "LocalContentImportException"
+}
+
+/** The kinds of reason an import fails for that a screen can tell the user apart ([LocalContentImportException.reason]). */
+public enum class LocalImportFailureReason {
+    /** The device ran out of memory reading the file: the file (or one part of it) is too big for this device to read. */
+    OUT_OF_MEMORY,
+
+    /** A limit of the library (what a book may be, how much metadata it may have, how many chapters) is exceeded; the limit is named in the message. */
+    FILE_TOO_LARGE,
+
+    /** The file is not a valid book (damaged, or does not follow the format). */
+    INVALID_FORMAT,
+
+    /** There is not enough free space on the device. */
+    INSUFFICIENT_STORAGE,
+
+    /** A ZIP that holds no book (TXT, EPUB) and no picture: it is not damaged, it has nothing to import. */
+    ARCHIVE_NO_SUPPORTED_CONTENT,
+
+    /** A file inside a ZIP is encrypted or compressed in a way this app does not read. */
+    ARCHIVE_ENTRY_UNSUPPORTED,
+
+    /** A file inside a ZIP is a Unix symbolic link, not a file. */
+    ARCHIVE_ENTRY_SYMLINK,
+
+    /** The ZIP has more than one file of this path: which is meant is not known. */
+    ARCHIVE_ENTRY_DUPLICATE,
+
+    /** The data of a file inside a ZIP disagrees with the ZIP's directory, or overlaps another file's. */
+    ARCHIVE_ENTRY_CORRUPT,
+
+    /**
+     * The library holds the plain text an earlier version made of this very file, but its body is gone (a metadata-only backup was restored): it cannot
+     * be given back, and importing the file again would make a second title beside it, so the book is refused (docs/reports/0013 section 9.K).
+     */
+    HELD_BODY_MISSING,
+
+    /**
+     * The library holds this EPUB cut by a plan the store would now cut another way (its metadata budget adjusted it), so giving it its body back would make
+     * a second title beside it: the book is not imported (docs/reports/0013 section 9.O).
+     */
+    HELD_PLAN_CHANGED,
+
+    UNKNOWN,
 }
 
 /**
  * Appends why an import failed, so the user can act on it (for example an unsupported text
  * encoding or a file over a limit) instead of seeing only that it failed.
  */
+/**
+ * The exception for an import that failed with [error]: the reason it is sorted into ([LocalImportFailureReason]) and a message that says
+ * so. An [OutOfMemoryError] is only reported (the work that ran out of memory is over; it is not retried), and its own text ("Java heap
+ * space") is not what the user is shown.
+ */
+internal fun importFailure(summary: String, error: Throwable): LocalContentImportException {
+    val reason = failureReasonOf(error)
+    val message = when (reason) {
+        LocalImportFailureReason.OUT_OF_MEMORY ->
+            "$summary: the device ran out of memory reading it. The file, or a part of it, is too large to import here."
+        else -> withFailureReason(summary, error)
+    }
+    return LocalContentImportException(message, error, reason)
+}
+
+/** Sorts [error] (and what caused it) into a [LocalImportFailureReason]; the first cause that says anything decides. */
+internal fun failureReasonOf(error: Throwable): LocalImportFailureReason {
+    val chain = generateSequence(error) { it.cause }.take(MAX_CAUSE_DEPTH).toList()
+    return when {
+        chain.any { it is OutOfMemoryError } -> LocalImportFailureReason.OUT_OF_MEMORY
+        chain.any { it is LocalContentImportException && it.reason != LocalImportFailureReason.UNKNOWN } ->
+            chain.filterIsInstance<LocalContentImportException>().first { it.reason != LocalImportFailureReason.UNKNOWN }.reason
+        chain.any { it is dev.shinsou.kmp.contract.InsufficientStorageException } -> LocalImportFailureReason.INSUFFICIENT_STORAGE
+        chain.any { it is TextSplitTooLargeException } -> LocalImportFailureReason.FILE_TOO_LARGE
+        chain.any { it is EpubAcquisitionException } -> chain.filterIsInstance<EpubAcquisitionException>().first().let { epub ->
+            if (epub.isLimitExceeded) LocalImportFailureReason.FILE_TOO_LARGE else LocalImportFailureReason.INVALID_FORMAT
+        }
+        else -> LocalImportFailureReason.UNKNOWN
+    }
+}
+
+private const val MAX_CAUSE_DEPTH: Int = 12
+
 private fun withFailureReason(summary: String, error: Throwable): String {
     val reason = generateSequence(error) { it.cause }
         .firstNotNullOfOrNull { it.message?.trim()?.takeIf(String::isNotEmpty) }
@@ -63,6 +167,7 @@ private const val MAX_FAILURE_REASON_CHARS: Int = 200
 
 /** A restore while one title is prepared is rare; one after each of several attempts is not expected. */
 private const val MAX_PREPARE_ATTEMPTS: Int = 3
+
 
 /** Local content cannot be read. The message can name the title: shown, never logged. */
 public class LocalContentUnavailableException(message: String) : Exception(message), QuotesExternalText {
@@ -86,11 +191,80 @@ public class LocalContentManager(
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
     /** Network scope for inline images of chapters an extension source provided. */
     private val remoteAssetScopeFor: suspend (dev.shinsou.kmp.domain.model.SourceKey) -> dev.shinsou.kmp.contract.ReaderRemoteImageFetcher? = { null },
-) : ContentCallbacks {
+    /** The names of the chapters of a split text that have no title of their own, in the app's language. */
+    chapterNaming: LocalChapterNaming = LocalChapterNaming.English,
+    /** Where the conversion of single-chapter TXT titles keeps its record across launches; in memory without one. */
+    migrationStore: KeyValueStore? = null,
+    /** How many passes try to convert a title before it is left as it is. */
+    maxMigrationAttempts: Int = DEFAULT_MAX_MIGRATION_ATTEMPTS,
+    /** The largest EPUB archive the background conversion reads ([LocalTextMigrationPolicy.maxEpubArchiveBytes]). */
+    maxAutoConversionEpubBytes: Long = DEFAULT_MAX_AUTO_CONVERSION_EPUB_BYTES,
+    /** The plan the background conversion cuts a text by; a test replaces it. */
+    migrationPlanner: (text: String, title: String, cancellationCheckpoint: () -> Unit) -> TextSplitPlan = ::detectedSplitPlan,
+    /** The size of a TXT the in-memory import still takes ([LocalTypedContentController.legacyTextLimitBytes]); a test lowers it. */
+    legacyTextLimitBytes: Long = LEGACY_TEXT_LIMIT_BYTES,
+    /** What an EPUB may be to be read as text ([LocalTypedContentController.legacyEpubBytes]); a test lowers it. */
+    legacyEpubBytes: Long = LEGACY_EPUB_BODY_BYTES,
+    /** What the rows of a split EPUB's chapters may hold ([dev.shinsou.kmp.content.acquisition.EpubSplitBudget]); a test lowers it. */
+    epubSplitBudget: dev.shinsou.kmp.content.acquisition.EpubSplitBudget = dev.shinsou.kmp.content.acquisition.EpubSplitBudget(),
+    /** How long a question about a large book keeps the book read for its answer ([SplitSessions.DEFAULT_TIMEOUT_MILLIS]); a test shortens it. */
+    splitSessionTimeoutMillis: Long = SplitSessions.DEFAULT_TIMEOUT_MILLIS,
+    /** What the account's other devices say about the local texts they hold (docs/architecture/0011 section 8.7); none without sync. */
+    syncedSources: () -> List<dev.shinsou.kmp.content.acquisition.SyncedLocalSource> = { emptyList() },
+) : ContentCallbacks, LocalLibraryMaintenance {
     private val importMutex = Mutex()
+    private val foundationRuntime: ContentFoundationRuntime? = contentFoundation
+
+    /** What the question about a large book keeps for its answer, with the life [splitSessionTimeoutMillis] gives it ([SplitSessions]). */
+    private val splitSessions = SplitSessions(CoroutineScope(SupervisorJob() + defaultDispatcher), splitSessionTimeoutMillis)
+
+    /** Where library writes are ordered: the shell runs its store actions here too, so the background conversion queues behind them. */
+    override val libraryWriteDispatcher: CoroutineDispatcher = defaultDispatcher.limitedParallelism(1)
+    private val projection = LocalTypedProjection(now, chapterNaming)
+    private val imageWorks = LocalImageWorks(repository, fileSystem, now, defaultDispatcher)
     private val rollback = LocalLibraryRollback(repository, fileSystem, now)
     private val typedContent = contentFoundation?.let { foundation ->
-        LocalTypedContentController(foundation, epubArchiveExtractor, now)
+        LocalTypedContentController(
+            foundation, epubArchiveExtractor, now,
+            legacyTextLimitBytes = legacyTextLimitBytes, legacyEpubBytes = legacyEpubBytes, epubSplitBudget = epubSplitBudget,
+            syncedSources = syncedSources,
+        )
+    }
+    private val textLibrary = typedContent?.let { controller ->
+        val hooks = ResplitLibraryHooks(
+            importNew = { library, prepare -> importIntoLibrary(library, prepare) },
+            undo = { library -> undo(library) },
+            prepareOffCaller = { prepare -> preparedOffCaller(defaultDispatcher, prepare) },
+        )
+        val resplitter = LocalTextResplitter(repository, controller, rollback, defaultDispatcher, now, hooks)
+        val epub = LocalEpubConverters(
+            resplitter = LocalEpubResplitter(repository, controller, rollback, defaultDispatcher, now, hooks),
+            richConverter = LocalEpubRichConverter(repository, controller, rollback, defaultDispatcher, now, hooks),
+            upgrader = LocalEpubRichUpgrader(repository, controller, rollback, defaultDispatcher, now, hooks),
+            reverter = LocalRichEpubReverter(repository, controller, rollback, defaultDispatcher, hooks),
+        )
+        val ledger = migrationStore?.let(::KeyValueLocalTextMigrationLedger) ?: InMemoryLocalTextMigrationLedger()
+        val policy = LocalTextMigrationPolicy(
+            openTitles = { openTitles() },
+            planner = migrationPlanner,
+            maxAttempts = maxMigrationAttempts,
+            maxEpubArchiveBytes = maxAutoConversionEpubBytes,
+        )
+        val config = LocalTextMigrationConfig(ledger, policy) { write -> withContext(libraryWriteDispatcher) { write() } }
+        LocalTextLibrary(repository, controller, resplitter, importMutex, config, epub, splitSessions)
+    }
+    private val mutableConvertedTitles = MutableStateFlow(0)
+    @kotlin.concurrent.Volatile
+    private var openTitles: () -> Set<Long> = { emptySet() }
+
+    override val convertedTitles: StateFlow<Int> = mutableConvertedTitles.asStateFlow()
+
+    override fun acknowledgeConvertedTitles() {
+        mutableConvertedTitles.value = 0
+    }
+
+    override fun setOpenTitles(provider: () -> Set<Long>) {
+        openTitles = provider
     }
 
     override suspend fun importLocalDocuments(
@@ -99,10 +273,11 @@ public class LocalContentManager(
         writeLibrary: suspend (suspend () -> Unit) -> Unit,
         chooseTextEncoding: suspend (LocalTextEncodingQuestion) -> LocalTextEncoding?,
         alwaysChooseTextEncoding: Boolean,
+        chooseTextSplit: (suspend (LocalTextSplitQuestion) -> LocalTextSplitChoice?)?,
     ): List<LocalImportResult> =
         try {
-            val encoding = TextEncodingPrompt(chooseTextEncoding, alwaysChooseTextEncoding)
-            importLocalDocumentsOnce(documents, syncContentBodies, writeLibrary, encoding)
+            val questions = LocalTextImportQuestions(chooseTextEncoding, alwaysChooseTextEncoding, chooseTextSplit)
+            importLocalDocumentsOnce(documents, syncContentBodies, writeLibrary, questions)
         } finally {
             documents.forEach(ImportedDocument::close)
         }
@@ -111,13 +286,13 @@ public class LocalContentManager(
         documents: List<ImportedDocument>,
         syncContentBodies: Boolean,
         writeLibrary: suspend (suspend () -> Unit) -> Unit,
-        encoding: TextEncodingPrompt,
+        questions: LocalTextImportQuestions,
     ): List<LocalImportResult> =
         importMutex.withLock {
             val selected = documents.filterNot { it.name.isBlank() }
             if (selected.isEmpty()) return@withLock emptyList()
             val typedDocuments = validateImportSelection(selected)
-            val works = collectImageWorks(selected)
+            val works = imageWorks.collect(selected)
             if (works.isEmpty() && typedDocuments.isEmpty()) {
                 throw LocalContentImportException("No supported local content was selected.")
             }
@@ -130,23 +305,8 @@ public class LocalContentManager(
             // order: a later file can choose again the reading an earlier one replaced.
             val superseded = linkedMapOf<String, LibraryChange>()
             try {
-                typedDocuments
-                    .sortedWith { left, right -> naturalPathComparator.compare(left.name, right.name) }
-                    .forEach { document ->
-                        // A file the user chose not to import (its encoding question) is skipped.
-                        val change = importTypedDocument(document, syncContentBodies, encoding, library)
-                            ?: return@forEach
-                        change.chapterUrl?.let(superseded::remove)
-                        change.supersededChapterUrls.forEach { superseded[it] = change }
-                    }
-                works.forEach { work ->
-                    val typed = typedContent
-                    if (typed == null) {
-                        writeLibrary { changes += persistedChange(persist(work)) }
-                    } else {
-                        importIntoLibrary(library) { prepareImageWork(typed, work, syncContentBodies) }
-                    }
-                }
+                importTypedDocuments(typedDocuments, syncContentBodies, questions, library, superseded)
+                importImageWorks(works, syncContentBodies, library)
                 // A TXT read in another encoding than before replaces its earlier title. The
                 // replaced row leaves the library but stays, like any title removed from it:
                 // deleting it would let the startup repair project its publication back in. It is
@@ -154,11 +314,12 @@ public class LocalContentManager(
                 if (superseded.isNotEmpty()) {
                     writeLibrary { superseded.forEach { (url, replacement) -> changes += rollback.removeFromLibrary(url, replacement) } }
                 }
+            } catch (expected: LocalImportCancelledByUser) {
+                // The user cancelled in the split preview: nothing is kept, and it is no failure.
+                undo(library)
+                return@withLock emptyList()
             } catch (error: Throwable) {
-                withContext(NonCancellable) {
-                    // Rollback is best effort; the original import error is rethrown below.
-                    runCatchingCancellable { writeLibrary { changes.asReversed().forEach { rollback.undo(it) } } }
-                }
+                undo(library)
                 throw error
             }
             // A title whose row a later restore or sync replaced is not reported: its id can
@@ -168,17 +329,85 @@ public class LocalContentManager(
                 .distinctBy(LocalImportResult::mangaId)
         }
 
-    /** How an import asks for a TXT's encoding, and whether it asks for every TXT with several readings. */
-    private class TextEncodingPrompt(
-        val choose: suspend (LocalTextEncodingQuestion) -> LocalTextEncoding?,
-        val always: Boolean,
+    override suspend fun importLocalBatch(
+        documents: List<ImportedDocument>,
+        log: LocalBatchImportLog,
+        syncContentBodies: Boolean,
+        writeLibrary: suspend (suspend () -> Unit) -> Unit,
+        chooseTextEncoding: suspend (LocalTextEncodingQuestion) -> LocalTextEncoding?,
+        alwaysChooseTextEncoding: Boolean,
+        zipNameEncoding: ZipNameEncoding,
+        chooseTextSplit: (suspend (LocalTextSplitQuestion) -> LocalTextSplitChoice?)?,
+    ) {
+        try {
+            // The split is asked about book by book when the caller can ask (docs/architecture/0011 section 8.11); a book the library holds is reused unasked.
+            val questions = LocalTextImportQuestions(chooseTextEncoding, alwaysChooseTextEncoding, chooseTextSplit, reuseHeldChoice = true, inBatch = true)
+            val batch = LocalBatchImport(batchServices(), writeLibrary, syncContentBodies, questions, zipNameEncoding)
+            batch.run(batch.plan(documents.filterNot { it.name.isBlank() }), log)
+        } finally {
+            documents.forEach(ImportedDocument::close)
+        }
+    }
+
+    /** What the batch import (docs/architecture/0011 section 8) uses of this manager to import one book at a time. */
+    private fun batchServices() = BatchServices(
+        importLock = importMutex,
+        repository = repository,
+        rollback = rollback,
+        scratch = foundationRuntime?.importScratch,
+        hasTypedContent = typedContent != null,
+        dispatcher = defaultDispatcher,
+        importTyped = ::importTypedDocument,
+        importComic = { documents, syncContentBodies, library -> importImageWorks(imageWorks.collect(documents), syncContentBodies, library) },
+        importArchivedComic = { archive, pages, syncContentBodies, library ->
+            importImageWorks(listOf(imageWorks.archiveWork(archive, pages)), syncContentBodies, library)
+        },
+        undo = ::undo,
     )
 
-    /** Where an import writes its library rows, and the rows it wrote so far. */
-    private class LibraryWrites(
-        val run: suspend (suspend () -> Unit) -> Unit,
-        val changes: MutableList<LibraryChange>,
-    )
+    private suspend fun importTypedDocuments(
+        documents: List<ImportedDocument>,
+        syncContentBodies: Boolean,
+        questions: LocalTextImportQuestions,
+        library: LibraryWrites,
+        superseded: MutableMap<String, LibraryChange>,
+    ) {
+        documents
+            .sortedWith { left, right -> naturalPathComparator.compare(left.name, right.name) }
+            .forEach { document ->
+                // A file the user chose not to import (its encoding question) is skipped.
+                val change = importTypedDocument(document, syncContentBodies, questions, library)?.result ?: return@forEach
+                change.chapterUrl?.let(superseded::remove)
+                change.supersededChapterUrls.forEach { superseded[it] = change }
+            }
+    }
+
+    private suspend fun importImageWorks(works: List<LocalWork>, syncContentBodies: Boolean, library: LibraryWrites) {
+        works.forEach { work ->
+            val typed = typedContent
+            if (typed == null) {
+                val whole = withContext(defaultDispatcher) { work.read(checkpointOf(currentCoroutineContext())) }
+                library.run { library.changes += persistedChange(imageWorks.persist(whole)) }
+            } else {
+                importIntoLibrary(library) { prepareImageWork(typed, work, syncContentBodies) }
+            }
+        }
+    }
+
+    /**
+     * Takes back every library row this import wrote, newest first, and gives back the annotations its conversions moved. Best effort: the
+     * error that ended the import is the one reported. A record whose undo is settled leaves [LibraryWrites.changes]; one whose write failed stays in it.
+     */
+    private suspend fun undo(library: LibraryWrites) {
+        withContext(NonCancellable) {
+            runCatchingCancellable {
+                library.run {
+                    library.changes.toList().asReversed().forEach { change -> if (rollback.undo(change)) library.changes.remove(change) }
+                }
+            }
+            library.restoreAnnotations()
+        }
+    }
 
     /**
      * Imports one typed title: [prepare] reads, parses and stages it off the store queue, then its
@@ -187,13 +416,14 @@ public class LocalContentManager(
      * lock, so it cannot remove a body between the commit and the rows. When a restore changed the
      * content store after [prepare] looked at it, the title is prepared again.
      */
-    private suspend fun importIntoLibrary(
+    internal suspend fun importIntoLibrary(
         library: LibraryWrites,
         prepare: suspend () -> PreparedTypedImport,
     ): LibraryChange {
         repeat(MAX_PREPARE_ATTEMPTS) {
             val prepared = prepare()
             var written: LibraryChange? = null
+            var failure: Throwable? = null
             try {
                 library.run {
                     persistTyped(prepared)?.let { change ->
@@ -201,8 +431,12 @@ public class LocalContentManager(
                         written = change
                     }
                 }
+            } catch (error: Throwable) {
+                failure = error
+                throw error
             } finally {
-                prepared.abandon()
+                // A failed import (not a cancelled one: it goes on from what it staged) has no use for the bodies it staged.
+                prepared.abandon(failed = failure != null && failure !is CancellationException)
             }
             written?.let { change ->
                 // Publication/blob/outbox state is already durable. Notify only after the
@@ -222,8 +456,7 @@ public class LocalContentManager(
         result = result,
     )
 
-    private fun typedLibraryManga(chapterUrl: String): Manga? =
-        repository.manga(LOCAL_SOURCE_ID, chapterUrl.substringBeforeLast('/'))
+    private fun typedLibraryManga(chapterUrl: String): Manga? = repository.typedMangaOf(chapterUrl)
 
     /** Rejects unsupported file types and returns the TXT/EPUB documents of [selected]. */
     private fun validateImportSelection(selected: List<ImportedDocument>): List<ImportedDocument> {
@@ -247,63 +480,28 @@ public class LocalContentManager(
         return typedDocuments
     }
 
-    /** Builds the direct-image work and one work per archive of [selected]. */
-    private suspend fun collectImageWorks(selected: List<ImportedDocument>): MutableList<LocalWork> {
-        val works = mutableListOf<LocalWork>()
-        val directImages = selected.filter { isSupportedLocalImage(it.name) }
-        if (directImages.isNotEmpty()) {
-            val pages = withContext(defaultDispatcher) {
-                val importContext = currentCoroutineContext()
-                directImages
-                    .sortedWith { left, right -> naturalPathComparator.compare(left.name, right.name) }
-                    .map { document ->
-                        document.toPagePayload { importContext.ensureActive() }
-                    }
-            }
-            works += LocalWork(
-                title = deriveLocalTitle(directImages.map(ImportedDocument::name)),
-                packageKind = LocalPackageKind.IMAGES,
-                pages = pages,
-            )
-        }
-        selected.filter { fileExtension(it.name) in LOCAL_ARCHIVE_EXTENSIONS }
-            .sortedWith { left, right -> naturalPathComparator.compare(left.name, right.name) }
-            .forEach { archive ->
-                works += LocalWork(
-                    title = archive.name.substringBeforeLast('.', archive.name).trim()
-                        .ifBlank { "Local Manga" }
-                        .take(200),
-                    packageKind = if (fileExtension(archive.name) == "cbz") {
-                        LocalPackageKind.CBZ
-                    } else {
-                        LocalPackageKind.ZIP
-                    },
-                    pages = extractArchivePages(archive),
-                )
-            }
-        return works
-    }
-
     /**
-     * Imports one TXT/EPUB into the library, asking for a TXT's encoding when needed; null when
-     * the user skips it. The question is asked before anything is written, and the answer is kept
-     * for the attempts of [importIntoLibrary].
+     * Imports one TXT/EPUB into the library; null when the user skips it. A TXT's questions ([questions])
+     * are asked before anything is written, and their answers are kept for the attempts of [importIntoLibrary].
      */
     private suspend fun importTypedDocument(
         document: ImportedDocument,
         syncContentBodies: Boolean,
-        encoding: TextEncodingPrompt,
+        questions: LocalTextImportQuestions,
         library: LibraryWrites,
-    ): LibraryChange? {
-        val question = try {
-            val automatic = LocalTextEncodingRequest(askAlways = encoding.always)
-            return importIntoLibrary(library) { prepareTypedDocument(document, syncContentBodies, automatic) }
-        } catch (required: LocalTextEncodingChoiceRequired) {
-            required.question
-        }
-        return encoding.choose(question)?.let { chosen ->
-            val request = LocalTextEncodingRequest(chosen)
-            importIntoLibrary(library) { prepareTypedDocument(document, syncContentBodies, request) }
+    ): LocalTextImportAnswer<LibraryChange>? {
+        // The import holds the lock; a question waits for the user without it, as long as this import has written nothing a stranger could meet.
+        val gap = MutexLockGap(importMutex) { library.changes.isEmpty() }
+        return questions.run(document.name, gap) { encoding, plan, split ->
+            try {
+                importIntoLibrary(library) { prepareTypedDocument(document, syncContentBodies, encoding, plan, split) }
+            } catch (conversion: LocalEpubRichConversionRequired) {
+                // The rich text of an EPUB the library holds as an EPUB: that title is converted, not a second one made.
+                convertHeldEpub(conversion, library)
+            } catch (upgrade: LocalEpubUpgradeRequired) {
+                // The plain text an earlier version made of this very file: the user chose to upgrade it, not to make another.
+                upgradeHeldText(upgrade, library)
+            }
         }
     }
 
@@ -311,6 +509,8 @@ public class LocalContentManager(
         document: ImportedDocument,
         syncContentBodies: Boolean,
         textEncoding: LocalTextEncodingRequest,
+        splitPlan: TextSplitPlan?,
+        splitRequest: LocalTextSplitRequest,
     ): PreparedTypedImport =
         try {
             preparedOffCaller(defaultDispatcher) {
@@ -318,9 +518,12 @@ public class LocalContentManager(
                 requireNotNull(typedContent).prepare(
                     document = document,
                     syncContentBodies = syncContentBodies,
-                    cancellationCheckpoint = { importContext.ensureActive() },
+                    cancellationCheckpoint = checkpointOf(importContext),
                     textEncoding = textEncoding,
                     isInLibrary = { chapterUrl -> typedLibraryManga(chapterUrl)?.favorite == true },
+                    splitPlan = splitPlan,
+                    splitByDefault = true,
+                    splitRequest = splitRequest,
                 )
             }
         } catch (error: CancellationException) {
@@ -329,12 +532,29 @@ public class LocalContentManager(
             throw error
         } catch (error: LocalTextEncodingChoiceRequired) {
             throw error
+        } catch (error: LocalTextSplitChoiceRequired) {
+            throw error
+        } catch (error: LocalTextSplitAnswerStale) {
+            throw error
+        } catch (error: LocalEpubRichConversionRequired) {
+            throw error
+        } catch (error: LocalEpubUpgradeRequired) {
+            throw error
+        } catch (error: TextSplitTooLargeException) {
+            throw error
         } catch (error: Throwable) {
-            throw LocalContentImportException(
-                withFailureReason("Unable to import typed document “${document.name}”", error),
-                error,
-            )
+            throw importFailure("Unable to import typed document “${document.name}”", error)
         }
+
+    /** Converts the EPUB title the import's rich text belongs to, under the import's [library]; the import holds the lock. */
+    private suspend fun convertHeldEpub(conversion: LocalEpubRichConversionRequired, library: LibraryWrites): LibraryChange =
+        requireNotNull(textLibrary).convertEpubToRichLocked(conversion.epubChapterUrl, conversion.plan, library, conversion.source)?.change
+            ?: throw LocalContentImportException("The EPUB in the library can not be read as a text.")
+
+    /** Upgrades the plain text of the file the import read, under the import's [library]; the import holds the lock. */
+    private suspend fun upgradeHeldText(upgrade: LocalEpubUpgradeRequired, library: LibraryWrites): LibraryChange =
+        requireNotNull(textLibrary).upgradeHeldLocked(upgrade.textChapterUrl, upgrade.source, library)?.change
+            ?: throw LocalContentImportException("The text of this EPUB in the library can not be upgraded.")
 
     private suspend fun prepareImageWork(
         typed: LocalTypedContentController,
@@ -346,12 +566,13 @@ public class LocalContentManager(
                 val importContext = currentCoroutineContext()
                 typed.prepareImageSequence(
                     title = work.title,
-                    pages = work.pages.mapIndexed { index, page ->
-                        page.toTypedSource(index) { importContext.ensureActive() }
-                    },
+                    pages = work.archive?.sources { importContext.ensureActive() }
+                        ?: work.pages.mapIndexed { index, page -> page.toTypedSource(index) { importContext.ensureActive() } },
                     packageKind = work.packageKind,
                     syncContentBodies = syncContentBodies,
                     cancellationCheckpoint = { importContext.ensureActive() },
+                    legacyPages = work.archive?.legacyPages(),
+                    rawNames = work.archive?.rawNames(), alternativeNamings = { work.archive?.alternativeNamings().orEmpty() },
                 )
             }
         } catch (error: CancellationException) {
@@ -359,42 +580,102 @@ public class LocalContentManager(
         } catch (error: LocalContentImportException) {
             throw error
         } catch (error: Throwable) {
-            throw LocalContentImportException(
-                withFailureReason("Unable to import image publication “${work.title}”", error),
-                error,
-            )
+            throw importFailure("Unable to import image publication “${work.title}”", error)
         }
 
     /**
      * Repairs the only non-atomic compatibility seam in a typed local import. The authoritative
      * Publication/blob transaction commits first; a process death before Manga/Chapter persistence
-     * is repaired here using the typed URL as the deterministic repository identity. Existing rows
-     * are never overwritten, so favorite/progress/category changes remain intact.
+     * is repaired here using the typed URL as the deterministic repository identity: one title per
+     * publication (its publication-scoped URL) and one chapter per unit, however many a split text has.
+     * Existing rows are never overwritten, so favorite/progress/category changes remain intact.
+     *
+     * A title written before docs/architecture/0009 stage S2 has the old `publication/acquisition` URL:
+     * it is given the publication URL here, keeping its id (so its chapters, history, categories and
+     * favorite stay), which is also what makes it a work the sync and the library recognise.
      */
     public suspend fun repairTypedContentLegacyProjection(): LocalTypedProjectionRepairResult =
         importMutex.withLock {
-            val controller = typedContent
-                ?: return@withLock LocalTypedProjectionRepairResult(0, 0)
-            var mangasCreated = 0
-            var chaptersCreated = 0
-            controller.legacyProjectionCandidates().forEach { content ->
-                val mangaUrl = content.chapterUrl.substringBeforeLast('/')
-                val existingManga = repository.currentSnapshot.mangas.singleOrNull {
-                    it.source == LOCAL_SOURCE_ID && it.url == mangaUrl
-                }
-                val manga = existingManga ?: repository.upsertManga(
-                    typedCompatibilityManga(content, mangaUrl),
-                ).also { mangasCreated++ }
-                val existingChapter = repository.currentSnapshot.chapters.singleOrNull {
-                    it.mangaId == manga.id && it.url == content.chapterUrl
-                }
-                if (existingChapter == null) {
-                    repository.upsertChapter(typedCompatibilityChapter(content, manga.id))
-                    chaptersCreated++
-                }
-            }
-            LocalTypedProjectionRepairResult(mangasCreated, chaptersCreated)
+            typedContent
+                ?.let { controller -> LocalTypedProjectionRepair(repository, controller, projection).repair() }
+                ?: LocalTypedProjectionRepairResult(0, 0)
         }
+
+    /**
+     * One pass of the background conversion of the TXT titles an earlier version imported as one
+     * unit (docs/architecture/0009 section 3.6): each is cut by the chapters the detector finds
+     * and replaced, its reading state carried over. Sequential; each title waits for the import lock
+     * on its own, so an import (or a restore) is never held up for longer than one title takes.
+     * Titles open in the reader ([setOpenTitles]) wait for the next pass. The titles it converted
+     * are reported through [convertedTitles].
+     */
+    public suspend fun migrateLocalTextBooks(): LocalTextMigrationResult {
+        val result = textLibrary?.migrate() ?: LocalTextMigrationResult()
+        if (result.converted > 0) mutableConvertedTitles.update { it + result.converted }
+        return result
+    }
+
+    override suspend fun canResplitLocalText(mangaId: Long): Boolean = textLibrary?.canResplit(mangaId) == true
+
+    override suspend fun localTextSplitQuestion(mangaId: Long): LocalTextSplitQuestion? = textLibrary?.splitQuestion(mangaId)
+
+    override suspend fun resplitLocalText(
+        mangaId: Long,
+        choice: LocalTextSplitChoice,
+        writeLibrary: suspend (suspend () -> Unit) -> Unit,
+    ): LocalResplitResult? = textLibrary?.resplit(mangaId, choice, writeLibrary)
+
+    override suspend fun resplitLocalEpub(
+        mangaId: Long,
+        writeLibrary: suspend (suspend () -> Unit) -> Unit,
+    ): LocalResplitResult? = textLibrary?.resplitEpub(mangaId, writeLibrary)
+
+    override suspend fun canConvertLocalEpubToText(mangaId: Long): Boolean = textLibrary?.canConvertEpubToText(mangaId) == true
+
+    override suspend fun localEpubTextSplitQuestion(mangaId: Long): LocalTextSplitQuestion? =
+        textLibrary?.epubTextSplitQuestion(mangaId)
+
+    override suspend fun convertLocalEpubToText(
+        mangaId: Long,
+        choice: LocalTextSplitChoice,
+        writeLibrary: suspend (suspend () -> Unit) -> Unit,
+    ): LocalResplitResult? = textLibrary?.convertEpubToText(mangaId, choice, writeLibrary)
+
+    override suspend fun localBookTextAction(mangaId: Long): LocalBookTextAction? = textLibrary?.bookTextAction(mangaId)
+
+    override suspend fun localRichTextBlocker(mangaId: Long): LocalEpubLayoutReason? = textLibrary?.richTextBlocker(mangaId)
+
+    override suspend fun localBookNeedsReimport(mangaId: Long): Boolean {
+        val key = repository.currentSnapshot.chapters.firstNotNullOfOrNull { chapter ->
+            if (chapter.mangaId == mangaId) TypedLocalChapterReference.parse(chapter.url)?.publicationKey else null
+        }
+        return typedContent?.let { controller -> key != null && withContext(defaultDispatcher) { controller.isMissingBody(key) } } == true
+    }
+
+    override suspend fun discardSplitQuestion(mangaId: Long) {
+        textLibrary?.discardQuestion(mangaId)
+    }
+
+    override suspend fun interruptedImportBytes(): Long {
+        val foundation = foundationRuntime ?: return 0L
+        return withContext(defaultDispatcher) { foundation.interruptedImportBytes(now()) }
+    }
+
+    override suspend fun discardInterruptedImports(): Long {
+        val foundation = foundationRuntime ?: return 0L
+        // An import writes under the lock, so what it has written and not yet attached is never counted as left over.
+        return importMutex.withLock { withContext(defaultDispatcher) { foundation.discardInterruptedImports(now()) } }
+    }
+
+    override suspend fun upgradeLocalTextToRich(
+        mangaId: Long,
+        writeLibrary: suspend (suspend () -> Unit) -> Unit,
+    ): LocalResplitResult? = textLibrary?.upgradeToRich(mangaId, writeLibrary)
+
+    override suspend fun revertLocalRichToEpub(
+        mangaId: Long,
+        writeLibrary: suspend (suspend () -> Unit) -> Unit,
+    ): LocalResplitResult? = textLibrary?.revertToEpub(mangaId, writeLibrary)
 
     override suspend fun refreshLibrary(mangaIds: Set<Long>) {
         val remoteIds = mangaIds.filterTo(linkedSetOf()) { repository.manga(it)?.source != LOCAL_SOURCE_ID }
@@ -463,92 +744,32 @@ public class LocalContentManager(
 
     override suspend fun pauseDownloads(paused: Boolean): Unit = remote.pauseDownloads(paused)
 
-    private suspend fun persist(work: LocalWork): LocalImportResult {
-        require(work.pages.isNotEmpty()) { "A local manga needs at least one page." }
-        require(work.pages.size <= MAX_ARCHIVE_ENTRIES) { "Local manga contains too many pages." }
-        validatePageSizes(work.pages)
-        val timestamp = now()
-        val seed = repository.upsertManga(
-            Manga(
-                source = LOCAL_SOURCE_ID,
-                favorite = true,
-                dateAdded = timestamp,
-                url = "local://import/$timestamp-${repository.currentSnapshot.revision}-${work.title.hashCode().toUInt()}",
-                title = work.title,
-                description = "Imported local manga",
-                genre = listOf("Local"),
-                updateStrategy = 1,
-                initialized = true,
-                lastModifiedAt = timestamp,
-                favoriteModifiedAt = timestamp,
-                version = 1,
-            ),
-        )
-        val chapter = repository.upsertChapter(
-            Chapter(
-                mangaId = seed.id,
-                url = "local://manga/${seed.id}/chapter/1",
-                name = "Chapter 1",
-                chapterNumber = 1.0,
-                sourceOrder = 0,
-                dateFetch = timestamp,
-                dateUpload = timestamp,
-                lastModifiedAt = timestamp,
-            ),
-        )
-        val directory = localDirectory(seed.id, chapter.id)
-        // Cleanup runs under NonCancellable, then cancellation is rethrown unchanged.
-        @Suppress("SuspendFunSwallowedCancellation") try {
-            val pageNames = work.pages.mapIndexed { index, page ->
-                val extension = page.extension.let { if (it == "jpeg") "jpg" else it }
-                val fileName = "page-${(index + 1).toString().padStart(6, '0')}.$extension"
-                fileSystem.write("$directory/$fileName", page.bytes)
-                fileName
-            }
-            val manifest = LocalContentManifests.publish(fileSystem, directory, pageNames)
-            val firstPage = "$directory/${manifest.pages.first()}"
-            repository.upsertManga(
-                seed.copy(
-                    url = "local://manga/${seed.id}",
-                    thumbnailUrl = fileSystem.uri(firstPage),
-                    lastModifiedAt = timestamp,
-                    version = seed.version + 1,
-                ),
-            )
-            return LocalImportResult(seed.id, chapter.id, work.title, work.pages.size)
-        } catch (error: Throwable) {
-            withContext(NonCancellable) {
-                fileSystem.deleteTree(directory)
-                runCatchingCancellable { repository.deleteManga(seed.id) }
-            }
-            if (error is CancellationException) throw error
-            if (error is LocalContentImportException) throw error
-            throw LocalContentImportException("Unable to save local manga “${work.title}”.", error)
-        }
-    }
-
     /**
      * Commits the content of [prepared] and writes its rows, together under the repository lock.
      * Null, with nothing written, when a restore changed the content store since it was prepared.
      */
     private suspend fun persistTyped(prepared: PreparedTypedImport): LibraryChange? {
+        // The chapters are written; what is left is the short commit of the content and the rows.
+        LocalWorkProgressSession(currentCoroutineContext().localWorkReporter()).phase(LocalWorkPhase.FINISHING)
         val content = prepared.content
         val timestamp = content.acquiredAtEpochMillis ?: now()
-        val mangaUrl = content.chapterUrl.substringBeforeLast('/')
+        val mangaUrl = typedMangaUrl(content.chapterUrl)
+        val existing = repository.typedMangaOf(content.chapterUrl)
         // The links of a title already in the library, which a reading it replaces can add to
         // (removeFromLibrary): undoing the import gives it back exactly these.
-        val categoryIds = repository.manga(LOCAL_SOURCE_ID, mangaUrl)?.takeIf(Manga::favorite)
-            ?.let { repository.categoryIdsOfManga(it.id) }.orEmpty()
+        val categoryIds = existing?.takeIf(Manga::favorite)?.let { repository.categoryIdsOfManga(it.id) }.orEmpty()
+        // A title still under the old URL form is written over by id, so it keeps its id and chapters.
+        val keptId = existing?.takeIf { it.url != mangaUrl }?.id ?: 0L
         val written = try {
-            repository.upsertMangaWithChapterAfter(
-                manga = typedCompatibilityManga(content, mangaUrl, timestamp),
-                chapter = { mangaId -> typedCompatibilityChapter(content, mangaId, timestamp) },
+            repository.upsertMangaWithChaptersAfter(
+                manga = projection.manga(content, mangaUrl, timestamp).copy(id = keptId),
+                chapters = { mangaId -> projection.chapters(content, mangaId, timestamp) },
                 commitContent = prepared::commit,
             )
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
-            throw LocalContentImportException(withFailureReason("Unable to import “${content.title}”", error), error)
+            throw importFailure("Unable to import “${content.title}”", error)
         }
         return written?.let {
             LibraryChange(
@@ -557,9 +778,12 @@ public class LocalContentManager(
                 replacementCount = written.replacementCount,
                 result = LocalImportResult(
                     mangaId = written.manga.id,
-                    chapterId = written.chapter.id,
+                    chapterId = written.chapters.first().id,
                     title = content.title,
-                    pageCount = content.itemCount,
+                    pageCount = content.chapters.sumOf(LocalTypedChapter::itemCount),
+                    layoutDegradedChapters = content.layoutDegradedChapters,
+                    layoutlessChapters = content.layoutlessChapters,
+                    bookLayoutDegraded = content.bookLayoutDegraded,
                 ),
                 content = content,
                 links = LibraryChangeLinks(categoryIds),
@@ -567,176 +791,43 @@ public class LocalContentManager(
         }
     }
 
-    private fun typedCompatibilityManga(
-        content: LocalTypedImport,
-        mangaUrl: String,
-        timestamp: Long = content.acquiredAtEpochMillis ?: now(),
-    ): Manga = Manga(
-        source = LOCAL_SOURCE_ID,
-        favorite = true,
-        dateAdded = timestamp,
-        url = mangaUrl,
-        title = content.title,
-        description = "Imported local publication",
-        genre = listOf("Local"),
-        updateStrategy = 1,
-        initialized = true,
-        lastModifiedAt = timestamp,
-        favoriteModifiedAt = timestamp,
-        version = 1,
-    )
-
-    private fun typedCompatibilityChapter(
-        content: LocalTypedImport,
-        mangaId: Long,
-        timestamp: Long = content.acquiredAtEpochMillis ?: now(),
-    ): Chapter = Chapter(
-        mangaId = mangaId,
-        url = content.chapterUrl,
-        name = content.title,
-        chapterNumber = 1.0,
-        sourceOrder = 0,
-        dateFetch = timestamp,
-        dateUpload = timestamp,
-        lastModifiedAt = timestamp,
-    )
-
-    private suspend fun extractArchivePages(document: ImportedDocument): List<LocalPagePayload> {
-        try {
-            validateZipEntryNames(document.contents)
-        } catch (error: IllegalArgumentException) {
-            throw LocalContentImportException(error.message ?: "The archive is invalid.", error)
-        }
-        val temporary = "local/.imports/archive-${now()}-${document.name.hashCode().toUInt()}.zip"
-        fileSystem.write(temporary, document.contents)
-        // Cancellation is rethrown first; only other failures are wrapped.
-        @Suppress("SuspendFunSwallowedCancellation") try {
-            val absolutePath = fileSystem.absolutePath(temporary)
-                ?: throw LocalContentImportException("ZIP/CBZ import is unavailable on this platform.")
-            return withContext(defaultDispatcher) {
-                val zip = FileSystem.SYSTEM.openZip(absolutePath.toPath())
-                try {
-                    val entries = zip.listRecursively("/".toPath())
-                        .filter { path ->
-                            val relative = path.toString().trimStart('/')
-                            val metadata = zip.metadata(path)
-                            metadata.isRegularFile &&
-                                metadata.symlinkTarget == null &&
-                                isSafeArchiveEntryName(relative) &&
-                                relative.split('/').none { it.startsWith('.') || it == "__MACOSX" } &&
-                                isSupportedLocalImage(relative)
-                        }
-                        .map { it.toString() }
-                        .toList()
-                        .let(::naturalSortedPaths)
-                    if (entries.isEmpty()) {
-                        throw LocalContentImportException("${document.name} does not contain supported image pages.")
-                    }
-                    if (entries.size > MAX_ARCHIVE_ENTRIES) {
-                        throw LocalContentImportException("${document.name} contains too many image pages.")
-                    }
-                    var totalSize = 0L
-                    entries.map { entryName ->
-                        val path = entryName.toPath()
-                        val declaredSize = zip.metadata(path).size
-                            ?: throw LocalContentImportException("An archive page has no declared size.")
-                        if (declaredSize <= 0 || declaredSize > LOCAL_PAGE_MAX_BYTES) {
-                            throw LocalContentImportException("Archive page is empty or exceeds the 64 MB limit: $entryName")
-                        }
-                        totalSize += declaredSize
-                        if (totalSize > LOCAL_IMPORT_MAX_BYTES) {
-                            throw LocalContentImportException("Archive images exceed the 512 MB import limit.")
-                        }
-                        val source = zip.source(path).buffer()
-                        val bytes = try {
-                            val payload = runCatchingCancellable { source.readByteArray(declaredSize) }
-                                .getOrElse {
-                                    throw LocalContentImportException(
-                                        "Archive page is shorter than its declared size: $entryName",
-                                        it,
-                                    )
-                                }
-                            if (!source.exhausted()) {
-                                throw LocalContentImportException(
-                                    "Archive page exceeds its declared size: $entryName",
-                                )
-                            }
-                            payload
-                        } finally {
-                            source.close()
-                        }
-                        LocalPagePayload(entryName, fileExtension(entryName), bytes)
-                    }
-                } finally {
-                    zip.close()
-                }
-            }
-        } catch (error: LocalContentImportException) {
-            throw error
-        } catch (error: Throwable) {
-            if (error is CancellationException) throw error
-            throw LocalContentImportException("Unable to read ${document.name} as ZIP/CBZ.", error)
-        } finally {
-            withContext(NonCancellable) { fileSystem.delete(temporary) }
-        }
-    }
-
-    private fun ImportedDocument.toPagePayload(
-        cancellationCheckpoint: () -> Unit,
-    ): LocalPagePayload {
-        if (byteSize <= 0) throw LocalContentImportException("Image is empty: $name")
-        if (byteSize > LOCAL_PAGE_MAX_BYTES) {
-            throw LocalContentImportException("Image exceeds the 64 MB limit: $name")
-        }
-        val bytes = ByteArray(byteSize.toInt())
-        var offset = 0
-        while (offset < bytes.size) {
-            cancellationCheckpoint()
-            val count = minOf(LOCAL_IMAGE_READ_CHUNK_BYTES, bytes.size - offset)
-            val chunk = source.read(offset.toLong(), count)
-            require(chunk.size == count) { "Local image changed while it was being read: $name" }
-            chunk.copyInto(bytes, offset)
-            offset += count
-        }
-        cancellationCheckpoint()
-        return LocalPagePayload(name, fileExtension(name), bytes)
-    }
-
-    private fun validatePageSizes(pages: List<LocalPagePayload>) {
-        var total = 0L
-        pages.forEach { page ->
-            if (page.bytes.isEmpty() || page.bytes.size.toLong() > LOCAL_PAGE_MAX_BYTES) {
-                throw LocalContentImportException("Image is empty or exceeds the 64 MB limit: ${page.sourceName}")
-            }
-            total += page.bytes.size
-            if (total > LOCAL_IMPORT_MAX_BYTES) throw LocalContentImportException("Images exceed the 512 MB import limit.")
-        }
-    }
-
-    private fun LocalPagePayload.toTypedSource(
-        index: Int,
-        cancellationCheckpoint: () -> Unit,
-    ): LocalImagePageSource = LocalImagePageSource(
-        logicalName = "page-${(index + 1).toString().padStart(6, '0')}-${sourceName.take(4_000)}",
-        mediaType = localImageMediaType(extension),
-        bytes = bytes,
-        cancellationCheckpoint = cancellationCheckpoint,
-    )
-
     private fun isLocalManga(mangaId: Long): Boolean = repository.manga(mangaId)?.source == LOCAL_SOURCE_ID
 
     private fun localDirectory(mangaId: Long, chapterId: Long): String = localChapterDirectory(mangaId, chapterId)
 }
 
-private data class LocalWork(
+/** Where an import writes its library rows, and the rows it wrote so far. */
+internal class LibraryWrites(
+    val run: suspend (suspend () -> Unit) -> Unit,
+    val changes: MutableList<LibraryChange>,
+    /**
+     * The annotations the conversions of this import moved to the titles they made: a conversion that finished keeps them there, and the import
+     * that is taken back after it gives them back to the titles that stay ([restoreAnnotations]).
+     */
+    val movedAnnotations: MutableList<MovedAnnotations> = mutableListOf(),
+) {
+    /** Puts every annotation a finished conversion of this import moved back, the last move first. */
+    fun restoreAnnotations() {
+        movedAnnotations.asReversed().forEach(MovedAnnotations::restore)
+        movedAnnotations.clear()
+    }
+}
+
+internal data class LocalWork(
     val title: String,
     val packageKind: LocalPackageKind,
+    /** The pages read whole (loose pictures, or an archive's when the platform keeps pages in files); empty for a comic that is [archive]. */
     val pages: List<LocalPagePayload>,
+    /** The pages of a comic archive, expanded from it one at a time as they are published. */
+    val archive: ArchivePages? = null,
 )
 
-private data class LocalPagePayload(val sourceName: String, val extension: String, val bytes: ByteArray)
+/** The work with its pages read whole: what the library of a platform without the content store, which keeps its pages in files, takes. */
+private fun LocalWork.read(checkpoint: () -> Unit): LocalWork = archive?.let { copy(pages = it.payloads(checkpoint), archive = null) } ?: this
 
-private fun localImageMediaType(extension: String): String = when (extension.lowercase()) {
+internal data class LocalPagePayload(val sourceName: String, val extension: String, val bytes: ByteArray)
+
+internal fun localImageMediaType(extension: String): String = when (extension.lowercase()) {
     "jpg", "jpeg" -> "image/jpeg"
     "png" -> "image/png"
     "webp" -> "image/webp"
@@ -751,15 +842,36 @@ public val LOCAL_CONTENT_EXTENSIONS: Set<String> =
     LOCAL_IMAGE_EXTENSIONS + LOCAL_ARCHIVE_EXTENSIONS + LOCAL_TYPED_CONTENT_EXTENSIONS
 public const val LOCAL_PAGE_MAX_BYTES: Long = 64L * 1024L * 1024L
 public const val LOCAL_IMPORT_MAX_BYTES: Long = 512L * 1024L * 1024L
-private const val LOCAL_IMAGE_READ_CHUNK_BYTES: Int = 64 * 1024
+
+/**
+ * The largest EPUB the picker takes (docs/architecture/0011 stage S6): 256 GiB, the archive limit of the importer. The archive is
+ * read in parts and every entry streamed, so what is held does not grow with it; the free disk (about three times the archive: the
+ * archive kept, every entry expanded) is checked before anything is written.
+ */
+public const val LOCAL_EPUB_MAX_BYTES: Long = DEFAULT_MAXIMUM_EPUB_ARCHIVE_BYTES
+
+/**
+ * The largest TXT the picker takes (docs/architecture/0011): 8 GiB. No text of more bytes can have the
+ * 2^31 - 1 characters a text is limited to, in any encoding (the shortest character is a quarter of
+ * that: a GB18030 four-byte one), so the limit is where nothing could import any more.
+ */
+public const val LOCAL_TEXT_MAX_BYTES: Long = 8L * 1024L * 1024L * 1024L
+internal const val LOCAL_IMAGE_READ_CHUNK_BYTES: Int = 64 * 1024
 public val LOCAL_IMPORTED_DOCUMENT_LIMITS: ImportedDocumentLimits = ImportedDocumentLimits(
     maxBytesPerFile = LOCAL_IMPORT_MAX_BYTES,
     maxTotalBytes = LOCAL_IMPORT_MAX_BYTES,
     maxBytesByExtension = LOCAL_IMAGE_EXTENSIONS.associateWith { LOCAL_PAGE_MAX_BYTES } + mapOf(
-        LOCAL_TEXT_EXTENSION to LOCAL_PAGE_MAX_BYTES,
-        LOCAL_EPUB_EXTENSION to LOCAL_IMPORT_MAX_BYTES,
+        LOCAL_TEXT_EXTENSION to LOCAL_TEXT_MAX_BYTES,
+        LOCAL_EPUB_EXTENSION to LOCAL_EPUB_MAX_BYTES,
+        // A ZIP may hold books (docs/architecture/0011 section 8): it is read through its central directory, never as a whole.
+        LOCAL_ZIP_EXTENSION to LOCAL_EPUB_MAX_BYTES,
+        // A CBZ is read like a ZIP of pictures, through its central directory and one page at a time (ArchivePages); its limit is what it always was.
+        "cbz" to LOCAL_IMPORT_MAX_BYTES,
     ),
-    randomAccessExtensions = setOf(LOCAL_EPUB_EXTENSION),
+    // A TXT is read in chunks, as an EPUB is: its picked source is hashed and decoded from the file
+    // (docs/architecture/0011 S1, S2). Up to 64 MiB it imports the way it always did; a larger one is
+    // decoded through a window into a scratch file (S2) and refused until it can be split (S3, S4).
+    randomAccessExtensions = setOf(LOCAL_EPUB_EXTENSION, LOCAL_TEXT_EXTENSION, LOCAL_ZIP_EXTENSION, "cbz"),
 )
 
 /**
@@ -768,7 +880,7 @@ public val LOCAL_IMPORTED_DOCUMENT_LIMITS: ImportedDocumentLimits = ImportedDocu
  * with its bodies staged (an EPUB's blobs have fixed ids, and their receipts would refuse the next
  * import of the file): it is abandoned here instead, and the cancellation goes on.
  */
-private suspend fun preparedOffCaller(
+internal suspend fun preparedOffCaller(
     dispatcher: CoroutineDispatcher,
     prepare: suspend () -> PreparedTypedImport,
 ): PreparedTypedImport {

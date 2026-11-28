@@ -43,6 +43,7 @@ import androidx.compose.material.icons.outlined.FilterList
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.SelectAll
@@ -72,6 +73,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -125,6 +127,23 @@ public fun MangaDetailScreen(
     translationStatus: String? = null,
     /** Chapters with a stored translation, marked in the list. */
     translatedChapterIds: Set<Long> = emptySet(),
+    /** Cuts a local TXT into other chapters (docs/architecture/0009 section 3.6); null where the title is not one. */
+    onResplit: (() -> Unit)? = null,
+    /** Reads an EPUB as rich text (docs/architecture/0010 section 3.11); null where the title is not an EPUB that can be. */
+    onConvertToText: (() -> Unit)? = null,
+    /** Upgrades the plain text an earlier version made of an EPUB to rich text (section 3.10); null for any other title. */
+    onUpgradeToRich: (() -> Unit)? = null,
+    /** Goes back from a rich text to the EPUB's layout (section 3.11); null for any other title. */
+    onRevertToEpub: (() -> Unit)? = null,
+    /** The chapters are being prepared for [onResplit] (the preview is not there yet): its menu item shows progress and does not repeat. */
+    resplitBusy: Boolean = false,
+    /**
+     * Why a large EPUB cannot be read as rich text, known without reading it (docs/architecture/0011 stage S8): the menu then shows the entry
+     * disabled, with this under it, rather than offering what would be refused. Null when [onConvertToText] decides.
+     */
+    convertToTextBlockedReason: String? = null,
+    /** The text of this book is not on the device (a backup left it out): a notice says to import its original file again. */
+    needsReimport: Boolean = false,
 ) {
     val strings = LocalShinsouStrings.current
     val excludedScanlators = manga.excludedScanlators
@@ -247,6 +266,13 @@ public fun MangaDetailScreen(
                 onRefresh = onRefresh,
                 onShare = onShare,
                 onShareWithUser = onShareWithUser,
+                onResplit = onResplit,
+                onConvertToText = onConvertToText,
+                onUpgradeToRich = onUpgradeToRich,
+                onRevertToEpub = onRevertToEpub,
+                resplitBusy = resplitBusy,
+                convertToTextBlockedReason = convertToTextBlockedReason,
+                needsReimport = needsReimport,
                 reviewsEntry = reviewsEntry,
                 onOpenWeb = onOpenWeb,
                 onOpenTracking = onOpenTracking,
@@ -278,6 +304,13 @@ public fun MangaDetailScreen(
                     onRefresh = onRefresh,
                     onShare = onShare,
                     onShareWithUser = onShareWithUser,
+                    onResplit = onResplit,
+                    onConvertToText = onConvertToText,
+                    onUpgradeToRich = onUpgradeToRich,
+                    onRevertToEpub = onRevertToEpub,
+                    resplitBusy = resplitBusy,
+                    convertToTextBlockedReason = convertToTextBlockedReason,
+                    needsReimport = needsReimport,
                     reviewsEntry = reviewsEntry,
                     onOpenWeb = onOpenWeb,
                     onOpenTracking = onOpenTracking,
@@ -310,6 +343,13 @@ private fun MangaInfoPane(
     onRefresh: () -> Unit,
     onShare: () -> Unit,
     onShareWithUser: (() -> Unit)? = null,
+    onResplit: (() -> Unit)? = null,
+    onConvertToText: (() -> Unit)? = null,
+    onUpgradeToRich: (() -> Unit)? = null,
+    onRevertToEpub: (() -> Unit)? = null,
+    resplitBusy: Boolean = false,
+    convertToTextBlockedReason: String? = null,
+    needsReimport: Boolean = false,
     reviewsEntry: (@Composable () -> Unit)? = null,
     onOpenWeb: () -> Unit,
     onOpenTracking: () -> Unit,
@@ -351,6 +391,58 @@ private fun MangaInfoPane(
             IconButton(onClick = onShare) { Icon(Icons.Outlined.Share, strings.share) }
             if (onShareWithUser != null) {
                 IconButton(onClick = onShareWithUser) { Icon(Icons.Outlined.Send, strings.text(StringKey.SHARE_WITH_A_USER)) }
+            }
+            if (listOf(onResplit, onConvertToText, onUpgradeToRich, onRevertToEpub, convertToTextBlockedReason).any { it != null }) {
+                var menuVisible by remember { mutableStateOf(false) }
+                Box {
+                    IconButton(onClick = { menuVisible = true }, modifier = Modifier.testTag("detail-more")) {
+                        Icon(Icons.Outlined.MoreVert, strings.text(StringKey.MORE))
+                    }
+                    DropdownMenu(menuVisible, onDismissRequest = { menuVisible = false }) {
+                        if (onResplit != null) {
+                            ResplitMenuItem(StringKey.RESPLIT_CHAPTERS, resplitBusy, "detail-resplit") {
+                                menuVisible = false
+                                onResplit()
+                            }
+                        }
+                        if (onConvertToText != null) {
+                            ResplitMenuItem(StringKey.READ_AS_TEXT, resplitBusy, "detail-read-as-text") {
+                                menuVisible = false
+                                onConvertToText()
+                            }
+                        }
+                        if (onConvertToText == null && convertToTextBlockedReason != null) {
+                            // Not offered, and not hidden: the entry is there to say why it cannot be used.
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(strings.text(StringKey.EPUB_READ_AS_TEXT_UNAVAILABLE))
+                                        Text(
+                                            convertToTextBlockedReason,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                },
+                                enabled = false,
+                                onClick = {},
+                                modifier = Modifier.testTag("detail-read-as-text-unavailable"),
+                            )
+                        }
+                        if (onUpgradeToRich != null) {
+                            ResplitMenuItem(StringKey.UPGRADE_TO_RICH_TEXT, resplitBusy, "detail-upgrade-to-rich") {
+                                menuVisible = false
+                                onUpgradeToRich()
+                            }
+                        }
+                        if (onRevertToEpub != null) {
+                            ResplitMenuItem(StringKey.REVERT_TO_EPUB_LAYOUT, resplitBusy, "detail-revert-to-epub") {
+                                menuVisible = false
+                                onRevertToEpub()
+                            }
+                        }
+                    }
+                }
             }
         }
         CoverImage(
@@ -416,6 +508,21 @@ private fun MangaInfoPane(
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+        if (needsReimport) {
+            Spacer(Modifier.height(12.dp))
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier.fillMaxWidth().testTag("detail-needs-reimport"),
+            ) {
+                Text(
+                    strings.text(StringKey.BOOK_NEEDS_REIMPORT),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(12.dp),
                 )
             }
         }
@@ -880,7 +987,7 @@ private fun formatChapterNumber(number: Double): String =
 
 private fun Set<Long>.toggle(id: Long): Set<Long> = if (id in this) this - id else this + id
 
-private enum class ChapterSortOption(val label: StringKey, val flag: Long) {
+internal enum class ChapterSortOption(val label: StringKey, val flag: Long) {
     Source(StringKey.SOURCE_ORDER, Manga.CHAPTER_SORTING_SOURCE),
     Number(StringKey.CHAPTER_NUMBER, Manga.CHAPTER_SORTING_NUMBER),
     UploadDate(StringKey.UPLOAD_DATE, Manga.CHAPTER_SORTING_UPLOAD_DATE),
@@ -938,3 +1045,20 @@ private fun ChapterFilterState.bookmarkBits(): Long = when (this) {
 }
 
 private fun Long.withBits(mask: Long, value: Long): Long = (this and mask.inv()) or (value and mask)
+
+/** A menu entry that starts a long conversion of the title: it shows progress and does not repeat while [busy]. */
+@Composable
+private fun ResplitMenuItem(label: StringKey, busy: Boolean, tag: String, onClick: () -> Unit) {
+    val strings = LocalShinsouStrings.current
+    DropdownMenuItem(
+        text = { Text(strings.text(label)) },
+        enabled = !busy,
+        trailingIcon = if (busy) {
+            { CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) }
+        } else {
+            null
+        },
+        onClick = onClick,
+        modifier = Modifier.testTag(tag),
+    )
+}

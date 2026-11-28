@@ -27,6 +27,8 @@ import platform.Foundation.NSURL
 import platform.Foundation.NSURLRequest
 import platform.Foundation.create
 import platform.Foundation.timeIntervalSince1970
+import platform.UIKit.UIGestureRecognizer
+import platform.UIKit.UIGestureRecognizerDelegateProtocol
 import platform.UIKit.UIScrollView
 import platform.UIKit.UIScrollViewDelegateProtocol
 import platform.UIKit.UITapGestureRecognizer
@@ -170,6 +172,9 @@ private fun createEpubTapGestureRecognizer(tapHandler: IosEpubTapHandler): UITap
         action = NSSelectorFromString("handleTap:"),
     ).apply {
         cancelsTouchesInView = false
+        // Without a delegate UIKit lets only one recognizer win a touch sequence, and WebKit's own
+        // (text, link and double-tap) recognizers on the content view could beat this one.
+        delegate = tapHandler
     }
 
 /** Builds the navigation delegate that admits publication navigations and rolls back failed loads. */
@@ -288,7 +293,7 @@ private class IosEpubBrowserState(
         compilingContentRules = true
         store.compileContentRuleListForIdentifier(
             identifier = CONTENT_RULE_IDENTIFIER,
-            encodedContentRuleList = EXTERNAL_NETWORK_BLOCK_RULES,
+            encodedContentRuleList = EPUB_EXTERNAL_NETWORK_BLOCK_RULES,
         ) { rules, error ->
             compilingContentRules = false
             if (rules == null || error != null) {
@@ -445,16 +450,28 @@ private class IosEpubScrollDelegate(
     }
 
     fun handleTap(horizontalFraction: Double, verticalFraction: Double) {
-        if (closed || !documentReady || !canSampleViewport()) return
-        evaluateAction(
-            sampledRequest = request,
-            script = epubBrowserTapScript(
-                request = request,
+        if (closed) return
+        if (!documentReady || !canSampleViewport()) {
+            // The page cannot be asked (loading, reconfiguring): the middle zone still toggles the chrome.
+            epubBrowserFallbackTapAction(horizontalFraction)?.let(onReaderTap)
+            return
+        }
+        val sampledRequest = request
+        webView.evaluateJavaScript(
+            epubBrowserTapScript(
+                request = sampledRequest,
                 configuration = configuration,
                 horizontalFraction = horizontalFraction,
                 verticalFraction = verticalFraction,
             ),
-        )
+        ) { value, error ->
+            if (closed) return@evaluateJavaScript
+            val stillCurrent = documentReady && canSampleViewport() && request === sampledRequest
+            val result = if (error == null && stillCurrent) (value as? String)?.let(::decodeEpubBrowserActionResult) else null
+            // A failed, stale or unreadable answer must not lose the tap.
+            val action = if (result != null) result.boundaryAction() else epubBrowserFallbackTapAction(horizontalFraction)
+            action?.let(onReaderTap)
+        }
     }
 
     override fun scrollViewDidScroll(scrollView: UIScrollView) {
@@ -661,7 +678,7 @@ private class IosEpubScrollDelegate(
 private class IosEpubTapHandler(
     webView: WKWebView,
     onTap: (horizontalFraction: Double, verticalFraction: Double) -> Unit,
-) : NSObject() {
+) : NSObject(), UIGestureRecognizerDelegateProtocol {
     private var webView: WKWebView? = webView
     private var onTap: ((Double, Double) -> Unit)? = onTap
 
@@ -676,6 +693,12 @@ private class IosEpubTapHandler(
             (location.second / bounds.second).coerceIn(0.0, 1.0),
         )
     }
+
+    /** The tap observes alongside WebKit's own recognizers instead of competing with them. */
+    override fun gestureRecognizer(
+        gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWithGestureRecognizer: UIGestureRecognizer,
+    ): Boolean = true
 
     fun close() {
         onTap = null
@@ -889,10 +912,7 @@ private fun ByteArray.toNSData(): NSData {
     }
 }
 
-private const val CONTENT_RULE_IDENTIFIER: String = "dev.aluo.shinsoux.epub.external-network-v2"
-private const val EXTERNAL_NETWORK_BLOCK_RULES: String =
-    "[{\"trigger\":{\"url-filter\":\"^(https?|wss?|ftps?|file|filesystem|blob):.*\"," +
-        "\"url-filter-is-case-sensitive\":false},\"action\":{\"type\":\"block\"}}]"
+private const val CONTENT_RULE_IDENTIFIER: String = "dev.aluo.shinsoux.epub.external-network-v3"
 private const val VIEWPORT_EVALUATION_INTERVAL_MILLIS: Long = 80L
 private const val NAVIGATION_CANCELLED_ERROR_CODE: Long = -999L
 private const val MAX_TRACKED_NAVIGATIONS: Int = 32
