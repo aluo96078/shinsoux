@@ -1,6 +1,5 @@
 package dev.shinsou.kmp.sync.v3
 
-import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.domain.model.Acquisition
@@ -96,6 +95,7 @@ internal class TestDevice(
     initial: AppSnapshot = AppSnapshot(),
     pushDebounceMillis: Long = 3_600_000L,
     automaticIntervalMillis: Long = 0L,
+    repositorySyncable: suspend (String) -> Boolean = { true },
 ) {
     constructor(
         server: FakeSyncServer,
@@ -104,7 +104,8 @@ internal class TestDevice(
         legacy: Map<Long, SourceKey> = emptyMap(),
         initial: AppSnapshot = AppSnapshot(),
         pushDebounceMillis: Long = 3_600_000L,
-    ) : this(server.baseUrl, name, server.client(), fixtures, legacy, initial, pushDebounceMillis)
+        repositorySyncable: suspend (String) -> Boolean = { true },
+    ) : this(server.baseUrl, name, server.client(), fixtures, legacy, initial, pushDebounceMillis, repositorySyncable = repositorySyncable)
 
     /** Runs every time the service reads the clock; lets a test interleave work mid-cycle. */
     @Volatile var onClockRead: (() -> Unit)? = null
@@ -119,7 +120,7 @@ internal class TestDevice(
     @Volatile var sourceInstalled: Boolean = true
 
     private val file = Files.createTempFile("sync-v3-$name", ".db").toFile().also { it.deleteOnExit() }
-    val driver = JdbcSqliteDriver("jdbc:sqlite:${file.absolutePath}")
+    val driver = TestFileSqliteDriver("jdbc:sqlite:${file.absolutePath}")
     val repository = ShinsouRepository(initial)
     val keyValues = InMemoryKeyValues()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -147,6 +148,7 @@ internal class TestDevice(
         autoSyncAfterSignIn = false,
         automaticIntervalMillis = automaticIntervalMillis,
         sourceInfo = { sources },
+        repositorySyncable = repositorySyncable,
     )
 
     suspend fun signIn(register: Boolean = false, user: String = "alice", password: String = "password-123") {

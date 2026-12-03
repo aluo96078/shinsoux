@@ -253,19 +253,19 @@ internal class SyncV3Store(private val driver: SqlDriver) {
         nowMillis: Long,
         retryAfterMillis: (String) -> Long?,
         excluded: Set<String> = emptySet(),
+        skipped: Pair<String, Set<String>>? = null,
     ): List<StoredRecord> {
         val out = ArrayList<StoredRecord>()
-        namedQuery(
-            RECORD_SELECT + " WHERE has_dirty = 1 AND reject_reason IS NULL${notIn(excluded)} ORDER BY kind, key LIMIT ?",
-            "sync3_record",
-            1,
-            { bindLong(0, limit.toLong()) },
-        ) { it.readRecordHead() }.forEach { out += it.withFields(loadFields(it.kind, it.key)) }
+        // Paged past skipped records (by kind and key, with a fixed number of parameters), so a page
+        // of only skipped records does not end the push however many there are.
+        val skip = { head: Head -> skipped != null && head.kind == skipped.first && head.key in skipped.second }
+        collectUnparked(out, limit, excluded, skip)
         if (out.size >= limit) return out
         namedQuery(
             RECORD_SELECT + " WHERE has_dirty = 1 AND reject_reason IS NOT NULL${notIn(excluded)} ORDER BY kind, key",
             "sync3_record",
         ) { it.readRecordHead() }.forEach { head ->
+            if (skip(head)) return@forEach
             val wait = retryAfterMillis(head.rejectReason.orEmpty()) ?: return@forEach
             val rejectedAt = head.rejectedAt ?: 0L
             // A rejection time in the future was written while the device's time was set ahead;
@@ -276,6 +276,39 @@ internal class SyncV3Store(private val driver: SqlDriver) {
         }
         return out
     }
+
+    /** Adds unparked records with edits to [out], up to [limit], paging past those [skip] leaves out. */
+    private fun collectUnparked(out: MutableList<StoredRecord>, limit: Int, excluded: Set<String>, skip: (Head) -> Boolean) {
+        var after: Head? = null
+        while (out.size < limit) {
+            val page = pushableAfter(after, limit, excluded)
+            page.filterNot(skip).take(limit - out.size).forEach { out += it.withFields(loadFields(it.kind, it.key)) }
+            if (page.size < limit) break
+            after = page.last()
+        }
+    }
+
+    /** Heads of up to [limit] unparked records with edits, in (kind, key) order after [after]. */
+    private fun pushableAfter(after: Head?, limit: Int, excluded: Set<String>): List<Head> = namedQuery(
+        RECORD_SELECT + " WHERE has_dirty = 1 AND reject_reason IS NULL${notIn(excluded)}" +
+            " AND (kind > ? OR (kind = ? AND key > ?)) ORDER BY kind, key LIMIT ?",
+        "sync3_record",
+        4,
+        {
+            bindString(0, after?.kind.orEmpty())
+            bindString(1, after?.kind.orEmpty())
+            bindString(2, after?.key.orEmpty())
+            bindLong(3, limit.toLong())
+        },
+    ) { it.readRecordHead() }
+
+    /** The records of [kind] that hold unpushed edits, parked or not. */
+    fun dirtyRecordsOf(kind: String): List<StoredRecord> = namedQuery(
+        RECORD_SELECT + " WHERE has_dirty = 1 AND kind = ? ORDER BY key",
+        "sync3_record",
+        1,
+        { bindString(0, kind) },
+    ) { it.readRecordHead() }.map { it.withFields(loadFields(it.kind, it.key)) }
 
     /** The records of [kind] that hold unpushed edits and were parked after the server refused them with [reason]. */
     fun rejectedRecords(kind: String, reason: String): List<StoredRecord> = namedQuery(

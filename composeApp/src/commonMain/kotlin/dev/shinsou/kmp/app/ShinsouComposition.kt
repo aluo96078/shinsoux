@@ -244,6 +244,7 @@ public class ShinsouComposition(
             resolveLegacySource = { id -> plugins.exactSourceKeyForLegacyId(id) },
             resolveCreatableSource = { packageId, sourceId -> plugins.creatableSourceKey(packageId, sourceId) },
             sourceInfo = { plugins.describeSources(SyncSourceInfo.WHOLE_PACKAGE, ::SyncSourceInfo) },
+            repositorySyncable = plugins::isRepositorySyncable,
         )
     }
     /** Staged ShuYue migration. */

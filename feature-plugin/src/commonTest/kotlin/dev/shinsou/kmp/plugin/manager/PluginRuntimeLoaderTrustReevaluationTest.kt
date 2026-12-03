@@ -164,15 +164,53 @@ class PluginRuntimeLoaderTrustReevaluationTest {
         host.revocations.applyRevocations(REPOSITORY.baseUrl, signedRevocations(key, REPOSITORY.baseUrl, publisher, expiresAt = 10_000))
         val security = host.security { PluginHttpResponse(404, ByteArray(0)) }
         var reloads = 0
+        // The production callback: the real manager reload (counted, not replaced).
+        val reevaluate: suspend () -> Unit = {
+            reloads++
+            host.manager.loadInstalled()
+        }
         // The sync cannot even read where it starts from: no proof that nothing changed.
         host.keyValues.failReadsStartingWith = REVOCATIONS_PREFIX
         assertFailsWith<IllegalStateException> {
-            security.syncPublisherDocuments(REPOSITORY.baseUrl, documentTimeoutMillis = 1_000L) { reloads++ }
+            security.syncPublisherDocuments(REPOSITORY.baseUrl, documentTimeoutMillis = 1_000L, onChanged = reevaluate)
         }
         assertEquals(1, reloads, "the failed opening read ends like any other unknown outcome")
         host.keyValues.failReadsStartingWith = null
-        assertEquals(false, security.syncPublisherDocuments(REPOSITORY.baseUrl, documentTimeoutMillis = 1_000L) { reloads++ })
+        // Nothing is installed, so the real reload had no tier to leave undecided: it settled the debt.
+        assertEquals(false, security.syncPublisherDocuments(REPOSITORY.baseUrl, documentTimeoutMillis = 1_000L, onChanged = reevaluate))
         assertEquals(1, reloads)
+    }
+
+    @Test
+    fun anOpeningReadThatFailsKeepsAnInstalledPackageDownUntilARealReloadCanDecideItsTier() = runTest {
+        val host = Host()
+        val key = SodiumPrimitives.generateEd25519KeyPair().also { keys += it }
+        val publisher = host.publishers.trustRepository(REPOSITORY.baseUrl, publisherRoot(key)).publisherId
+        host.revocations.applyRevocations(REPOSITORY.baseUrl, signedRevocations(key, REPOSITORY.baseUrl, publisher, expiresAt = 10_000))
+        host.manager.install(REPOSITORY, entry())
+        host.manager.approveCurrentEventGrantReview(host.packages.list().single().manifest.id, emptySet())
+        assertNotNull(host.manager.source(host.sourceId()))
+        val security = host.security { PluginHttpResponse(404, ByteArray(0)) }
+        var reloads = 0
+        val reevaluate: suspend () -> Unit = {
+            reloads++
+            host.manager.loadInstalled()
+        }
+
+        host.keyValues.failReadsStartingWith = REVOCATIONS_PREFIX
+        assertFailsWith<IllegalStateException> {
+            security.syncPublisherDocuments(REPOSITORY.baseUrl, documentTimeoutMillis = 1_000L, onChanged = reevaluate)
+        }
+        assertEquals(1, reloads, "the failed opening read still ran the re-evaluation")
+        assertNull(host.manager.source(host.sourceId()), "the real reload could not decide the tier: fail closed")
+
+        // The reload left the tier undecided, so the re-evaluation is still owed once storage recovers.
+        host.keyValues.failReadsStartingWith = null
+        assertTrue(security.syncPublisherDocuments(REPOSITORY.baseUrl, documentTimeoutMillis = 1_000L, onChanged = reevaluate))
+        assertEquals(2, reloads)
+        assertNotNull(host.manager.source(host.sourceId()), "the package runs again once its tier can be decided")
+        assertEquals(false, security.syncPublisherDocuments(REPOSITORY.baseUrl, documentTimeoutMillis = 1_000L, onChanged = reevaluate))
+        assertEquals(2, reloads)
     }
 
     private fun entry() = PluginIndexEntry(

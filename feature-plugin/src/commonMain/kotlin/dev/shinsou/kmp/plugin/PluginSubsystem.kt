@@ -42,6 +42,7 @@ import kotlinx.coroutines.launch
 import kotlin.time.Clock
 import dev.shinsou.kmp.plugin.browse.PluginBrowseAdapter
 import dev.shinsou.kmp.plugin.browse.RepositoryPluginCoordinator
+import dev.shinsou.kmp.plugin.browse.syncableTrustKeyOf
 import dev.shinsou.kmp.plugin.browser.PluginBrowserSessionTransport
 import dev.shinsou.kmp.plugin.browser.createPlatformReviewedImageTransport
 import dev.shinsou.kmp.plugin.manager.PluginLifecycleObserver
@@ -358,6 +359,16 @@ public class PluginSubsystem private constructor(
     /** Network scope for the inline images of chapters [sourceKey] provided. */
     public suspend fun contentNetworkScope(sourceKey: SourceKey): ReaderRemoteImageFetcher? =
         pluginManager.contentNetworkScopeForSource(sourceKey)
+
+    /**
+     * Whether the account may carry the repository [baseUrl]: https, and pinned to a publisher
+     * (the user finished signing it). Local, developer-mode and unsigned repositories stay on
+     * this device. Takes only the publisher store's own short lock, never the trust-commit lock.
+     */
+    public suspend fun isRepositorySyncable(baseUrl: String): Boolean {
+        val key = syncableTrustKeyOf(baseUrl, repositoryClient) ?: return false
+        return publisherTrustStore.publisherForRepository(key) != null
+    }
 
     /** The exact source a legacy numeric source id stands for, for sync. */
     public suspend fun exactSourceKeyForLegacyId(sourceId: Long): SourceKey? =

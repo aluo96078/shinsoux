@@ -13,6 +13,7 @@ import dev.shinsou.kmp.domain.model.encodeExtensionLibraryPublicationUrl
 import dev.shinsou.kmp.domain.model.encodeTypedLocalPublicationUrl
 import dev.shinsou.kmp.domain.model.extensionPublicationKey
 import dev.shinsou.kmp.plugin.contracts.BrowseManga
+import dev.shinsou.kmp.plugin.contracts.ChapterListPage
 import dev.shinsou.kmp.plugin.contracts.FilterList
 import dev.shinsou.kmp.plugin.contracts.MangasPage
 import dev.shinsou.kmp.plugin.contracts.Page
@@ -24,11 +25,13 @@ import dev.shinsou.kmp.plugin.model.ExtensionRepository
 import dev.shinsou.kmp.plugin.model.PluginIndexEntry
 import dev.shinsou.kmp.plugin.model.PluginRuntimePermission
 import dev.shinsou.kmp.plugin.model.SourceIndexEntry
+import dev.shinsou.kmp.plugin.model.sourceKeyFor
 import dev.shinsou.kmp.plugin.network.PluginHttpResponse
 import dev.shinsou.kmp.plugin.network.PluginHttpTransport
 import dev.shinsou.kmp.plugin.network.PluginNetworkClient
 import dev.shinsou.kmp.plugin.repository.ExtensionRepositoryClient
 import dev.shinsou.kmp.plugin.repository.KeyValueExtensionRepositoryStore
+import dev.shinsou.kmp.files.KeyValueStore
 import dev.shinsou.kmp.plugin.runtime.ScriptPluginEnvironment
 import dev.shinsou.kmp.plugin.runtime.ScriptPluginRuntime
 import dev.shinsou.kmp.plugin.runtime.ScriptPluginRuntimeFactory
@@ -65,6 +68,8 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
+import kotlin.test.assertNotSame
 import kotlin.test.assertTrue
 
 /** The commit of a title migration: what may change between the network reads and the library write. */
@@ -130,12 +135,13 @@ class PluginMigrationCommitGuardTest {
         val mangaId: Long,
         val chapterIds: List<Long>,
         val client: HttpClient,
+        val kv: HookedKeyValueStore,
         /** The package is updated: the same source key now resolves to a new runtime. */
         val replaceTargetRuntime: () -> Unit,
     )
 
     private suspend fun v2Setup(): V2Setup {
-        val kv = InMemoryPluginKeyValueStore()
+        val kv = HookedKeyValueStore(InMemoryPluginKeyValueStore())
         val client = HttpClient(MockEngine { respond("[]") })
         val repositoryClient = ExtensionRepositoryClient(
             client,
@@ -190,7 +196,7 @@ class PluginMigrationCommitGuardTest {
             packageSecurity = null,
             defaultDispatcher = Dispatchers.Default,
         )
-        return V2Setup(adapter, repository, fixture, installed, row.id, chapters.map { it.id }, client) {
+        return V2Setup(adapter, repository, fixture, installed, row.id, chapters.map { it.id }, client, kv) {
             val replacement = V2Fixture(targetKey)
             hosts[0] = HostExtensionSourceV2(replacement.descriptor, replacement)
         }
@@ -303,6 +309,239 @@ class PluginMigrationCommitGuardTest {
         } finally { setup.client.close() }
     }
 
+    /**
+     * Runs [action] once, inside the commit's critical section (operationMutex), after the plan was
+     * built from its snapshot: the library write re-checks that the target is enabled, which is the
+     * last read of the stored enabled flag before the rebind.
+     */
+    private fun V2Setup.afterPlanBeforeCommit(action: suspend () -> Unit) {
+        var reads = 0
+        kv.beforeRead = { key ->
+            if (key.startsWith("source.v2.") && key.endsWith(".enabled") && ++reads == 2) {
+                kv.beforeRead = null
+                action()
+            }
+        }
+    }
+
+    @Test
+    fun v2ProgressWrittenAfterThePlanButBeforeTheCommitIsKept() = runTest {
+        val setup = v2Setup()
+        try {
+            var injected = false
+            setup.afterPlanBeforeCommit {
+                setup.repository.patchChapter(
+                    setup.chapterIds[0],
+                    ChapterPatch(read = true, bookmark = true, lastPageRead = 9),
+                )
+                injected = true
+            }
+            setup.adapter.migrateManga(setup.mangaId, v2Target())
+            assertTrue(injected, "the progress was written after the plan and before the commit")
+            val chapter = setup.repository.currentSnapshot.chapters.single { it.id == setup.chapterIds[0] }
+            assertTrue(chapter.url.startsWith("local://typed/"), "the chapter moved to the target identity")
+            assertEquals(9, chapter.lastPageRead)
+            assertTrue(chapter.read)
+            assertTrue(chapter.bookmark)
+        } finally { setup.client.close() }
+    }
+
+    @Test
+    fun v2TypedLocalDuplicateCreatedAfterThePlanButBeforeTheCommitRefusesTheRebind() = runTest {
+        val setup = v2Setup()
+        try {
+            var injected = false
+            setup.afterPlanBeforeCommit {
+                setup.repository.upsertManga(
+                    Manga(
+                        source = LOCAL_SOURCE_ID,
+                        url = encodeTypedLocalPublicationUrl(extensionPublicationKey(targetKey, "new-book")),
+                        title = "Typed duplicate",
+                        favorite = true,
+                    ),
+                )
+                injected = true
+            }
+            assertFailsWith<Exception> { setup.adapter.migrateManga(setup.mangaId, v2Target()) }
+            assertTrue(injected, "the duplicate appeared after the plan and before the commit")
+            val snapshot = setup.repository.currentSnapshot
+            assertEquals(
+                encodeExtensionLibraryPublicationUrl(oldKey, "old-book"),
+                snapshot.mangas.single { it.id == setup.mangaId }.url,
+                "the title keeps its source",
+            )
+            assertEquals(2, snapshot.mangas.size, "one row per title; nothing was added or merged")
+        } finally { setup.client.close() }
+    }
+
+    @Test
+    fun v2TargetUpdatedAfterThePlanButBeforeTheCommitWritesNothing() = runTest {
+        val setup = v2Setup()
+        try {
+            val before = setup.repository.currentSnapshot
+            var injected = false
+            setup.afterPlanBeforeCommit {
+                setup.replaceTargetRuntime()
+                injected = true
+            }
+            val error = assertFailsWith<IllegalStateException> { setup.adapter.migrateManga(setup.mangaId, v2Target()) }
+            assertTrue(injected)
+            assertTrue(error.message.orEmpty().contains("changed"), error.message)
+            assertEquals(before.mangas, setup.repository.currentSnapshot.mangas)
+            assertEquals(before.chapters, setup.repository.currentSnapshot.chapters)
+        } finally { setup.client.close() }
+    }
+
+    // ---- v2 through the production PluginManager -> LegacyMangaPackageRuntimeV2 path ----
+
+    private class FormalSetup(
+        val adapter: PluginBrowseAdapter,
+        val manager: PluginManager,
+        val repository: ShinsouRepository,
+        val first: LegacyRuntime,
+        val second: LegacyRuntime,
+        val mangaId: Long,
+        val chapterIds: List<Long>,
+        val target: BrowseManga,
+        val targetKey: SourceKey,
+        /** The package is updated: the very same source key now resolves to the second runtime. */
+        val updatePackage: suspend () -> Unit,
+    )
+
+    /**
+     * A legacy script package installed by the production [PluginManager]; the v2 gateway is the
+     * default one (`manager.extensionSourceV2`), so every lookup rebuilds a fresh
+     * LegacyMangaExtensionSourceV2 wrapper around the live runtime.
+     */
+    private suspend fun formalSetup(pages: List<List<SChapter>>): FormalSetup {
+        val first = LegacyRuntime().apply { this.pages = pages }
+        val second = LegacyRuntime().apply { this.pages = pages }
+        var current = first
+        val kv = InMemoryPluginKeyValueStore()
+        val storage = KeyValuePluginStorage(kv)
+        val trustStore = KeyValuePluginTrustStore(kv)
+        val repositoryClient = ExtensionRepositoryClient(
+            HttpClient(MockEngine) {
+                engine { addHandler { respond("fixture", headers = headersOf(HttpHeaders.ContentType, "text/javascript")) } }
+            },
+            repositoryTrustPolicy = RepositoryTrustPolicies.UNSIGNED_DEVELOPER_COMPATIBILITY,
+        )
+        val manager = PluginManager(
+            repositoryClient = repositoryClient,
+            packageStore = InMemoryPluginPackageStore(),
+            verifier = PluginVerifier(trustStore),
+            runtimeFactory = ScriptPluginRuntimeFactory { _, _, _ -> current },
+            environment = ScriptPluginEnvironment(
+                PluginNetworkClient(
+                    transport = PluginHttpTransport { PluginHttpResponse(200, ByteArray(0), emptyMap()) },
+                    storage = storage,
+                ),
+                storage,
+            ),
+            executionAdmissionMode = PluginExecutionAdmissionMode.UNSAFE_DEVELOPER_COMPATIBILITY,
+            executionTierGate = null,
+        )
+        suspend fun install(versionCode: Int) = manager.install(
+            ExtensionRepository("https://plugins.example", "Fixtures"),
+            PluginIndexEntry(
+                id = "en.fixture",
+                name = "Fixture",
+                version = "1.0.$versionCode",
+                versionCode = versionCode,
+                lang = "en",
+                scriptUrl = "fixture.js",
+                runtimePermissions = setOf(PluginRuntimePermission.EXECUTE_SCRIPT, PluginRuntimePermission.NETWORK),
+                sources = listOf(SourceIndexEntry("Fixture", "en", first.id, first.baseUrl)),
+            ),
+        )
+        install(1)
+        val sourceKey = sourceKeyFor("en.fixture", first.id)
+        val repository = ShinsouRepository()
+        val row = repository.upsertManga(
+            Manga(
+                source = LOCAL_SOURCE_ID,
+                url = encodeExtensionLibraryPublicationUrl(oldKey, "old-book"),
+                title = "Old title",
+                favorite = true,
+            ),
+        )
+        val chapters = repository.upsertChapters(
+            listOf(
+                Chapter(mangaId = row.id, url = "x/1", name = "Chapter 1", read = false, lastPageRead = 2),
+                Chapter(mangaId = row.id, url = "x/2", name = "Chapter 2"),
+            ),
+        )
+        val adapter = PluginBrowseAdapter(
+            manager = manager,
+            repositoryClient = repositoryClient,
+            repositoryStore = KeyValueExtensionRepositoryStore(kv),
+            pluginStorage = storage,
+            keyValueStore = kv,
+            trustStore = trustStore,
+            portableRepository = repository,
+            packageSecurity = null,
+            defaultDispatcher = Dispatchers.Default,
+        )
+        val target = BrowseManga(
+            sourceId = first.id,
+            url = "/t",
+            title = "T",
+            sourceKey = sourceKey,
+            remotePublicationId = "new-book",
+        )
+        return FormalSetup(
+            adapter, manager, repository, first, second, row.id, chapters.map { it.id }, target, sourceKey,
+        ) {
+            current = second
+            install(2)
+        }
+    }
+
+    private fun twoChapterPages() = listOf(
+        listOf(SChapter("/n/1", "Chapter 1", dateUpload = 1, chapterNumber = 1.0)),
+        listOf(SChapter("/n/2", "Chapter 2", dateUpload = 2, chapterNumber = 2.0)),
+    )
+
+    @Test
+    fun v2MultiPageMigrationThroughTheProductionRuntimeIsNotMistakenForAChange() = runTest {
+        val setup = formalSetup(twoChapterPages())
+        // Every lookup rebuilds the wrapper, yet they front one live runtime.
+        val a = assertNotNull(setup.manager.extensionSourceV2(setup.targetKey))
+        val b = assertNotNull(setup.manager.extensionSourceV2(setup.targetKey))
+        assertNotSame(a, b, "the production path rebuilds its wrapper on each lookup")
+        assertTrue(a.sameRuntimeAs(b))
+
+        setup.adapter.migrateManga(setup.mangaId, setup.target)
+
+        assertEquals(listOf(0, 1), setup.first.pageCalls, "both chapter pages were read from the one runtime")
+        val snapshot = setup.repository.currentSnapshot
+        assertEquals(
+            encodeExtensionLibraryPublicationUrl(setup.targetKey, "new-book"),
+            snapshot.mangas.single { it.id == setup.mangaId }.url,
+        )
+        val moved = snapshot.chapters.filter { it.mangaId == setup.mangaId }
+        assertEquals(2, moved.size, "chapters from both pages found their counterpart")
+        assertTrue(moved.all { it.url.startsWith("local://typed/") })
+        assertEquals(2, snapshot.chapters.single { it.id == setup.chapterIds[0] }.lastPageRead)
+    }
+
+    @Test
+    fun v2PackageUpdatedBetweenChapterPagesThroughTheProductionRuntimeWritesNothing() = runTest {
+        val setup = formalSetup(twoChapterPages())
+        val before = setup.repository.currentSnapshot
+        // The first page is read from the first runtime; the package is then updated, so the next
+        // lookup fronts a different runtime object behind a freshly built wrapper.
+        setup.first.afterChapterPage = { page -> if (page == 0) setup.updatePackage() }
+
+        val error = assertFailsWith<IllegalStateException> { setup.adapter.migrateManga(setup.mangaId, setup.target) }
+
+        assertTrue(error.message.orEmpty().contains("changed"), error.message)
+        assertEquals(listOf(0), setup.first.pageCalls)
+        assertTrue(setup.second.pageCalls.isEmpty(), "no page was mixed in from the updated runtime")
+        assertEquals(before.mangas, setup.repository.currentSnapshot.mangas)
+        assertEquals(before.chapters, setup.repository.currentSnapshot.chapters)
+    }
+
     // ---- legacy ----
 
     private class LegacyRuntime : ScriptPluginRuntime {
@@ -311,6 +550,17 @@ class PluginMigrationCommitGuardTest {
             SChapter("/n/1", "Chapter 1", dateUpload = 1, chapterNumber = 1.0),
             SChapter("/n/2", "Chapter 2", dateUpload = 2, chapterNumber = 2.0),
         )
+        /** When set, the source pages its own chapter list (one page per call). */
+        var pages: List<List<SChapter>>? = null
+        val pageCalls = mutableListOf<Int>()
+        var afterChapterPage: suspend (Int) -> Unit = {}
+        override suspend fun getChapterListPage(manga: SManga, page: Int): ChapterListPage? {
+            val all = pages ?: return null
+            pageCalls += page
+            val result = ChapterListPage(all[page], page + 1 < all.size)
+            afterChapterPage(page)
+            return result
+        }
         override val pluginId: String = "en.fixture"
         override val id: Long = 77
         override val name: String = "Fixture"
@@ -444,4 +694,15 @@ class PluginMigrationCommitGuardTest {
         assertEquals(setOf("/o/1", "/o/2"), chapters.mapTo(mutableSetOf()) { it.url })
         assertTrue(chapters.none { it.id in setup.chapterIds }, "new chapters take new ids, not the removed rows' ids")
     }
+}
+
+/** Reads can be observed (and acted on) before they are answered. */
+class HookedKeyValueStore(private val delegate: KeyValueStore) : KeyValueStore {
+    var beforeRead: (suspend (String) -> Unit)? = null
+    override suspend fun getString(key: String): String? {
+        beforeRead?.invoke(key)
+        return delegate.getString(key)
+    }
+    override suspend fun putString(key: String, value: String) = delegate.putString(key, value)
+    override suspend fun remove(key: String) = delegate.remove(key)
 }

@@ -43,6 +43,8 @@ internal class SyncOutgoing(
     private val snapshot: AppSnapshot,
     private val identity: SyncIdentityResolver,
     private val categoryKey: (Long) -> String?,
+    /** What this cycle decided about the repositories of the snapshot. */
+    val repositories: RepositorySyncability = RepositorySyncability(),
 ) {
     private val linksByManga: Map<Long, List<Long>> by lazy {
         val map = HashMap<Long, MutableList<Long>>()
@@ -139,12 +141,66 @@ internal const val PENDING_LOCAL_CONTENT_MISSING = "local_content_missing"
 internal const val PENDING_UNIT_UNKNOWN = "unit_unknown"
 private const val MAX_FINGERPRINT_CHARS = 128
 
-/** A repository URL another device may suggest: bounded, http(s), and free of whitespace or control characters. */
+/**
+ * A repository URL another device may suggest: bounded, http(s) (the scheme in any case, as URL
+ * schemes are), and free of whitespace or control characters.
+ */
 internal fun isPortableRepositoryUrl(url: String): Boolean =
     url.length <= MAX_REPOSITORY_URL_CHARS &&
-        (url.startsWith("https://") || url.startsWith("http://")) &&
+        (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)) &&
         url.substringAfter("://").isNotEmpty() &&
         url.none { it.isWhitespace() || it.isISOControl() }
+
+/**
+ * A repository URL the account may carry: [isPortableRepositoryUrl] and https. Plain http is a
+ * local development repository (or one a device cannot verify) and neither goes up nor is offered
+ * from the account.
+ */
+internal fun isSyncableRepositoryUrl(url: String): Boolean =
+    isPortableRepositoryUrl(url) && url.startsWith("https://", ignoreCase = true)
+
+/**
+ * What one cycle decided about the repositories of this device. A repository in neither set is
+ * undecided (the check failed, or it was added after the check ran): its edits wait for a cycle
+ * that decides, so a passing failure cannot drop a change for good.
+ */
+internal class RepositorySyncability(
+    /** https and pinned to a publisher: may go to the account. */
+    val syncable: Set<String> = emptySet(),
+    /** Decided to stay on this device: not https, or not pinned to a publisher. */
+    val excluded: Set<String> = emptySet(),
+    /**
+     * What a pull from the start in this cycle saw the account hold ([SyncPuller.seenKey]); null when
+     * none ran. A removal of a repository that may not go up is only sent for a record in it.
+     */
+    private val accountHolds: Set<String>? = null,
+) {
+    /**
+     * What this evaluation and a [later] one both allow: syncable only where both say so, excluded
+     * where either does. A pin released between the two holds the repository back.
+     */
+    fun narrowedBy(later: RepositorySyncability): RepositorySyncability =
+        RepositorySyncability(syncable intersect later.syncable, excluded + later.excluded, accountHolds)
+
+    /** This evaluation, with what a pull from the start in this cycle saw the account hold. */
+    fun confirming(seen: Set<String>?): RepositorySyncability = RepositorySyncability(syncable, excluded, seen)
+
+    /** Whether [url] is known to stay on this device; a URL that is not https always does. */
+    fun isExcluded(url: String): Boolean = url !in syncable && (url in excluded || !isSyncableRepositoryUrl(url))
+
+    /**
+     * Whether [record] must not go up this cycle: a repository record that is not syncable, unless
+     * all it carries out is a removal of a record a pull from the start in this cycle saw the account
+     * hold (a sequence alone may predate a purge that answered no 410). Fail-closed: an undecided
+     * repository (the check failed) is held back too, and goes once a cycle decides it may.
+     */
+    fun holdsBack(record: StoredRecord): Boolean {
+        if (record.kind != SyncKinds.REPOSITORY || record.key in syncable) return false
+        val held = accountHolds?.contains(SyncPuller.seenKey(record.kind, record.key)) == true
+        val removal = held && record.seq > 0L && record.state.deleted?.let { it.value && it.dirty } == true
+        return !removal || record.state.fields.values.any { it.dirty }
+    }
+}
 
 internal sealed interface ApplyOutcome {
     data object Applied : ApplyOutcome

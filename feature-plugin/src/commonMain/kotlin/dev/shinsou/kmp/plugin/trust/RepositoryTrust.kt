@@ -85,7 +85,8 @@ internal interface RepositoryTrustCommitGuard {
 
     /**
      * Called inside [withTrustCommitLock], after the decision was re-read, before a document of
-     * [normalizedBaseUrl] is committed: throws [TrustStateUnavailableException] while a trust change
+     * [normalizedBaseUrl] is committed, and before an artifact of it is checked or recorded against
+     * its downgrade watermark (with or without that lock held: it must not take it): throws [TrustStateUnavailableException] while a trust change
      * that may replace the decision's key is known but not yet applied (a journaled key rotation),
      * so nothing the old key signed is adopted meanwhile. A decision that cannot change has none.
      */
@@ -519,16 +520,21 @@ internal class KeyValueRepositorySecurityStateStore(
         writeVerified(key, DocumentWatermark(sequence, authenticatedPayloadSha256))
     }
 
-    /** Adds the document to its scope's listing (see [documentWatermarks]); a full listing stays as it is. */
+    /**
+     * Adds the document to its scope's listing (see [documentWatermarks]); a full listing — by count,
+     * or by the size [decodeListing] accepts back — stays as it is: a listing written past that size
+     * could never be read again, and every document of the scope would be refused from then on.
+     */
     private suspend fun listDocument(stateScope: String, type: RepositorySignedDocumentType, documentId: String) {
         val ref = RepositoryDocumentRef(type.wireValue, documentId)
         val listing = readListing(stateScope)
         if (ref in listing) return
-        if (listing.size >= MAX_LISTED_DOCUMENTS) {
+        val encoded = if (listing.size < MAX_LISTED_DOCUMENTS) json.encodeToString(listing + ref) else null
+        if (encoded == null || pluginUtf8ByteCountAtMost(encoded, MAX_LISTING_BYTES) == null) {
             Log.warn("Plugin") { "The repository watermark listing is full; a further watermark stays unlisted" }
             return
         }
-        keyValueStore.writeTrustStateVerified(listingKey(stateScope), json.encodeToString(listing + ref), STATE_LABEL)
+        keyValueStore.writeTrustStateVerified(listingKey(stateScope), encoded, STATE_LABEL)
     }
 
     /** The scope's listing; one that cannot be read or decoded is [TrustStateUnavailableException]. */

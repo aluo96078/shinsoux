@@ -76,12 +76,20 @@ internal class SyncPusher(
 
     // ---- push -------------------------------------------------------------------------------
 
-    suspend fun pushAll(): Int {
+    /**
+     * Sends every pushable record. Before each batch, [holdBackRepository] gives what decides about
+     * repository records with edits (asked again each time: a pin may be released between batches);
+     * those it holds back stay dirty for a later cycle.
+     */
+    suspend fun pushAll(holdBackRepository: suspend () -> (StoredRecord) -> Boolean = { { false } }): Int {
         var applied = 0
         val url = context.baseUrl
         reviveRecordsOverTheServerLimit()
         while (true) {
-            val batch = store.pushableRecords(MAX_PUSH_RECORDS, nowMillis(), ::retryAfterMillis, context.disabledKinds())
+            val holdBack = holdBackRepository()
+            val heldBack = store.dirtyRecordsOf(SyncKinds.REPOSITORY).filter(holdBack).mapTo(HashSet()) { it.key }
+            val skipped = heldBack.takeIf { it.isNotEmpty() }?.let { SyncKinds.REPOSITORY to it }
+            val batch = store.pushableRecords(MAX_PUSH_RECORDS, nowMillis(), ::retryAfterMillis, context.disabledKinds(), skipped)
             if (batch.isEmpty()) break
             val (request, sent) = buildPush(batch)
             if (sent.isEmpty()) break
@@ -147,6 +155,15 @@ internal class SyncPusher(
         // them) and are neither a failure to show nor a reason to stop pushing the other records.
         val stored = if (record.kind == SyncKinds.PACKAGE && reason == "invalid_record") REJECT_UNSUPPORTED_KIND else reason
         store.saveRecord(record.copy(rejectReason = stored, rejectedAt = nowMillis()))
+    }
+
+    /** Whether [record] would be pushed now: not parked, or parked and its waiting time is over. */
+    fun isDue(record: StoredRecord): Boolean {
+        val reason = record.rejectReason ?: return true
+        val wait = retryAfterMillis(reason)
+        val now = nowMillis()
+        val rejectedAt = record.rejectedAt ?: 0L
+        return wait != null && (rejectedAt > now || rejectedAt + wait <= now)
     }
 
     private fun retryAfterMillis(reason: String): Long? = when (reason) {

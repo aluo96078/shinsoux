@@ -67,7 +67,7 @@ internal class SyncStatePublisher(private val context: SyncV3Context) {
             emptyList()
         } else {
             store.liveRecords(SyncKinds.REPOSITORY).mapNotNull { record ->
-                if (!isPortableRepositoryUrl(record.key)) return@mapNotNull null
+                if (!isSyncableRepositoryUrl(record.key)) return@mapNotNull null
                 val name = (record.state.fields["name"]?.value as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 val fingerprint = (record.state.fields["trustedPublishers"]?.value as? JsonArray)
                     ?.firstOrNull()?.let { (it as? JsonPrimitive)?.contentOrNull }?.trim().orEmpty()

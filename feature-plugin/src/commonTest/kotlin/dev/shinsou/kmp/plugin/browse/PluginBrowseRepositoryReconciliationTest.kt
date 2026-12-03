@@ -353,6 +353,141 @@ class PluginBrowseRepositoryReconciliationTest {
     }
 
     @Test
+    fun removingARepositoryDoesNotLetItsStaleUpdateBadgeComeBackOnTheNextRebuild() = runTest {
+        val kv = InMemoryPluginKeyValueStore()
+        val store = KeyValueExtensionRepositoryStore(kv)
+        val packages = InMemoryPluginPackageStore()
+        val hash = "a".repeat(64)
+        packages.put(
+            dev.shinsou.kmp.plugin.model.StoredPlugin(
+                dev.shinsou.kmp.plugin.model.InstalledPluginMetadata(
+                    dev.shinsou.kmp.plugin.model.PluginManifest(
+                        id = "alive.pkg", name = "Alive", version = "0.9.0", versionCode = 0, lang = "all",
+                        script = "alive.pkg.js", signature = hash,
+                    ),
+                    "https://one.example", hash,
+                ),
+                "var source = {};".encodeToByteArray(),
+            ),
+        )
+        val harness = createHarness(
+            kv, store, ShinsouRepository(), packageStore = packages,
+            indexBody = { """[{"name":"Alive","pkg":"alive.pkg","apk":"alive.apk","lang":"all","code":1,"version":"1.0.0"}]""" },
+        )
+
+        try {
+            harness.adapter.addRepository("https://one.example")
+            assertTrue(harness.adapter.state.value.extensions.single { it.id == "alive.pkg" }.updateAvailable, "the fixture offers an update")
+
+            harness.adapter.removeRepository("https://one.example")
+            // A rebuild (no refresh: that would rebuild the repository descriptors) merges the
+            // installed descriptors with the ones the removal left in the shared map.
+            harness.adapter.setSourceEnabled(1L, true)
+            val extension = harness.adapter.state.value.extensions.single { it.id == "alive.pkg" }
+            assertTrue(extension.installed)
+            assertFalse(extension.updateAvailable, "the removed repository's update is not offered any more")
+        } finally {
+            harness.client.close()
+        }
+    }
+
+    @Test
+    fun anUpperCaseSchemeOnTheAccountIsTheRepositoryKeptOrDismissedHere() = runTest {
+        val kv = InMemoryPluginKeyValueStore()
+        val store = KeyValueExtensionRepositoryStore(kv)
+        val portable = ShinsouRepository()
+        val directory = FakeDirectory(
+            listOf(AccountRepository("HTTPS://one.example", "One"), AccountRepository("HTTPS://two.example", "Two")),
+        )
+        val harness = createHarness(kv, store, portable, accountRepositories = directory, suggestionScope = backgroundScope)
+
+        try {
+            runCurrent()
+            assertEquals(2, harness.adapter.state.value.repositorySuggestions.size)
+            harness.adapter.addRepository("https://one.example")
+            harness.adapter.refresh()
+            runCurrent()
+            assertEquals(listOf("HTTPS://two.example"), harness.adapter.state.value.repositorySuggestions.map { it.url }, "kept here: not suggested")
+            harness.adapter.removeRepository("https://one.example", fromAccount = false)
+            harness.adapter.dismissRepositorySuggestion("https://two.example")
+            harness.adapter.refresh()
+            runCurrent()
+            assertTrue(directory.forgotten.isEmpty(), "removed here only: ${directory.forgotten}")
+            assertTrue(harness.adapter.state.value.repositorySuggestions.isEmpty(), "neither comes back as a suggestion")
+        } finally {
+            harness.client.close()
+        }
+    }
+
+    @Test
+    fun removingARestoredSpellingDismissesAndForgetsItsTrustKeyToo() = runTest {
+        val kv = InMemoryPluginKeyValueStore()
+        val store = KeyValueExtensionRepositoryStore(kv)
+        val portable = ShinsouRepository()
+        val directory = FakeDirectory(listOf(AccountRepository("https://one.example", "One")))
+        val harness = createHarness(kv, store, portable, accountRepositories = directory, suggestionScope = backgroundScope)
+
+        try {
+            runCurrent()
+            assertEquals(1, harness.adapter.state.value.repositorySuggestions.size)
+            harness.adapter.addRepository("https://one.example")
+            harness.adapter.removeRepository("HTTPS://one.example/", fromAccount = true)
+            harness.adapter.refresh()
+            runCurrent()
+            assertTrue("https://one.example" in directory.forgotten, "the account's (lower-case) key is forgotten: ${directory.forgotten}")
+            assertTrue(harness.adapter.state.value.repositorySuggestions.isEmpty(), "it does not come back as a suggestion")
+        } finally {
+            harness.client.close()
+        }
+    }
+
+    @Test
+    fun removingFromTheAccountForgetsTheSpellingTheAccountHoldsToo() = runTest {
+        val kv = InMemoryPluginKeyValueStore()
+        val store = KeyValueExtensionRepositoryStore(kv)
+        val portable = ShinsouRepository()
+        val directory = FakeDirectory(
+            listOf(
+                AccountRepository("https://one.example/index.json", "One"),
+                AccountRepository("https://one.example/", "One"),
+                AccountRepository("https://other.example", "Other"),
+            ),
+        )
+        val harness = createHarness(kv, store, portable, accountRepositories = directory)
+
+        try {
+            harness.adapter.addRepository("https://one.example")
+            harness.adapter.removeRepository("https://one.example", fromAccount = true)
+            assertTrue("https://one.example/index.json" in directory.forgotten, "as written on the account: ${directory.forgotten}")
+            assertTrue("https://one.example/" in directory.forgotten, "with its trailing slash: ${directory.forgotten}")
+            assertTrue("https://one.example" in directory.forgotten, "normalized: ${directory.forgotten}")
+            assertFalse(directory.forgotten.any { it.contains("other.example") }, "another repository is left alone")
+        } finally {
+            harness.client.close()
+        }
+    }
+
+    @Test
+    fun removingFromTheAccountForgetsTheLocalSpellingsTheListingDoesNotShow() = runTest {
+        val kv = InMemoryPluginKeyValueStore()
+        val store = KeyValueExtensionRepositoryStore(kv)
+        store.put(ExtensionRepository("https://one.example/", "One"))
+        // The account listing leaves out spellings an earlier version uploaded (an upper-case
+        // scheme, "…/index.json"): the removal still tombstones them by their local spellings.
+        val directory = FakeDirectory(emptyList())
+        val harness = createHarness(kv, store, ShinsouRepository(), accountRepositories = directory)
+
+        try {
+            harness.adapter.removeRepository("HTTPS://one.example/index.json", fromAccount = true)
+            assertTrue("HTTPS://one.example/index.json" in directory.forgotten, "as removed: ${directory.forgotten}")
+            assertTrue("https://one.example/" in directory.forgotten, "as stored: ${directory.forgotten}")
+            assertTrue("https://one.example" in directory.forgotten, "normalized: ${directory.forgotten}")
+        } finally {
+            harness.client.close()
+        }
+    }
+
+    @Test
     fun oneFailingRepositoryDoesNotHideTheOthersAndShowsItsOwnError() = runTest {
         val kv = InMemoryPluginKeyValueStore()
         val store = KeyValueExtensionRepositoryStore(kv)

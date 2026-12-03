@@ -53,7 +53,7 @@ internal class SyncPuller(
         }
     }
 
-    private fun seenKey(kind: String, key: String) = "$kind\u0000$key"
+
 
     /** Merges server states into the sync tables; projection onto the library happens later. */
     fun ingest(records: List<WireRecord>, cursorAfter: Long?) {
@@ -111,8 +111,11 @@ internal class SyncPuller(
         return false
     }
 
-    /** 410: pull everything again and drop local records the server no longer has. */
-    suspend fun resync() {
+    /**
+     * 410: pull everything again and drop local records the server no longer has. Returns what the
+     * pull from the start saw (see [seenKey]).
+     */
+    suspend fun resync(): Set<String> {
         store.setMeta(META_RESYNC, "1")
         val seen = HashSet<String>()
         pullAll(fromZero = true, seen = seen)
@@ -121,22 +124,38 @@ internal class SyncPuller(
         // A kind that is off keeps its stored records as they are (they are not applied here).
         for (kind in APPLY_ORDER.filter { it in enabled }) {
             for (key in store.recordKeys(kind).filterNot { seenKey(kind, it) in seen }) {
-                // One edited since the last sync is left alone: it is pushed again.
-                val record = store.loadRecord(kind, key)?.takeUnless { it.state.hasDirty() } ?: continue
-                val tick = clocks.nextClock()
-                store.saveRecord(
-                    record.copy(
-                        state = LwwMerge.LocalState(emptyMap(), LwwMerge.LocalDeleted(true, tick, dirty = false), tick),
-                        unapplied = true,
-                        pendingReason = null,
-                    ),
-                )
-                pruned += kind to key
+                // A removal the server never held (SyncPromoter.rememberRemoval) has nothing to prune.
+                val record = store.loadRecord(kind, key)?.takeUnless { it.seq == 0L && !it.state.isLive && !it.state.hasDirty() } ?: continue
+                if (record.state.hasDirty()) {
+                    // One edited since the last sync is left alone: it is pushed again. The server
+                    // no longer holds it, so it loses its sequence: a removal of a repository that may
+                    // not go up is then dropped instead of sending its URL back (see
+                    // SyncPromoter.withholdExcludedRepositories). It goes up whole (see [unheld]).
+                    if (record.seq != 0L) store.saveRecord(unheld(record))
+                } else {
+                    val tick = clocks.nextClock()
+                    store.saveRecord(
+                        record.copy(
+                            state = LwwMerge.LocalState(emptyMap(), LwwMerge.LocalDeleted(true, tick, dirty = false), tick),
+                            unapplied = true,
+                            pendingReason = null,
+                        ),
+                    )
+                    pruned += kind to key
+                }
             }
+        }
+        // A kind that is off keeps its records, but not their sequences: the server no longer holds
+        // them, and a removal of one must not go up as if it did (see withholdExcludedRepositories).
+        for (kind in APPLY_ORDER.filterNot { it in enabled }) {
+            store.recordKeys(kind).filterNot { seenKey(kind, it) in seen }
+                .mapNotNull { store.loadRecord(kind, it)?.takeIf { record -> record.seq != 0L } }
+                .forEach { store.saveRecord(if (it.state.hasDirty()) unheld(it) else it.copy(seq = 0L)) }
         }
         applyUnapplied()
         pruned.forEach { (kind, key) -> store.deleteRecord(kind, key) }
         store.setMeta(META_RESYNC, null)
+        return seen
     }
 
     // ---- apply ------------------------------------------------------------------------------
@@ -226,4 +245,27 @@ internal class SyncPuller(
         runCatchingCancellable { resolveCreatableSource(work.packageId, work.sourceId) }
             .onFailure { Log.warn("Sync", it) { "Resolving an installed source for a synced work failed" } }
             .getOrNull()
+
+    internal companion object {
+        /** How [pullAll] notes a record it returned in its `seen` set. */
+        fun seenKey(kind: String, key: String): String = "$kind\u0000$key"
+
+        /**
+         * [record], which has edits to send, once the server no longer holds it: without its sequence,
+         * and, when live, with every field and its live mark to send again at the clocks they have.
+         * Otherwise only the edited fields would go up and the account would hold a record without
+         * the rest of them.
+         */
+        fun unheld(record: StoredRecord): StoredRecord {
+            val state = record.state
+            if (!state.isLive) return record.copy(seq = 0L)
+            return record.copy(
+                seq = 0L,
+                state = state.copy(
+                    fields = state.fields.mapValues { (_, field) -> field.copy(dirty = true) },
+                    deleted = state.deleted?.copy(dirty = true),
+                ),
+            )
+        }
+    }
 }

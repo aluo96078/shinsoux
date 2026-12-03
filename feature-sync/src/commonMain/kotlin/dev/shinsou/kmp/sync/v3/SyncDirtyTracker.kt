@@ -26,7 +26,7 @@ import kotlinx.serialization.json.JsonPrimitive
  * automatic cycle.
  */
 internal class SyncDirtyTracker(
-    context: SyncV3Context,
+    private val context: SyncV3Context,
     private val clocks: SyncClockKeeper,
     private val signalDirty: () -> Unit,
 ) {
@@ -78,6 +78,46 @@ internal class SyncDirtyTracker(
         if (entries.isEmpty()) return@marking
         store.mark(entries)
         clocks.persistClock()
+    }
+
+    /**
+     * A repository that became syncable after it was added (its publisher got pinned later) was
+     * dropped from the dirty marks while it was not. Marked live now if the account has never held
+     * a record for it; a tombstoned or live record is left alone, so a repository forgotten from the
+     * account is not revived by this sweep. Field by field: a field already marked (pinning the
+     * publisher marks the fingerprint) keeps its own mark, and the others are added, so the record
+     * does not go up without its URL or name. A pending removal from the account is left alone.
+     */
+    fun markSyncableRepositories(syncable: Set<String>) {
+        // Checked before marking opens its transaction: most cycles have nothing to seed.
+        if (syncable.isEmpty() || SyncKinds.REPOSITORY !in context.enabledKinds()) return
+        if (syncable.all { store.loadRecord(SyncKinds.REPOSITORY, it) != null }) return
+        seedRepositories(syncable)
+    }
+
+    private fun seedRepositories(syncable: Set<String>): Unit = clocks.marking {
+        val entries = ArrayList<DirtyEntry>()
+        for (url in syncable) {
+            // Clock 0, as at first sign-in: before the pull this device cannot know what the account
+            // holds, and a removal or newer value already there must win over this seeding.
+            unseededRepositoryFields(url).forEach { entries += DirtyEntry(SyncKinds.REPOSITORY, repositoryRef(url), it, clocks.clockAt(0)) }
+        }
+        if (entries.isEmpty()) return@marking
+        store.mark(entries)
+        clocks.persistClock()
+    }
+
+    /**
+     * The fields of [url] to seed: none once the account holds a record, nor in the cycle that
+     * consumes a pending removal (the removal is not sent with fields seeded over it). Once that
+     * removal is consumed, a signed repository the account never held is seeded again.
+     */
+    private fun unseededRepositoryFields(url: String): List<String> {
+        if (store.loadRecord(SyncKinds.REPOSITORY, url) != null) return emptyList()
+        val pending = store.dirtyFor(SyncKinds.REPOSITORY, repositoryRef(url))
+        val removalPending = pending.any { it.field == DirtyEntry.DELETED_FIELD && it.aux == "true" }
+        val marked = pending.mapTo(HashSet()) { it.field }
+        return if (removalPending) emptyList() else SyncDiff.REPOSITORY_FIELDS.filter { it !in marked }
     }
 
     /** Marks [url] removed from the account; see [SyncV3Service.forgetRepository]. */

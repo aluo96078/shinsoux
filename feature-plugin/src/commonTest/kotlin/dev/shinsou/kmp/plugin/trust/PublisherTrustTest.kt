@@ -1235,6 +1235,79 @@ class PublisherTrustTest {
     }
 
     @Test
+    fun aPendingRotationInstallsNothingNewButLeavesInstalledPackagesAlone() = runTest {
+        val kv = FailingKeyValueStore()
+        val host = Host(kv)
+        val old = newKey()
+        val next = newKey()
+        val publisher = host.publishers.trustRepository(REPO, root(old)).publisherId
+        host.revocations.applyRevocations(REPO, revocations(old, publisher, emptyList(), expiresAt = host.now + DAY, sequence = 1))
+        val gate = PublisherExecutionTierGate(host.publishers, host.resolver)
+        // Installable before the rotation is journaled.
+        host.resolver.requireInstallable("pkg", publisher, ARTIFACT)
+        assertEquals(1, gate.withInstallableCommit(REPO, "pkg", publisher, ARTIFACT) { 1 })
+
+        interruptedRotation(host, kv, old, next, publisher)
+        assertFailsWith<TrustStateUnavailableException> { host.resolver.requireInstallable("pkg", publisher, ARTIFACT) }
+        var committed = false
+        assertFailsWith<TrustStateUnavailableException> {
+            gate.withInstallableCommit(REPO, "pkg", publisher, ARTIFACT) { committed = true }
+        }
+        assertEquals(false, committed, "nothing is committed")
+        // What is installed keeps its tier (D8).
+        assertEquals(ExecutionTier.Sandboxed(), host.resolver.resolve(candidate(publisher)))
+    }
+
+    @Test
+    fun theOldKeysIndexAdmissionNeitherPassesNorAdvancesTheArtifactWatermarkWhileARotationIsPending() = runTest {
+        val kv = FailingKeyValueStore()
+        val host = Host(kv)
+        val old = newKey()
+        val next = newKey()
+        val publisher = host.publishers.trustRepository(REPO, root(old)).publisherId
+        val signedIndex = envelope(old, REPO, RepositorySignedDocumentType.INDEX, "index.json", 1, index())
+        val client = documentClient(host) { url ->
+            if ("index.json" in url) PluginHttpResponse(200, signedIndex.encodeToByteArray()) else PluginHttpResponse(404, ByteArray(0))
+        }
+        val snapshot = client.fetchIndexSnapshot(REPO)
+        val entry = assertIs<RepositoryIndex.Plugins>(snapshot.index).entries.single()
+        val admission = snapshot.admission
+        // The capability is good under the old key.
+        client.requireArtifactNotDowngraded(REPO, entry, admission)
+
+        interruptedRotation(host, kv, old, next, publisher)
+        assertFailsWith<TrustStateUnavailableException> { client.requireArtifactNotDowngraded(REPO, entry, admission) }
+        assertFailsWith<TrustStateUnavailableException> { client.recordCommittedArtifact(REPO, entry, ARTIFACT, admission) }
+        // No watermark was recorded: an equal version with another digest is no equivocation yet.
+        host.state.requireArtifactNotDowngraded("publisher:$publisher", entry.id, entry.versionCode, OTHER_ARTIFACT)
+    }
+
+    @Test
+    fun aRepositorySpelledWithATrailingSlashOrAnUpperCaseSchemeStillSyncsItsPublisher() = runTest {
+        for (spelling in listOf("$REPO/", "HTTPS://repo.example/extensions", "HTTPS://repo.example/extensions//")) {
+            val host = Host()
+            val key = newKey()
+            val publisher = host.publishers.trustRepository(REPO, root(key)).publisherId
+            val withdrawn = revocations(key, publisher, listOf(ARTIFACT), expiresAt = host.now + DAY, sequence = 1).toString()
+            val requested = mutableListOf<String>()
+            val client = documentClient(host) { url ->
+                requested += url
+                if (PublisherRevocationStore.REVOCATIONS_DOCUMENT_ID in url) PluginHttpResponse(200, withdrawn.encodeToByteArray())
+                else PluginHttpResponse(404, ByteArray(0))
+            }
+            val security = PluginPackageSecurity(host.publishers, host.revocations, host.blocklist, client)
+            assertTrue(security.syncPublisherDocuments(spelling), spelling)
+            assertEquals(ExecutionTier.Inert(InertReason.ARTIFACT_REVOKED), host.resolver.resolve(candidate(publisher)), spelling)
+            assertTrue(requested.isNotEmpty() && requested.all { it.startsWith("$REPO/") }, "$requested")
+        }
+        // Not a repository URL at all: a failure, never "no publisher, nothing to sync".
+        val host = Host()
+        host.publishers.trustRepository(REPO, root(newKey()))
+        val security = PluginPackageSecurity(host.publishers, host.revocations, host.blocklist, documentClient(host) { PluginHttpResponse(404, ByteArray(0)) })
+        assertFailsWith<ExtensionRepositoryException.InvalidUrl> { security.syncPublisherDocuments("ftp://repo.example/extensions") }
+    }
+
+    @Test
     fun anotherDocumentOfTheOldKeyIsRefusedBeforeAnyResumingWrite() = runTest {
         val kv = FailingKeyValueStore()
         val host = Host(kv)

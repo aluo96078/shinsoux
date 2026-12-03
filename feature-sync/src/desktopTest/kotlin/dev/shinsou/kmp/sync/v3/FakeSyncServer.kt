@@ -43,6 +43,25 @@ internal class FakeSyncServer {
     /** The next push is stored but answered with a 503, as if the response was lost on the way. */
     var loseNextPushResponse = false
 
+    /** Fails the next pull from the beginning (since = 0) with this status. */
+    var failNextFullPullWith: Int? = null
+
+    /** Pulls from the beginning (since = 0) answered so far. */
+    var fullPulls = 0
+
+    /** Runs as a pull from the beginning starts, as if the user acted while it was on the way. */
+    var onFullPull: (() -> Unit)? = null
+
+    /** Answers at most this many records a page, whatever the client asks for. */
+    var pageLimit: Int? = null
+
+    /**
+     * Answers the next later page of a pull from the beginning with 410, as a purge between its pages
+     * would; the pull from the beginning that follows goes through.
+     */
+    var goneOnNextFullPullPage = false
+    private var inFullPull = false
+
     /** Kinds this "older" server does not know: each record of one is refused individually. */
     var unknownKinds: Set<String> = emptySet()
     var pushCount = 0
@@ -65,6 +84,17 @@ internal class FakeSyncServer {
         a.floor = a.seq
     }
 
+    /**
+     * Removes [key] entirely and raises the floor past every device's cursor in one step, as a
+     * tombstone cleanup does: the next incremental pull or push answers 410.
+     */
+    fun purgeBehindFloor(username: String, kind: String, key: String) {
+        val a = accounts.getValue(username)
+        a.records.remove(kind to key)
+        a.seq++
+        a.floor = a.seq
+    }
+
     /** Pretends another device removed the record (a tombstone with a fresh seq). */
     fun deleteRecord(username: String, kind: String, key: String, clock: String) {
         val a = accounts.getValue(username)
@@ -72,6 +102,15 @@ internal class FakeSyncServer {
         a.seq++
         s.state = LwwMerge.merge(s.state, PushInput(deleted = DeletedRegister(true, clock)), Long.MAX_VALUE / 2).state!!
         s.seq = a.seq
+    }
+
+    /** Pretends another device (an older version, say) stored a live record with these [fields]. */
+    fun putRecord(username: String, kind: String, key: String, fields: Map<String, kotlinx.serialization.json.JsonElement>, clock: String = "1:0:other") {
+        val a = accounts.getValue(username)
+        a.seq++
+        val input = PushInput(fields = fields, clocks = fields.keys.associateWith { clock }, deleted = DeletedRegister(false, clock))
+        val state = LwwMerge.merge(null, input, Long.MAX_VALUE / 2).state!!
+        a.records[kind to key] = Stored(state, a.seq, null, null)
     }
 
     /** Removes the record entirely, as if tombstone cleanup had purged it. */
@@ -273,16 +312,32 @@ internal class FakeSyncServer {
 
     private fun MockRequestHandleScope.changes(request: HttpRequestData, account: Account): HttpResponseData {
         val since = request.url.parameters["since"]!!.toLong()
-        val limit = request.url.parameters["limit"]?.toInt() ?: 500
+        val limit = pageLimit ?: request.url.parameters["limit"]?.toInt() ?: 500
         if (since != 0L && since < account.floor) return error(HttpStatusCode.Gone, "resync_required").also { goneCount++ }
+        if (since != 0L && inFullPull && goneOnNextFullPullPage) {
+            goneOnNextFullPullPage = false
+            inFullPull = false
+            return error(HttpStatusCode.Gone, "resync_required").also { goneCount++ }
+        }
+        if (since == 0L) {
+            failNextFullPullWith?.let { status ->
+                failNextFullPullWith = null
+                return error(HttpStatusCode.fromValue(status), "internal")
+            }
+            fullPulls++
+            onFullPull?.invoke()
+        }
         val page = account.records.entries.filter { it.value.seq > since }.sortedBy { it.value.seq }
         val slice = page.take(limit)
+        inFullPull = (since == 0L || inFullPull) && page.size > limit
         slice.forEach { pulledRecords += "${it.key.first}:${it.key.second}@${it.value.seq}" }
         return ok(
             WireChanges.serializer(),
             WireChanges(
                 records = slice.map { wire(account, it.key, it.value) },
-                nextSince = slice.lastOrNull()?.value?.seq ?: since,
+                // The last page reaches the account's head, as the real server answers: a sequence
+                // taken by a record since purged is behind the cursor too.
+                nextSince = if (page.size > limit) slice.last().value.seq else maxOf(since, account.seq),
                 hasMore = page.size > limit,
             ),
         )
