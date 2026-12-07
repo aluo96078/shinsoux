@@ -97,14 +97,14 @@ class NovelReaderOffsetRequestTest {
                 modifier = Modifier.size(900.dp, 800.dp),
             )
         }
-        rule.waitUntil(20_000) { lastReported != null }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported != null }
         val target = text.indexOf("\n$heading") + 1
         assertTrue(target > 0)
         rule.runOnIdle {
             requestedOffset = target
             requestSerial = 1L
         }
-        rule.waitUntil(20_000) { lastReported?.let { it in (target - PAGE_SLACK)..target } == true }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported?.let { it in (target - PAGE_SLACK)..target } == true }
         // It stays there: a late publish of other sections does not move the reader off the heading.
         rule.waitForIdle()
         assertTrue(lastReported!! in (target - PAGE_SLACK)..target, "reported $lastReported for $target")
@@ -140,10 +140,10 @@ class NovelReaderOffsetRequestTest {
                 requestedOffset = early
                 requestSerial = 1L
             }
-            rule.waitUntil(20_000) { lastReported?.let { it in (early - PAGE_SLACK)..early } == true }
+            rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported?.let { it in (early - PAGE_SLACK)..early } == true }
             return
         }
-        if (text.length > NOVEL_SECTIONED_TEXT_THRESHOLD) rule.waitUntil(20_000) { lastReported != null } else rule.waitForIdle()
+        if (text.length > NOVEL_SECTIONED_TEXT_THRESHOLD) rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported != null } else rule.waitForIdle()
         val target = text.indexOf("\n$heading") + 1
         assertTrue(target > 0)
         rule.runOnIdle {
@@ -151,13 +151,13 @@ class NovelReaderOffsetRequestTest {
             requestSerial = 1L
         }
         // The reader reports the page that holds the position (a long text's sections begin on a page).
-        rule.waitUntil(20_000) { lastReported?.let { it in (target - PAGE_SLACK)..target } == true }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported?.let { it in (target - PAGE_SLACK)..target } == true }
         // A second jump back works the same way.
         rule.runOnIdle {
             requestedOffset = 0
             requestSerial = 2L
         }
-        rule.waitUntil(20_000) { lastReported == 0 }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported == 0 }
     }
 
     private companion object {
