@@ -60,7 +60,6 @@
     <ID>FunctionOnlyReturningConstant:ReviewedBrowserImageTransport.kt:internal fun reviewedBrowserImagePollScript: String</ID>
     <ID>LargeClass:ExtensionContentConsumerV2.kt:ExtensionContentConsumerV2</ID>
     <ID>LargeClass:ExtensionRepositoryClient.kt:ExtensionRepositoryClient</ID>
-    <ID>LargeClass:PluginBrowseCore.kt:PluginBrowseCore</ID>
     <ID>LargeClass:PluginSystemEventDispatcher.kt:PluginSystemEventGateway : ScopedPluginSystemEventSinkAutoCloseable</ID>
     <ID>LongMethod:PluginBrowseCore.kt:PluginBrowseCore$internal suspend fun rebuildSnapshot: Unit</ID>
     <ID>LongMethod:PluginInstaller.kt:PluginInstaller$suspend fun install: ScriptPluginRuntime</ID>

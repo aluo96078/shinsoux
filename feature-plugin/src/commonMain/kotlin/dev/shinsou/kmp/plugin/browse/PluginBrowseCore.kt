@@ -88,6 +88,7 @@ internal const val PREINSTALLED_KEY: String =
  * What every part of [PluginBrowseAdapter] shares: loading installed packages, refreshing and
  * rebuilding the browse snapshot, and the host-owned storage of a source row.
  */
+@Suppress("LargeClass") // Browsing, thumbnails and server sources share one snapshot and its locks, so they stay in one class.
 internal class PluginBrowseCore(
     private val shared: PluginBrowseState,
     deps: PluginBrowseDependencies,
