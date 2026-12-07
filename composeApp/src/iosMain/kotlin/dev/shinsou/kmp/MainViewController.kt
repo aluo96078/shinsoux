@@ -327,6 +327,16 @@ internal class IosApplicationContainerCore(
         repository = repository,
         httpClient = httpClient,
         pluginKeyValueStore = IosPluginKeyValueStore(),
+        syncSecureStorage = IosSecureStorageCapability(IosPluginKeyValueStore()),
+        syncPasskeyAuthenticator = IosPasskeyAuthenticator(),
+        syncSecrets = IosSyncSecretStore(),
+        syncRefreshHttpClient = dev.shinsou.kmp.network.createRefreshHttpClient(),
+        // CLOCK_MONOTONIC on Darwin is `mach_continuous_time`: it counts the time the device sleeps.
+        syncMonotonicMillis = { (platform.posix.clock_gettime_nsec_np(platform.posix.CLOCK_MONOTONIC.toUInt()) / 1_000_000UL).toLong() },
+        syncInstallationIds = dev.shinsou.kmp.sync.v3.SyncInstallationStore(
+            IosSyncSecretStore(SecurityFrameworkIosSyncKeychainApi(service = IosLegacyInstallationSource.SERVICE)),
+            IosLegacyInstallationSource(),
+        ),
         fileSystem = IosAppFileSystem(),
         // ADR-0002 §10.1: every package runs in the WASM sandbox (§4.5),
         // one interpreter instance each.
@@ -382,8 +392,10 @@ internal class IosApplicationContainerCore(
     /** Main thread. */
     fun setApplicationForeground(foreground: Boolean) {
         services.setApplicationForeground(foreground)
+        // Numbered here, in the platform callback, with the foreground flag in one step; the launches below may run in any order, the numbers say which came last.
+        val sequence = composition.noteLifecycle(foreground)
         applicationScope.launch {
-            if (foreground) composition.onForeground() else composition.onBackground()
+            if (foreground) composition.onForeground(sequence) else composition.onBackground(sequence)
         }
     }
 

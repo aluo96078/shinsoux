@@ -99,16 +99,20 @@ internal class SyncClockKeeper(
      * accepted values keep their clocks, and an edit stamped below one would be dropped as older.
      * That also covers a device whose time was set *back*: there the clock stays where it is.
      * Runs inside a cycle, after the pull and before the push, and excludes concurrent marking.
-     * [pullFromZero] pulls every record the server holds.
+     * [pullFromZero] pulls every record the server holds and answers whether it got all of them.
      */
-    suspend fun rebaseClockIfAhead(pullFromZero: suspend () -> Unit) {
+    suspend fun rebaseClockIfAhead(pullFromZero: suspend () -> Boolean) {
         val now = nowMillis()
         val current = clockLock.withLock { clock?.current() } ?: return
         if (current.millis <= now + LwwMerge.MAX_CLOCK_SKEW_MILLIS) return
         // The floor is only trusted once every record the server holds has been seen: stored
         // records are a merged local view and cannot tell which clocks the server accepted.
-        if (!store.acknowledgedFloorEstablished()) {
-            pullFromZero()
+        if (!store.acknowledgedFloorEstablished() || store.acknowledgedFloorUntrusted()) {
+            // Only a pull that covered the whole account (a complete range) establishes the floor: after an incomplete one (an old server that could not give the
+            // rest) the floor would be too low, and the edits re-stamped under it would be older than what the server holds and lose to it. The clock stays as it is.
+            if (!pullFromZero()) return
+            // A record whose clocks could not be read at all leaves the floor incomplete (§11.17.2): the clock and the pending edits stay as they are.
+            if (store.acknowledgedFloorUntrusted()) return
             store.establishAcknowledgedFloor()
         }
         val floor = store.acknowledgedClockFloor()

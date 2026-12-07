@@ -156,7 +156,7 @@ class SyncV3Round16Test {
             val restored = a.repository.currentSnapshot.withCategories(Category(id = 50, name = "Read", sort = 1))
                 .let { it.copy(mangaCategories = it.mangaCategories + dev.shinsou.kmp.domain.model.MangaCategory(manga, 50)) }
             assertFailsWith<java.io.IOException> { a.repository.replaceSnapshot(restored) }
-            a.store.setMeta(SyncV3Service.META_RESYNC, "1")
+            a.oweReconciliation()
             assertFalse(a.sync())
             assertTrue(a.repository.currentSnapshot.categories.any { it.id == 50L }, "the category is still there")
             assertTrue(a.repository.currentSnapshot.mangaCategories.any { it.mangaId == manga && it.categoryId == 50L }, "and the link")

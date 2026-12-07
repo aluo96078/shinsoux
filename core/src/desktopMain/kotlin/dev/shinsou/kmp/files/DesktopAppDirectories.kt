@@ -18,6 +18,9 @@ public object DesktopAppDirectories {
      */
     public val dataRoot: Path by lazy {
         val platform = DesktopPlatform.current
+        // A startup probe names its own isolated root (validated by `main` before anything else touches this): that root is used as it is, and no data
+        // of the user's real directories is migrated into it.
+        System.getProperty(PROBE_ROOT_PROPERTY)?.takeIf { it.isNotBlank() }?.let { return@lazy Path.of(it).toAbsolutePath().normalize() }
         resolveDataRoot(platform).also { root ->
             if (platform == DesktopPlatform.WINDOWS) {
                 migrateLegacyWindowsData(root, resolveLegacyRoamingWindowsDataRoot())
@@ -27,6 +30,9 @@ public object DesktopAppDirectories {
     }
 
     internal val contentRoot: Path by lazy { dataRoot.resolve("Content") }
+
+    /** Set by a startup probe, before anything reads [dataRoot]: the probe's own, isolated data root. */
+    public const val PROBE_ROOT_PROPERTY: String = "shinsou.probe.dataRoot"
 
     public fun resolveDataRoot(
         platform: DesktopPlatform,

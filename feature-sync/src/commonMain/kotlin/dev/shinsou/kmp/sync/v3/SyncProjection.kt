@@ -177,6 +177,7 @@ internal sealed interface ApplyOutcome {
     data class Pending(val reason: String) : ApplyOutcome
 }
 
+@Suppress("LongParameterList") // What one projection reads: the merge of ADR-0015's checks and docs/architecture/0017's repository clocks.
 internal class SyncApplyContext(
     val identity: SyncIdentityResolver,
     /** Category uuid to local id, as stored in the category map. */
@@ -186,6 +187,7 @@ internal class SyncApplyContext(
     /** Fields of the entity that were edited since the records were merged; never overwritten. */
     val dirtyFields: (kind: String, ref: String) -> Set<String>,
     val nowMillis: Long,
+    val checks: ApplyChecks = ApplyChecks(),
     /**
      * The clock this device holds for [field] of the repository at [url] in its own wish (an edit
      * made here, or what the account sent earlier); a field it holds a newer clock for than the
@@ -193,9 +195,20 @@ internal class SyncApplyContext(
      */
     val repositoryClock: (url: String, field: String) -> String? = { _, _ -> null },
 ) {
+    val progressIsLive: (String) -> Boolean get() = checks.progressIsLive
+    val categoryHasNewLinks: (String) -> Boolean get() = checks.categoryHasNewLinks
+
     /** Local category ids a record may not be matched to by name (their bindings were lost, see [SyncV3Store.noAdoptCategories]). */
     var noAdoptCategories: Set<Long> = emptySet()
 }
+
+/** What a removal asks the sync tables before it is projected (re-evaluated on every attempt, before the library is replaced). */
+internal class ApplyChecks(
+    /** Whether the progress record of a work (by record key) is live: it still holds the position, whatever happens to the history record. */
+    val progressIsLive: (workKey: String) -> Boolean = { false },
+    /** Whether a library record carries an edit of this category (by record key) that was made here and is not pushed yet. */
+    val categoryHasNewLinks: (categoryKey: String) -> Boolean = { false },
+)
 
 internal class SyncApplyResult(
     val snapshot: AppSnapshot,
@@ -282,11 +295,7 @@ internal class SyncApplier(
         val localId = if (isDefault) Category.Default.id else boundCategory(r)
         val ref = localId?.let(::categoryRef)
         val dirty = ref?.let { ctx.dirtyFields(SyncKinds.CATEGORY, it) }.orEmpty()
-        if (!st.isLive) {
-            if (!isDefault && localId != null && DirtyEntry.DELETED_FIELD !in dirty) removeCategory(localId)
-            if (!isDefault) removedBindings += r.key
-            return ApplyOutcome.Applied
-        }
+        if (!st.isLive) return applyCategoryRemoval(r.key, isDefault, localId, dirty)
         if (localId == null) return createCategoryFromRecord(r)
         fun field(name: String): JsonElement? =
             st.fields[name]?.takeIf { !it.dirty && name !in dirty }?.value
@@ -297,6 +306,23 @@ internal class SyncApplier(
             field("flags")?.long(),
         )
         return ApplyOutcome.Applied
+    }
+
+    /** A category the server (or a reconciliation) removed: kept, with the removal waiting, while a local edit to it is not in a record yet. */
+    private fun applyCategoryRemoval(key: String, isDefault: Boolean, localId: Long?, dirty: Set<String>): ApplyOutcome {
+        val localRemoval = DirtyEntry.DELETED_FIELD in dirty
+        val editedLocally = dirty.isNotEmpty() && !localRemoval
+        return when {
+            isDefault -> ApplyOutcome.Applied
+            localId != null && editedLocally -> ApplyOutcome.Pending("local_edit")
+            // A title was put into it after the removal was chosen (checked on every attempt, before the library is replaced): kept, the removal waits.
+            !isDefault && ctx.categoryHasNewLinks(key) -> ApplyOutcome.Pending("local_edit")
+            else -> {
+                if (localId != null && !localRemoval) removeCategory(localId)
+                removedBindings += key
+                ApplyOutcome.Applied
+            }
+        }
     }
 
     /** A category record with no local counterpart: adopts a category of the same name, else adds one. */
@@ -413,16 +439,30 @@ internal class SyncApplier(
         val st = r.state
         val mangaId = mangaIdFor(r.key)
         val dirty = mangaId?.let { ctx.dirtyFields(SyncKinds.LIBRARY, mangaRef(it)) }.orEmpty()
-        if (!st.isLive) {
-            if (mangaId != null && DirtyEntry.DELETED_FIELD !in dirty) setFavorite(mangaId, false)
-            return ApplyOutcome.Applied
-        }
+        if (!st.isLive) return applyLibraryRemoval(mangaId, dirty)
         fun field(name: String): JsonElement? = st.fields[name]?.takeIf { !it.dirty && name !in dirty }?.value
         val categoryIds = field("categoryIds")?.let { it as? JsonArray }?.mapNotNull { it.str() }
 
         if (mangaId == null) return createFromRecord(r, field("addedAt")?.long(), categoryIds)
         refreshLibraryEntry(mangaId, dirty, field("addedAt")?.long(), categoryIds)
         return ApplyOutcome.Applied
+    }
+
+    /**
+     * A removal (the server's, or a reconciliation's) of a library entry: not applied while the title has a local edit that is not in a
+     * record yet (it was moved to another category, say): the title is kept, the removal waits, and the edit is promoted and sent first.
+     * A local removal in the same entry is the user's own: nothing to undo.
+     */
+    private fun applyLibraryRemoval(mangaId: Long?, dirty: Set<String>): ApplyOutcome {
+        val localRemoval = DirtyEntry.DELETED_FIELD in dirty
+        val editedLocally = dirty.isNotEmpty() && !localRemoval
+        return when {
+            mangaId != null && editedLocally -> ApplyOutcome.Pending("local_edit")
+            else -> {
+                if (mangaId != null && !localRemoval) setFavorite(mangaId, false)
+                ApplyOutcome.Applied
+            }
+        }
     }
 
     private fun refreshLibraryEntry(mangaId: Long, dirty: Set<String>, addedAt: Long?, categoryIds: List<String>?) {
@@ -554,17 +594,7 @@ internal class SyncApplier(
     private fun applyHistory(r: StoredRecord): ApplyOutcome {
         val mangaId = mangaIdFor(r.key) ?: return ApplyOutcome.Pending("work_not_in_library")
         val dirty = ctx.dirtyFields(SyncKinds.HISTORY, mangaRef(mangaId))
-        if (!r.state.isLive) {
-            if (DirtyEntry.DELETED_FIELD !in dirty) {
-                val ids = chapterIdsOf(mangaId)
-                val kept = histories.filterNot { it.chapterId in ids }
-                if (kept.size != histories.size) {
-                    histories = kept
-                    changed = true
-                }
-            }
-            return ApplyOutcome.Applied
-        }
+        if (!r.state.isLive) return applyHistoryRemoval(mangaId, dirty, ctx.progressIsLive(r.key))
         fun field(name: String): JsonElement? = r.state.fields[name]?.takeIf { !it.dirty && name !in dirty }?.value
         val unitId = field("unitRemoteId")?.str()
         val lastRead = field("lastReadAt")?.long()
@@ -581,6 +611,31 @@ internal class SyncApplier(
             addHistory(chapterId, lastRead.coerceAtLeast(0), null)
         }
         return ApplyOutcome.Applied
+    }
+
+    /**
+     * A removal of a title's reading history: the same as a library removal, a reading edit that is not in a record yet keeps the history
+     * and holds the removal back; a local removal in the same entry is the user's own.
+     */
+    private fun applyHistoryRemoval(mangaId: Long, dirty: Set<String>, progressSupports: Boolean): ApplyOutcome = when {
+        DirtyEntry.DELETED_FIELD in dirty -> ApplyOutcome.Applied
+        dirty.isNotEmpty() -> ApplyOutcome.Pending("local_edit")
+        else -> {
+            val ids = chapterIdsOf(mangaId)
+            // The position (`lastLocator`) belongs to the progress record: while that one is live it is kept, only the reading time goes.
+            val kept = histories.mapNotNull { h ->
+                when {
+                    h.chapterId !in ids -> h
+                    progressSupports && h.lastLocator != null -> h.copy(lastRead = 0)
+                    else -> null
+                }
+            }
+            if (kept != histories) {
+                histories = kept
+                changed = true
+            }
+            ApplyOutcome.Applied
+        }
     }
 
     private fun applyProgress(r: StoredRecord): ApplyOutcome {

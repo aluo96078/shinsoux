@@ -3,6 +3,7 @@
 // :ui-settings (More) and :ui-browse (the publication pane) open it.
 plugins {
     id("shinsou.kmp-library")
+    id("shinsou.testing")
     alias(libs.plugins.composeMultiplatform)
     alias(libs.plugins.composeCompiler)
 }
@@ -26,6 +27,11 @@ kotlin {
             implementation(compose.ui)
             implementation(libs.kotlinx.coroutines.core)
             implementation(libs.kotlinx.datetime)
+        }
+        commonTest.dependencies {
+            // 端對端加密 UI 的狀態對應與近期驗證重試（e2ee/E2eeUiModelTest）。
+            implementation(libs.kotlin.test)
+            implementation(libs.kotlinx.coroutines.test)
         }
     }
 }

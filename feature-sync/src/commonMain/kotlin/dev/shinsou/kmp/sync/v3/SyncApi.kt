@@ -1,11 +1,15 @@
 package dev.shinsou.kmp.sync.v3
 
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
+import dev.shinsou.kmp.crypto.e2ee.Keyring
+import dev.shinsou.kmp.sync.v3.e2ee.typedE2eeException
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeoutConfig
+import io.ktor.client.plugins.ResponseException
 import io.ktor.client.plugins.timeout
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocket
+import io.ktor.client.request.HttpSendPipeline
 import io.ktor.client.request.header
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
@@ -17,17 +21,37 @@ import io.ktor.http.HttpMethod
 import io.ktor.http.encodeURLParameter
 import io.ktor.http.encodeURLPathPart
 import io.ktor.http.content.TextContent
+import io.ktor.util.AttributeKey
 import io.ktor.websocket.Frame
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /**
  * Hand-written client for the sync server's REST and WebSocket API. Every request carries
  * `Shinsou-Api-Version: 1`; failures surface as [SyncApiException] with the server's error code.
  */
-internal class SyncApi(http: HttpClient) {
+/**
+ * [refreshHttp] is a transport that neither repeats a request on its own nor follows redirects (one send is one POST on the wire). It carries the
+ * refresh request and every upload whose content passed the repository gate (push, staged transition records): a transport retry would send the
+ * same body again after the gate's answer may have changed (docs/architecture/0017), so retries stay with the callers, which ask the gate each time.
+ * Everything else goes through [http].
+ */
+internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = http) {
     private val client = http
+
+    init {
+        // The last look before a request is handed to the engine (ADR-0015 §11.17.3): a refresh that carries a send gate is only sent while the gate says so, whatever
+        // happened to the call before it got here (a device that slept, a queue). Without the attribute nothing happens.
+        refreshHttp.sendPipeline.intercept(HttpSendPipeline.Monitoring) {
+            val gate = context.attributes.getOrNull(SEND_GATE)
+            if (gate != null && !gate()) throw RefreshNotSent()
+        }
+    }
     private val webSocketClient by lazy {
         http.config {
             install(WebSockets) { pingIntervalMillis = PING_INTERVAL_MILLIS }
@@ -45,9 +69,10 @@ internal class SyncApi(http: HttpClient) {
         baseUrl, HttpMethod.Post, "/api/v1/auth/login", null, request, WireLoginRequest.serializer(), WireSession.serializer(),
     )
 
-    suspend fun refresh(baseUrl: String, refreshToken: String): WireTokens = call(
-        baseUrl, HttpMethod.Post, "/api/v1/auth/refresh", null, WireRefreshRequest(refreshToken),
-        WireRefreshRequest.serializer(), WireTokens.serializer(),
+    /** [sendGate]: asked right before the request is handed to the engine; when it says no, nothing is sent and the failure's cause is [RefreshNotSent]. */
+    suspend fun refresh(baseUrl: String, refreshToken: String, installationSecret: String? = null, attemptId: String? = null, sendGate: (() -> Boolean)? = null): WireTokens = call(
+        baseUrl, HttpMethod.Post, "/api/v1/auth/refresh", null, WireRefreshRequest(refreshToken, installationSecret, attemptId),
+        WireRefreshRequest.serializer(), WireTokens.serializer(), transport = refreshHttp, sendGate = sendGate,
     )
 
     suspend fun logout(baseUrl: String, token: String) {
@@ -66,19 +91,34 @@ internal class SyncApi(http: HttpClient) {
         send(baseUrl, HttpMethod.Delete, "/api/v1/devices/$id", token)
     }
 
-    suspend fun push(baseUrl: String, token: String, request: WirePushRequest): WirePushResponse = call(
+    /**
+     * [epochState] is the `Shinsou-E2EE-Epoch` precondition (`<encryption>:<epoch>`, e.g. `none:0`) this cycle encrypts
+     * under: the server refuses (409 `e2ee_state_mismatch`, nothing written) when the account is in another state.
+     */
+    suspend fun push(baseUrl: String, token: String, request: WirePushRequest, epochState: String): WirePushResponse = call(
         baseUrl, HttpMethod.Post, "/api/v1/sync/push", token, request, WirePushRequest.serializer(), WirePushResponse.serializer(),
+        epochState = epochState, transport = refreshHttp, uploadTimeouts = true,
     )
 
     /**
-     * [fullDownload] marks a page of a download that began at `since=0`: the server then skips its
-     * 410 floor check (a purge can only have removed tombstones, and the end of such a download prunes
-     * what it did not list). A server that does not know the parameter ignores it.
+     * [pull]: the server's full-pull cursor (only with `since > 0`): the page is then read without the GC floor (ADR-0015 §11.16).
+     * [fullDownload] marks a page of a download that began at `since=0` (docs/architecture/0017): the server then skips its 410 floor
+     * check, and the page says its tombstone floor ([WireChanges.floor]) so a purge between two pages is seen. A server that does not
+     * know either parameter ignores it.
      */
-    suspend fun changes(baseUrl: String, token: String, since: Long, limit: Int = PAGE_SIZE, fullDownload: Boolean = false): WireChanges =
+    @Suppress("LongParameterList") // The query of a page: cursor, encryption state, pull cursor (ADR-0015) and the full download flag (docs/architecture/0017).
+    suspend fun changes(
+        baseUrl: String,
+        token: String,
+        since: Long,
+        epochState: String,
+        pull: String? = null,
+        fullDownload: Boolean = false,
+    ): WireChanges =
         call<Unit, WireChanges>(
-            baseUrl, HttpMethod.Get, "/api/v1/sync/changes?since=$since&limit=$limit${if (fullDownload) "&full=1" else ""}",
-            token, null, null, WireChanges.serializer(),
+            baseUrl, HttpMethod.Get, "/api/v1/sync/changes?since=$since&limit=$PAGE_SIZE" +
+                pull.orEmpty().let { if (it.isEmpty()) "" else "&pull=${it.encodeURLParameter()}" } + (if (fullDownload) "&full=1" else ""),
+            token, null, null, WireChanges.serializer(), epochState = epochState,
         )
 
     // ---- sharing ----------------------------------------------------------------------------
@@ -129,6 +169,156 @@ internal class SyncApi(http: HttpClient) {
 
     suspend fun deleteShare(baseUrl: String, token: String, id: String) {
         send(baseUrl, HttpMethod.Delete, "/api/v1/shares/${id.encodeURLPathPart()}", token)
+    }
+
+    // ---- E2EE (e2ee.md §10) -----------------------------------------------------------------
+
+    /** The account's encryption state with the keyring (`keyringVersion` in the body is the ETag's value). */
+    suspend fun e2eeStatus(baseUrl: String, token: String): WireE2eeStatus = call<Unit, WireE2eeStatus>(
+        baseUrl, HttpMethod.Get, "/api/v1/me/e2ee", token, null, null, WireE2eeStatus.serializer(),
+    )
+
+    /** Replaces the keyring; [version] is the `keyringVersion` the caller read (If-Match). */
+    suspend fun putKeyring(baseUrl: String, token: String, keyring: Keyring, version: Long): Long = call(
+        baseUrl, HttpMethod.Put, "/api/v1/me/e2ee/keyring", token, keyring, Keyring.serializer(), WireKeyringVersion.serializer(),
+        ifMatch = "\"$version\"",
+    ).keyringVersion
+
+    /**
+     * `POST /me/e2ee/transitions` (e2ee.md §10.3.3): starts a staged transition ([WireStartRequest.keyring] is the draft for the new
+     * epoch, sent as an explicit `null` for `none`). The same id with the same content answers again, which is how a lost answer is
+     * confirmed.
+     */
+    suspend fun startTransition(baseUrl: String, token: String, request: WireStartRequest): WireTransition {
+        val body = buildJsonObject {
+            put("id", request.id)
+            put("to", request.to)
+            put("fromEpoch", request.fromEpoch)
+            put("keyring", request.keyring?.let { SyncWireJson.encodeToJsonElement(Keyring.serializer(), it) } ?: JsonNull)
+        }
+        return call(baseUrl, HttpMethod.Post, "/api/v1/me/e2ee/transitions", token, body, JsonObject.serializer(), WireTransition.serializer())
+    }
+
+    /** `GET /me/e2ee/transitions/{id}`: any device of the account may ask. */
+    suspend fun transition(baseUrl: String, token: String, id: String): WireTransition = call<Unit, WireTransition>(
+        baseUrl, HttpMethod.Get, "/api/v1/me/e2ee/transitions/${id.encodeURLPathPart()}", token, null, null, WireTransition.serializer(),
+    )
+
+    /** `GET …/source` (creator device only): up to a page of source records after [after], only the ones without an up to date staged record when [pending]. */
+    suspend fun transitionSource(baseUrl: String, token: String, id: String, after: Long, pending: Boolean): WireTransitionSource =
+        call<Unit, WireTransitionSource>(
+            baseUrl, HttpMethod.Get,
+            "/api/v1/me/e2ee/transitions/${id.encodeURLPathPart()}/source?after=$after&limit=$PAGE_SIZE&pending=$pending",
+            token, null, null, WireTransitionSource.serializer(),
+        )
+
+    /** `POST …/records` (creator device only): stages up to 500 records and their work descriptors. */
+    suspend fun stageRecords(baseUrl: String, token: String, id: String, request: WireStageRequest): WireStageResponse = call(
+        baseUrl, HttpMethod.Post, "/api/v1/me/e2ee/transitions/${id.encodeURLPathPart()}/records", token, request,
+        WireStageRequest.serializer(), WireStageResponse.serializer(), transport = refreshHttp, uploadTimeouts = true,
+    )
+
+    /** `POST …/commit` (creator device only); answering again after a commit returns the same result. */
+    suspend fun commitTransition(baseUrl: String, token: String, id: String, omitted: Int, omittedFields: Int): WireTransitionResult = call(
+        baseUrl, HttpMethod.Post, "/api/v1/me/e2ee/transitions/${id.encodeURLPathPart()}/commit", token,
+        WireCommitRequest(omitted, omittedFields), WireCommitRequest.serializer(), WireTransitionResult.serializer(),
+    )
+
+    /** `DELETE …/{id}`: any device of the account may abort; no re-authentication. */
+    suspend fun abortTransition(baseUrl: String, token: String, id: String) {
+        send(baseUrl, HttpMethod.Delete, "/api/v1/me/e2ee/transitions/${id.encodeURLPathPart()}", token)
+    }
+
+    /** `POST /me/e2ee/reset`: [fromEpoch] is the epoch this device believes the account is at (409 `epoch_conflict` otherwise, nothing deleted). */
+    suspend fun e2eeReset(baseUrl: String, token: String, fromEpoch: Long): WireTransitionResult = call(
+        baseUrl, HttpMethod.Post, "/api/v1/me/e2ee/reset", token, WireResetRequest("DELETE-SYNC-DATA", fromEpoch),
+        WireResetRequest.serializer(), WireTransitionResult.serializer(),
+    )
+
+    /** 用密碼取得近期驗證（ADR-0015 §6.3 的 `POST /api/v1/auth/reauth`）；K1 定案後核對欄位。 */
+    suspend fun reauth(baseUrl: String, token: String, password: String) {
+        perform(
+            ApiCall(baseUrl, HttpMethod.Post, "/api/v1/auth/reauth", token),
+            WireReauthRequest(password),
+            WireReauthRequest.serializer(),
+        )
+    }
+
+    // ---- passkeys and password (docs/spec/passkey.md) ---------------------------------------
+
+    /** 兌換瀏覽器交接的授權碼；`login`、`register` 不帶 [token]，其他 intent 要帶同一個帳號的權杖。 */
+    suspend fun appAuthToken(baseUrl: String, token: String?, tokenPath: String, request: WireAppTokenRequest): WireAppTokenResponse = call(
+        baseUrl, HttpMethod.Post, tokenPath, token, request, WireAppTokenRequest.serializer(), WireAppTokenResponse.serializer(),
+    )
+
+    suspend fun me(baseUrl: String, token: String): WireUser = call<Unit, WireUser>(
+        baseUrl, HttpMethod.Get, "/api/v1/me", token, null, null, WireUser.serializer(),
+    )
+
+    suspend fun listPasskeys(baseUrl: String, token: String): List<WirePasskey> = call<Unit, WirePasskeyList>(
+        baseUrl, HttpMethod.Get, "/api/v1/me/passkeys", token, null, null, WirePasskeyList.serializer(),
+    ).passkeys
+
+    suspend fun renamePasskey(baseUrl: String, token: String, id: String, name: String): WirePasskey = call(
+        baseUrl, HttpMethod.Patch, "/api/v1/me/passkeys/${id.encodeURLPathPart()}", token, WireRename(name),
+        WireRename.serializer(), WirePasskey.serializer(),
+    )
+
+    /** 需要近期驗證（403 `reauth_required`）；最後一種登入方式回 409 `last_login_method`。 */
+    suspend fun deletePasskey(baseUrl: String, token: String, id: String) {
+        send(baseUrl, HttpMethod.Delete, "/api/v1/me/passkeys/${id.encodeURLPathPart()}", token)
+    }
+
+    /** 有密碼的帳號帶 [currentPassword]；只用 Passkey 的帳號設第一個密碼則需要近期驗證。 */
+    suspend fun setPassword(baseUrl: String, token: String, currentPassword: String?, newPassword: String) {
+        perform(
+            ApiCall(baseUrl, HttpMethod.Put, "/api/v1/me/password", token),
+            WireSetPasswordRequest(currentPassword?.takeIf { it.isNotEmpty() }, newPassword),
+            WireSetPasswordRequest.serializer(),
+        )
+    }
+
+    /** 改為只用 Passkey：需要近期驗證與至少一把 Passkey。 */
+    suspend fun removePassword(baseUrl: String, token: String) {
+        send(baseUrl, HttpMethod.Delete, "/api/v1/me/password", token)
+    }
+
+    suspend fun createHandoff(baseUrl: String, token: String, publicKey: String): WireHandoffCreated = call(
+        baseUrl, HttpMethod.Post, "/api/v1/me/e2ee/handoffs", token, WireHandoffCreateRequest(publicKey),
+        WireHandoffCreateRequest.serializer(), WireHandoffCreated.serializer(),
+    )
+
+    suspend fun listHandoffs(baseUrl: String, token: String): List<WireHandoffOffer> = call<Unit, WireHandoffList>(
+        baseUrl, HttpMethod.Get, "/api/v1/me/e2ee/handoffs", token, null, null, WireHandoffList.serializer(),
+    ).handoffs
+
+    suspend fun deliverHandoff(baseUrl: String, token: String, id: String, sealed: String) {
+        perform(
+            ApiCall(baseUrl, HttpMethod.Post, "/api/v1/me/e2ee/handoffs/${id.encodeURLPathPart()}/deliver", token),
+            WireHandoffDeliver(sealed),
+            WireHandoffDeliver.serializer(),
+        )
+    }
+
+    suspend fun pollHandoff(baseUrl: String, token: String, id: String): WireHandoffPoll = call<Unit, WireHandoffPoll>(
+        baseUrl, HttpMethod.Get, "/api/v1/me/e2ee/handoffs/${id.encodeURLPathPart()}", token, null, null, WireHandoffPoll.serializer(),
+    )
+
+    /**
+     * A disclosure never carries the work's repository address: it is optional on the wire, and the local descriptor may hold one the repository
+     * gate no longer lets leave the device (docs/architecture/0017 I9). Leaving it out here covers every caller and every retry.
+     */
+    suspend fun discloseWork(baseUrl: String, token: String, work: WireWork): String = call(
+        baseUrl, HttpMethod.Post, "/api/v1/works/disclose", token, WireDisclosureRequest(work.copy(repositoryUrl = null)),
+        WireDisclosureRequest.serializer(), WireDisclosedHash.serializer(),
+    ).hash
+
+    suspend fun listDisclosures(baseUrl: String, token: String): List<WireDisclosure> = call<Unit, WireDisclosureList>(
+        baseUrl, HttpMethod.Get, "/api/v1/me/disclosures", token, null, null, WireDisclosureList.serializer(),
+    ).disclosures
+
+    suspend fun deleteDisclosure(baseUrl: String, token: String, hash: String) {
+        send(baseUrl, HttpMethod.Delete, "/api/v1/me/disclosures/${hash.encodeURLPathPart()}", token)
     }
 
     // ---- reviews ----------------------------------------------------------------------------
@@ -183,7 +373,7 @@ internal class SyncApi(http: HttpClient) {
      * Holds a WebSocket open and reports every `{"seq": N}` message. Returns when the server (or
      * network) closes the connection; cancellation closes it from our side.
      */
-    suspend fun stream(baseUrl: String, token: String, onSeq: suspend (Long) -> Unit) {
+    suspend fun stream(baseUrl: String, token: String, onEvent: suspend (String) -> Unit = {}, onSeq: suspend (Long) -> Unit) {
         val wsUrl = when {
             baseUrl.startsWith("https://") -> "wss://" + baseUrl.removePrefix("https://")
             else -> "ws://" + baseUrl.removePrefix("http://")
@@ -194,6 +384,7 @@ internal class SyncApi(http: HttpClient) {
                 request = {
                     header(HttpHeaders.Authorization, "Bearer $token")
                     header(API_VERSION_HEADER, API_VERSION)
+                    header(E2EE_HEADER, E2EE_HEADER_VALUE)
                     // The session lives for hours; the request timeout is for plain calls.
                     timeout {
                         requestTimeoutMillis = HttpTimeoutConfig.INFINITE_TIMEOUT_MS
@@ -207,7 +398,8 @@ internal class SyncApi(http: HttpClient) {
                         val message = runCatchingCancellable {
                             SyncWireJson.decodeFromString(WireStreamMessage.serializer(), frame.readText())
                         }.getOrNull() ?: continue
-                        onSeq(message.seq)
+                        // An event message carries no sequence number.
+                        if (message.event != null) onEvent(message.event) else onSeq(message.seq)
                     }
                 }
             }
@@ -216,7 +408,17 @@ internal class SyncApi(http: HttpClient) {
         } catch (error: SyncApiException) {
             throw error
         } catch (error: Throwable) {
-            throw SyncApiException(0, "network", error.message ?: "WebSocket failed", cause = error)
+            throw streamFailure(error)
+        }
+    }
+
+    /** The handshake's refusal keeps its HTTP status: a 401 is a token to refresh, not a network failure. */
+    private fun streamFailure(error: Throwable): SyncApiException {
+        val status = handshakeStatus(error)
+        return when (status) {
+            null -> SyncApiException(0, "network", error.message ?: "WebSocket failed", cause = error)
+            HTTP_UNAUTHORIZED -> SyncApiException(HTTP_UNAUTHORIZED, "unauthorized", "The event stream refused the token", cause = error)
+            else -> SyncApiException(status, "http_$status", error.message ?: "WebSocket failed", cause = error)
         }
     }
 
@@ -229,54 +431,94 @@ internal class SyncApi(http: HttpClient) {
         body: B?,
         bodySerializer: KSerializer<B>?,
         responseSerializer: KSerializer<R>,
-    ): R {
-        val (status, text) = exchange(baseUrl, method, path, token, body, bodySerializer)
-        if (status == 204 || text.isBlank()) {
-            throw SyncApiException(status, "empty_response", "The sync server sent no body for $path")
+        ifMatch: String? = null,
+        epochState: String? = null,
+        transport: HttpClient = client,
+        sendGate: (() -> Boolean)? = null,
+        uploadTimeouts: Boolean = false,
+    ): R = decode(
+        responseSerializer,
+        perform(ApiCall(baseUrl, method, path, token, ifMatch, epochState, uploadTimeouts), body, bodySerializer, transport, sendGate),
+        path,
+    )
+
+    private fun <R> decode(serializer: KSerializer<R>, reply: Reply, path: String): R {
+        if (reply.status == 204 || reply.text.isBlank()) {
+            throw SyncApiException(reply.status, "empty_response", "The sync server sent no body for $path")
         }
         return try {
-            SyncWireJson.decodeFromString(responseSerializer, text)
+            SyncWireJson.decodeFromString(serializer, reply.text)
         } catch (error: Throwable) {
-            throw SyncApiException(status, "bad_response", "Unexpected server response", cause = error)
+            throw SyncApiException(reply.status, "bad_response", "Unexpected server response", cause = error)
         }
     }
 
     /** A request whose answer carries nothing we read. */
     private suspend fun send(baseUrl: String, method: HttpMethod, path: String, token: String?) {
-        exchange<Unit>(baseUrl, method, path, token, null, null)
+        perform<Unit>(ApiCall(baseUrl, method, path, token), null, null)
     }
 
-    /** Sends the request and returns the 2xx status and body text; any other outcome throws. */
-    private suspend fun <B> exchange(
-        baseUrl: String,
-        method: HttpMethod,
-        path: String,
-        token: String?,
+    /** Where a request goes and who sends it; [ifMatch] is the quoted ETag of an optimistic update. */
+    @Suppress("LongParameterList") // A plain description of one request: where, who, and its preconditions.
+    private class ApiCall(
+        val baseUrl: String,
+        val method: HttpMethod,
+        val path: String,
+        val token: String?,
+        val ifMatch: String? = null,
+        /** `Shinsou-E2EE-Epoch` of a sync request. */
+        val epochState: String? = null,
+        /** An upload: it keeps the ordinary client's longer timeouts whichever transport carries it. */
+        val upload: Boolean = false,
+    )
+
+    /** A 2xx answer: its status and body text. */
+    private class Reply(val status: Int, val text: String)
+
+    /** Sends the request and returns the 2xx answer; any other outcome throws. */
+    private suspend fun <B> perform(
+        call: ApiCall,
         body: B?,
         bodySerializer: KSerializer<B>?,
-    ): Pair<Int, String> {
-        val status: Int
-        val text: String
-        try {
-            val response = client.request {
-                this.method = method
-                url(baseUrl + path)
+        transport: HttpClient = client,
+        sendGate: (() -> Boolean)? = null,
+    ): Reply {
+        val reply = try {
+            val response = transport.request {
+                if (sendGate != null) attributes.put(SEND_GATE, sendGate)
+                // An upload on the single-send transport keeps the time the ordinary client gives a large body.
+                if (call.upload) {
+                    timeout {
+                        requestTimeoutMillis = UPLOAD_TIMEOUT_MILLIS
+                        connectTimeoutMillis = UPLOAD_CONNECT_TIMEOUT_MILLIS
+                        socketTimeoutMillis = UPLOAD_TIMEOUT_MILLIS
+                    }
+                }
+                method = call.method
+                url(call.baseUrl + call.path)
                 header(API_VERSION_HEADER, API_VERSION)
+                // 這個用戶端支援 E2EE：伺服器據此決定要不要接受加密帳號的請求（e2ee.md §9）。
+                if (call.path.startsWith("/api/v1/sync/")) header(E2EE_HEADER, E2EE_HEADER_VALUE)
+                if (call.epochState != null) header(E2EE_EPOCH_HEADER, call.epochState)
+                if (call.ifMatch != null) header(HttpHeaders.IfMatch, call.ifMatch)
                 header(HttpHeaders.Accept, "application/json")
-                if (token != null) header(HttpHeaders.Authorization, "Bearer $token")
+                if (call.token != null) header(HttpHeaders.Authorization, "Bearer ${call.token}")
                 if (body != null && bodySerializer != null) {
                     setBody(TextContent(SyncWireJson.encodeToString(bodySerializer, body), ContentType.Application.Json))
                 }
             }
-            status = response.status.value
-            text = response.bodyAsText()
+            Reply(response.status.value, response.bodyAsText())
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
             throw SyncApiException(0, "network", error.message ?: error::class.simpleName.orEmpty(), cause = error)
         }
+        return reply.requireSuccess()
+    }
+
+    private fun Reply.requireSuccess(): Reply {
         if (status !in 200..299) throw failure(status, text)
-        return status to text
+        return this
     }
 
     private fun failure(status: Int, text: String): SyncApiException {
@@ -289,18 +531,47 @@ internal class SyncApi(http: HttpClient) {
             429 -> "rate_limited"
             else -> "http_$status"
         }
+        val message = envelope?.error?.message?.takeIf { it.isNotEmpty() } ?: "HTTP $status"
+        typedE2eeException(code, message, envelope?.error)?.let { return it }
         return SyncApiException(
             status = status,
             code = code,
-            message = envelope?.error?.message?.takeIf { it.isNotEmpty() } ?: "HTTP $status",
+            message = message,
             retryAfterSeconds = envelope?.error?.retryAfterSeconds,
-        )
+            epoch = envelope?.error?.epoch ?: envelope?.epoch,
+        ).also {
+            it.lastResetEpoch = envelope?.error?.lastResetEpoch
+            it.reason = envelope?.error?.reason
+        }
     }
 
     companion object {
+        private val SEND_GATE = AttributeKey<() -> Boolean>("shinsou.refresh.sendGate")
+
+        private const val HTTP_UNAUTHORIZED = 401
+        private val HANDSHAKE_STATUS = Regex("""expected status code 101 but was:? (\d{3})""")
+
+        /**
+         * The HTTP status the WebSocket upgrade was refused with, read from the failure (Ktor reports it in the message of its
+         * handshake exception, or as a [ResponseException]); null for any other failure.
+         */
+        fun handshakeStatus(error: Throwable): Int? = generateSequence(error) { it.cause }.take(MAX_CAUSES).firstNotNullOfOrNull { failure ->
+            (failure as? ResponseException)?.response?.status?.value
+                ?: HANDSHAKE_STATUS.find(failure.message.orEmpty())?.groupValues?.get(1)?.toInt()
+        }
+
+        private const val MAX_CAUSES = 8
         const val API_VERSION_HEADER: String = "Shinsou-Api-Version"
         const val API_VERSION: String = "1"
+        const val E2EE_HEADER: String = "Shinsou-E2EE"
+        const val E2EE_HEADER_VALUE: String = "1"
+        const val E2EE_EPOCH_HEADER: String = "Shinsou-E2EE-Epoch"
         const val PAGE_SIZE: Int = 500
         private const val PING_INTERVAL_MILLIS: Long = 25_000L
+        private const val UPLOAD_TIMEOUT_MILLIS: Long = 45_000L
+        private const val UPLOAD_CONNECT_TIMEOUT_MILLIS: Long = 20_000L
     }
 }
+
+/** The send gate of a refresh said no: the request was never handed to the transport. */
+internal class RefreshNotSent : Exception("The refresh was not sent: its window passed before the transport")

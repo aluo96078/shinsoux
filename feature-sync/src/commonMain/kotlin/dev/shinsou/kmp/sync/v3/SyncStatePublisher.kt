@@ -11,6 +11,7 @@ import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_SERVER_URL
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_SHARING
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_SIGNED_IN
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_USERNAME
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeRuntime
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,7 +27,7 @@ internal class SyncStatePublisher(private val context: SyncV3Context) {
     private val repository = context.repository
     private val identity = context.identity
 
-    private val mutableState = MutableStateFlow(SyncUiState())
+    private val mutableState = MutableStateFlow(SyncUiState(credentialsUnprotected = context.credentialsUnprotected()))
     val state: StateFlow<SyncUiState> = mutableState.asStateFlow()
 
     private val mutableAccountRepositories = MutableStateFlow<List<AccountRepository>>(emptyList())
@@ -98,11 +99,21 @@ internal class SyncStatePublisher(private val context: SyncV3Context) {
             }
             .sortedWith(compareByDescending<SyncMissingSource> { it.titleCount }.thenBy { it.name })
 
+    /** Encrypted fields dropped and records skipped because they could not be opened (E2EE only). */
+    private fun undecryptableCounts(signedIn: Boolean): Pair<Int, Int> {
+        if (!signedIn) return 0 to 0
+        fun count(key: String) = store.meta(key)?.toIntOrNull() ?: 0
+        return count(E2eeRuntime.META_CORRUPT_FIELDS) to count(E2eeRuntime.META_SKIPPED_RECORDS)
+    }
+
+    private fun whenSignedIn(signedIn: Boolean, count: () -> Int): Int = if (signedIn) count() else 0
+
     fun publishState(syncing: Boolean = mutableState.value.syncing) {
         val signedIn = store.meta(META_SIGNED_IN) == "1"
         publishAccountRepositories(signedIn)
         publishAccountPackages(signedIn)
         val off = context.disabledKinds()
+        val undecryptable = undecryptableCounts(signedIn)
         val snapshot = repository.currentSnapshot
         // Counting titles without a portable identity: a failed lookup is exactly that case.
         val unsyncable = if (signedIn) snapshot.mangas.count { it.favorite && runCatching { identity.workOf(it) }.getOrNull() == null } else 0
@@ -114,17 +125,24 @@ internal class SyncStatePublisher(private val context: SyncV3Context) {
             previous.copy(
                 signedIn = signedIn,
                 sessionExpired = if (signedIn) false else previous.sessionExpired,
+                sessionExpiredUnconfirmed = if (signedIn) false else previous.sessionExpiredUnconfirmed,
+                credentialsUnprotected = context.credentialsUnprotected(),
+                reconcileDeferred = store.meta(META_DEFERRED),
+                unconfirmedCount = whenSignedIn(signedIn) { store.unconfirmedCount() },
+                unverifiedCount = whenSignedIn(signedIn) { store.clockUnverifiedCount() },
                 serverUrl = store.meta(META_SERVER_URL),
                 insecureLan = store.meta(META_INSECURE_LAN) == "1",
                 username = store.meta(META_USERNAME),
                 deviceName = store.meta(META_DEVICE_NAME),
                 syncing = syncing,
                 lastSyncAt = store.meta(META_LAST_SYNC)?.toLongOrNull(),
-                pendingCount = if (signedIn) context.pendingLocalCount() else 0,
-                pendingRemoteCount = if (signedIn) store.pendingRemoteCount(off) else 0,
+                pendingCount = whenSignedIn(signedIn) { context.pendingLocalCount() },
+                pendingRemoteCount = whenSignedIn(signedIn) { store.pendingRemoteCount(off) },
                 missingSources = if (signedIn) missingSources() else emptyList(),
                 unsyncableCount = unsyncable,
-                rejectedCount = if (signedIn) store.rejectedCount(off) else 0,
+                rejectedCount = whenSignedIn(signedIn) { store.rejectedCount(off) },
+                undecryptableFieldCount = undecryptable.first,
+                undecryptableRecordCount = undecryptable.second,
                 lastError = store.meta(META_ERROR),
                 sharingEnabled = signedIn && store.meta(META_SHARING) == "1",
                 reviewsEnabled = signedIn && store.meta(META_REVIEWS) == "1",

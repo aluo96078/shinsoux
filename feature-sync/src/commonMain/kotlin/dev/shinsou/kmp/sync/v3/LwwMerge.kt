@@ -49,9 +49,26 @@ public object LwwMerge {
     private const val MAX_FIELDS: Int = 64
     private val FIELD_NAME = Regex("^[a-z][A-Za-z0-9]{0,63}$")
 
-    public fun compare(a: String, b: String): Int = SyncClock.parse(a).compareTo(SyncClock.parse(b))
+    /**
+     * Orders two clocks. A clock that does not parse (a value stored before clocks were validated, or one a server sent wrongly) sorts below every readable
+     * one and equal to another unreadable one, so a merge or a promotion never fails on it (ADR-0015 §11.18.1).
+     */
+    public fun compare(a: String, b: String): Int {
+        val x = runCatching { SyncClock.parse(a) }.getOrNull()
+        val y = runCatching { SyncClock.parse(b) }.getOrNull()
+        return when {
+            x == null && y == null -> 0
+            x == null -> -1
+            y == null -> 1
+            else -> x.compareTo(y)
+        }
+    }
 
-    public fun merge(state: RecordState?, push: PushInput, nowMillis: Long): MergeOutcome {
+    /**
+     * [maxFieldsBytes]: what the server accepts for the fields a record has after the push; a plaintext account's limit unless told otherwise (an
+     * encrypted account's values are envelopes, held to `E2eeLimits.MAX_ENCRYPTED_FIELDS_BYTES`, ADR-0015).
+     */
+    public fun merge(state: RecordState?, push: PushInput, nowMillis: Long, maxFieldsBytes: Int = SyncFieldsBudget.SERVER_MAX_BYTES): MergeOutcome {
         validate(push, nowMillis)?.let { return MergeOutcome.Rejected(it, state) }
 
         val base = state ?: RecordState()
@@ -77,7 +94,7 @@ public object LwwMerge {
         val merged = RecordState(fields, deleted, cleared)
         return when {
             // The server counts the fields the record would have after the push, as it encodes them (internal/lww/lww.go: MaxFieldsBytes).
-            SyncFieldsBudget.encodedSize(fields.mapValues { it.value.value }) > SyncFieldsBudget.SERVER_MAX_BYTES -> MergeOutcome.Rejected("invalid_record", state)
+            SyncFieldsBudget.encodedSize(fields.mapValues { it.value.value }) > maxFieldsBytes -> MergeOutcome.Rejected("invalid_record", state)
             state != null && merged == state -> MergeOutcome.Unchanged(state)
             state == null && merged == RecordState() -> MergeOutcome.Unchanged(null)
             else -> MergeOutcome.Applied(merged)

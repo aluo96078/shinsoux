@@ -12,7 +12,10 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.SecureRandom
+import java.util.HexFormat
+import javax.crypto.AEADBadTagException
 import java.util.Base64
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
@@ -32,9 +35,17 @@ import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
+import dev.shinsou.kmp.sync.v3.SecureRead
+import dev.shinsou.kmp.sync.v3.SecureStorageUnavailableException
+import dev.shinsou.kmp.sync.v3.SyncSecretStore
 import dev.shinsou.kmp.files.DesktopAppDirectories
 
-/** Atomic, owner-only desktop persistence with AES-GCM protection for credential/token values. */
+/**
+ * Atomic, owner-only desktop persistence with AES-GCM protection for credential/token values. The app uses one instance per directory ([forDirectory]):
+ * the plugins, the sync credentials and the ShuYue migration share its master-key cache (ADR-0015 §11.15.2). Every read and write, the credential ones
+ * included, holds the state lock of the directory (a mutex of this process and an OS lock against other processes), so none can race another.
+ */
 internal class DesktopPluginKeyValueStore(
     private val directory: Path = DesktopAppDirectories.dataRoot,
     private val masterKeyStore: DesktopMasterKeyStore = DesktopMasterKeyStoreFactory.create(directory),
@@ -48,6 +59,49 @@ internal class DesktopPluginKeyValueStore(
     private var cachedMasterKey: ByteArray? = null
     @Volatile
     private var cachedLockFile: Path? = null
+
+    /** The sync credentials' view of this store: three-state reads (ADR-0015 §11.15.1); the same instance, state lock and cache. */
+    fun secrets(): SyncSecretStore = DesktopSyncSecretStore(this)
+
+    /** A read that tells missing, corrupt and unavailable apart; the master key is never created on this path. */
+    @Suppress("SuspendFunSwallowedCancellation") // a CancellationException is rethrown below
+    suspend fun readSecret(key: String): SecureRead = runCatching {
+        locked {
+            val values = readState()
+            val value = values[key] ?: return@locked SecureRead.Missing
+            if (!isSensitivePluginKey(key)) return@locked SecureRead.Present(value)
+            if (!value.startsWith(ENCRYPTED_PREFIX)) {
+                // A plain value of a sensitive key (an older build): protected now, best effort; it is the value either way.
+                runCatching { writeState(values + (key to (ENCRYPTED_PREFIX + encrypt(value, masterKey(values))))) }
+                return@locked SecureRead.Present(value)
+            }
+            val masterKey = resolveMasterKey(values, create = false) ?: return@locked SecureRead.Corrupt("The master key of the encrypted values is gone")
+            SecureRead.Present(decrypt(value.removePrefix(ENCRYPTED_PREFIX), masterKey))
+        }
+    }.getOrElse { failure -> if (failure is CancellationException) throw failure else classifyReadFailure(failure) }
+
+    suspend fun writeSecret(key: String, value: String) = secretWrite { putSync(key, value) }
+
+    suspend fun removeSecret(key: String) = secretWrite { removeSync(key) }
+
+    @Suppress("SuspendFunSwallowedCancellation") // a CancellationException is rethrown below
+    private suspend fun secretWrite(block: () -> Unit) {
+        runCatching { locked(block) }.onFailure { failure ->
+            if (failure is CancellationException) throw failure
+            throw SecureStorageUnavailableException("The desktop credential store could not be changed", failure)
+        }
+    }
+
+    private fun putSync(key: String, value: String) {
+        val values = readState().toMutableMap()
+        values[key] = if (isSensitivePluginKey(key)) ENCRYPTED_PREFIX + encrypt(value, masterKey(values)) else value
+        writeState(values)
+    }
+
+    private fun removeSync(key: String) {
+        val values = readState().toMutableMap()
+        if (values.remove(key) != null) writeState(values)
+    }
 
     override suspend fun getString(key: String): String? = locked {
         val values = readState()
@@ -63,20 +117,9 @@ internal class DesktopPluginKeyValueStore(
         value
     }
 
-    override suspend fun putString(key: String, value: String): Unit = locked {
-        val values = readState().toMutableMap()
-        values[key] = if (isSensitivePluginKey(key)) {
-            ENCRYPTED_PREFIX + encrypt(value, masterKey(values))
-        } else {
-            value
-        }
-        writeState(values)
-    }
+    override suspend fun putString(key: String, value: String): Unit = locked { putSync(key, value) }
 
-    override suspend fun remove(key: String): Unit = locked {
-        val values = readState().toMutableMap()
-        if (values.remove(key) != null) writeState(values)
-    }
+    override suspend fun remove(key: String): Unit = locked { removeSync(key) }
 
     override suspend fun contains(key: String): Boolean = locked { key in readState() }
 
@@ -219,9 +262,10 @@ internal class DesktopPluginKeyValueStore(
     private fun writeState(values: Map<String, String>) {
         Files.createDirectories(directory)
         setOwnerOnly(directory, directory = true)
-        val temporary = directory.resolve("plugin-state.json.tmp")
+        // A name of its own per write, created owner-only (a fixed name could be a planted link).
+        val temporary = directory.resolve("plugin-state.json.${HexFormat.of().formatHex(ByteArray(TEMP_BYTES).also(secureRandom::nextBytes))}.tmp")
+        createOwnerOnly(temporary)
         Files.writeString(temporary, PluginJson.encodeToString(serializer, values), StandardCharsets.UTF_8)
-        setOwnerOnly(temporary, directory = false)
         moveAtomically(temporary, stateFile)
         setOwnerOnly(stateFile, directory = false)
     }
@@ -252,20 +296,23 @@ internal class DesktopPluginKeyValueStore(
         return cipher.doFinal(payload.copyOfRange(1 + ivSize, payload.size)).decodeToString()
     }
 
-    private fun masterKey(state: Map<String, String>): ByteArray {
+    /** [create]: false on the read path, which never makes a new master key (a missing one is an answer, [SecureRead.Corrupt]); null then. */
+    private fun masterKey(state: Map<String, String>): ByteArray = checkNotNull(resolveMasterKey(state, create = true))
+
+    private fun resolveMasterKey(state: Map<String, String>, create: Boolean): ByteArray? {
         cachedMasterKey?.let { return it }
         val legacyKey = readLegacyMasterKey()
         val keychainKey = masterKeyStore.read()?.also(::requireValidMasterKey)
-        val resolved = if (legacyKey != null) {
-            migrateLegacyMasterKey(legacyKey, keychainKey, state)
-        } else if (keychainKey != null) {
-            keychainKey
-        } else {
-            ByteArray(MASTER_KEY_BYTES).also(secureRandom::nextBytes).also(::persistAndVerifyMasterKey)
+        val resolved = when {
+            legacyKey != null -> migrateLegacyMasterKey(legacyKey, keychainKey, state)
+            keychainKey != null -> keychainKey
+            create -> ByteArray(MASTER_KEY_BYTES).also(secureRandom::nextBytes).also(::persistAndVerifyMasterKey)
+            else -> null
         }
-        requireValidMasterKey(resolved)
-        cachedMasterKey = resolved
-        return resolved
+        return resolved?.also {
+            requireValidMasterKey(it)
+            cachedMasterKey = it
+        }
     }
 
     private fun readLegacyMasterKey(): ByteArray? {
@@ -350,6 +397,14 @@ internal class DesktopPluginKeyValueStore(
         }
     }
 
+    private fun createOwnerOnly(path: Path) {
+        try {
+            Files.createFile(path, PosixFilePermissions.asFileAttribute(setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)))
+        } catch (_: UnsupportedOperationException) {
+            Files.createFile(path)
+        }
+    }
+
     private fun setOwnerOnly(path: Path, directory: Boolean) {
         // File systems without POSIX permissions (Windows) cannot do this; the file stays as created.
         runCatching {
@@ -368,12 +423,39 @@ internal class DesktopPluginKeyValueStore(
         }
     }
 
-    private companion object {
+    companion object {
+        private val instances = ConcurrentHashMap<Path, DesktopPluginKeyValueStore>()
+
+        /** The one store of [directory] for the app: the same path (normalized) is always the same instance. */
+        fun forDirectory(
+            directory: Path = DesktopAppDirectories.dataRoot,
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        ): DesktopPluginKeyValueStore = instances.computeIfAbsent(directory.toAbsolutePath().normalize()) { path ->
+            DesktopPluginKeyValueStore(path, DesktopMasterKeyStoreFactory.create(path), SecureRandom(), ioDispatcher)
+        }
+
+        /** A store outside the registry, for tests (always over a temporary directory). */
+        fun createForTest(
+            directory: Path,
+            masterKeyStore: DesktopMasterKeyStore = DesktopMasterKeyStoreFactory.create(directory),
+            secureRandom: SecureRandom = SecureRandom(),
+            ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        ): DesktopPluginKeyValueStore = DesktopPluginKeyValueStore(directory, masterKeyStore, secureRandom, ioDispatcher)
+
+        /** What a failure while reading a credential means (ADR-0015 §11.15.1): a value that can never be read again is corrupt, anything else may pass. */
+        fun classifyReadFailure(failure: Throwable): SecureRead = when {
+            failure is AEADBadTagException || failure is javax.crypto.BadPaddingException || failure is IllegalArgumentException ->
+                SecureRead.Corrupt("The stored value cannot be decrypted or decoded", failure)
+            else -> SecureRead.Unavailable("The desktop credential store could not be read", failure)
+        }
+
+        private const val TEMP_BYTES = 8
+
         /** One mutex per lock file, shared by every store in this process. */
-        val PROCESS_LOCKS = ConcurrentHashMap<Path, Mutex>()
+        private val PROCESS_LOCKS = ConcurrentHashMap<Path, Mutex>()
         /** One monitor per lock file: each read-modify-write of the state file holds it. */
-        val PROCESS_MONITORS = ConcurrentHashMap<Path, Any>()
-        const val LOCK_FILE_NAME = "plugin-state.lock"
+        private val PROCESS_MONITORS = ConcurrentHashMap<Path, Any>()
+        private const val LOCK_FILE_NAME = "plugin-state.lock"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val ENCRYPTED_PREFIX = "enc:v1:"
         const val MASTER_KEY_BYTES = 32

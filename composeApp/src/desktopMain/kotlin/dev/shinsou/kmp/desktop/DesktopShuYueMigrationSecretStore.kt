@@ -2,7 +2,6 @@ package dev.shinsou.kmp.desktop
 
 import dev.shinsou.kmp.backup.shuyue.KeyValueShuYueMigrationSecretStore
 import dev.shinsou.kmp.backup.shuyue.ShuYueMigrationSecretStore
-import java.nio.file.Path
 import dev.shinsou.kmp.files.DesktopAppDirectories
 
 /**
@@ -10,7 +9,5 @@ import dev.shinsou.kmp.files.DesktopAppDirectories
  * Unsupported credential stores fail closed in [DesktopPluginKeyValueStore].
  */
 internal class DesktopShuYueMigrationSecretStore(
-    directory: Path = DesktopAppDirectories.dataRoot,
-) : ShuYueMigrationSecretStore by KeyValueShuYueMigrationSecretStore(
-    DesktopPluginKeyValueStore(directory),
-)
+    store: DesktopPluginKeyValueStore = DesktopPluginKeyValueStore.forDirectory(DesktopAppDirectories.dataRoot),
+) : ShuYueMigrationSecretStore by KeyValueShuYueMigrationSecretStore(store)

@@ -292,8 +292,20 @@ class MainActivity : FragmentActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    override fun onPause() {
+        // 開啟 Custom Tab（Passkey 交接）會走到這裡；回來沒有回呼就是使用者關掉了瀏覽器。
+        AndroidPasskeyAuthenticator.onPaused()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AndroidPasskeyAuthenticator.onResumed()
+    }
+
     override fun onStart() {
         super.onStart()
+        AndroidPasskeyAuthenticator.attach(this)
         startedActivities++
         stoppedWhileOpening = false
         if (::appServices.isInitialized) appServices.emitForeground()
@@ -325,6 +337,7 @@ class MainActivity : FragmentActivity() {
         if (isFinishing && !isChangingConfigurations) dropOwnLinks()
         // The core is process-wide (AndroidAppRuntime): closing it here stopped downloads whenever
         // the activity went away. The process ending releases it.
+        AndroidPasskeyAuthenticator.detach(this)
         super.onDestroy()
         platformScope.cancel()
     }

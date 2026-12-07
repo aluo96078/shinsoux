@@ -546,7 +546,7 @@ class SyncV3RepositoryReviewTest {
             val downloads = server.fullPulls
             assertTrue(a.sync())
             assertEquals(downloads, server.fullPulls, "no request from the start: the copy it kept is the mirror")
-            assertNull(a.store.meta(SyncV3Service.META_RESYNC))
+            assertFalse(a.resyncOwed())
             assertEquals("1", a.store.meta(SyncV3Service.META_REPO_MIRROR_COMPLETE))
             assertEquals(JsonPrimitive("Renamed"), server.accountRecords("alice").getValue(SyncKinds.REPOSITORY to repoUrl).fields.getValue("name").value, "and the rename went up in that cycle")
         } finally {
@@ -557,7 +557,7 @@ class SyncV3RepositoryReviewTest {
     @Test
     fun theMigrationOfAVersionFromBeforeTheIntentsDownloadsNothingFromTheStartOnAnOldServerEither() = runBlocking<Unit> {
         val server = fakeServer()
-        server.legacyServer = true
+        server.legacyFloorServer = true
         server.pageLimit = 1
         val a = TestDevice(server, "A", initial = AppSnapshot(extensionRepositories = listOf(repo)))
         try {
@@ -607,12 +607,12 @@ class SyncV3RepositoryReviewTest {
             }
             assertFalse(b.sync(), "the download stopped after its first page")
             server.onFullPull = null
-            assertEquals("1", b.store.meta(SyncV3Service.META_RESYNC), "the marker is still there")
+            assertTrue(b.resyncOwed(), "the marker is still there")
             assertTrue(b.repository.currentSnapshot.mangas.any { it.title == "Six" })
             val downloads = server.fullPulls
             assertTrue(b.sync())
             assertEquals(downloads + 1, server.fullPulls, "done again from the start, though the cursor had moved on")
-            assertNull(b.store.meta(SyncV3Service.META_RESYNC))
+            assertFalse(b.resyncOwed())
             assertEquals(listOf("Seven"), b.repository.currentSnapshot.mangas.filter { it.favorite }.map { it.title })
         } finally {
             a.close(); b.close()
@@ -637,7 +637,7 @@ class SyncV3RepositoryReviewTest {
             val downloads = server.fullPulls
             a.sync()
             assertEquals(downloads + 1, server.fullPulls, "the correction downloaded from the start")
-            assertNull(a.store.meta(SyncV3Service.META_RESYNC))
+            assertFalse(a.resyncOwed())
             assertEquals(listOf("Eight"), a.repository.currentSnapshot.mangas.filter { it.favorite }.map { it.title })
         } finally {
             a.close()
@@ -709,7 +709,7 @@ class SyncV3RepositoryReviewTest {
             assertTrue(b.sync())
             val (kind, key) = assertNotNull(removed)
             assertNull(b.store.loadRecord(kind, key), "the download was started over, and no longer lists what page one saw")
-            assertNull(b.store.meta(SyncV3Service.META_RESYNC))
+            assertFalse(b.resyncOwed())
         } finally {
             a.close(); b.close()
         }
@@ -992,7 +992,9 @@ class SyncV3RepositoryReviewTest {
         // download of the whole account in pages that crosses a floor is refused on a later page, and so is the one
         // that follows it. This only records what happens; nothing here is a promise.
         val server = fakeServer()
-        server.legacyServer = true
+        server.legacyFloorServer = true
+        // That version has no pull cursor either (ADR-0015): its pages are plain ones, which the floor check stands for.
+        server.pullCursorsEnabled = false
         server.pageLimit = 1
         val a = TestDevice(server, "A", initial = AppSnapshot(extensionRepositories = listOf(repo)))
         try {
@@ -1005,7 +1007,7 @@ class SyncV3RepositoryReviewTest {
             server.raiseFloor("alice")
             assertFalse(a.sync(), "the resync is refused on its second page, as it was")
             assertTrue(server.goneCount >= 2)
-            assertEquals("1", a.store.meta(SyncV3Service.META_RESYNC))
+            assertTrue(a.resyncOwed())
         } finally {
             a.close()
         }
@@ -1043,6 +1045,32 @@ class SyncV3RepositoryReviewTest {
         val account = server.accountRecords("alice").getValue(SyncKinds.LIBRARY to workHash("book-x"))
         assertTrue(account.isLive)
         assertTrue(account.fields.keys.containsAll(setOf("addedAt", "categoryIds")), "and it went up whole: ${account.fields.keys}")
+    }
+
+    @Test
+    fun aRemapThatStartsWaitingAfterThePruneChoseItsCandidatesStopsItBeforeAnythingIsJournaled() = runBlocking<Unit> {
+        val server = fakeServer()
+        val (b, a, x, categoryId) = removedAndNew(server)
+        try {
+            // Between the choice of the candidates and phase one, a whole replacement of the library starts waiting for its remap.
+            b.service.pullerForTest.pruneFault = { point ->
+                if (point == PrunePoint.CandidatesChosen) {
+                    b.service.pullerForTest.pruneFault = null
+                    val entry = RemapEntry(b.repository.currentSnapshot.revision + 1, "elsewhere", listOf(categoryId), emptyList(), emptyList(), whole = true)
+                    b.store.setMeta(SyncV3Service.META_PENDING_REMAP, RemapJournal.encode(listOf(entry)))
+                }
+            }
+            assertFalse(b.sync(), "the cycle ends deferred")
+            assertFalse(b.pruneJournaled(), "no run was journaled on candidates the remap may have changed")
+            assertTrue(b.repository.currentSnapshot.mangas.single { it.id == x }.favorite, "nothing was removed")
+            assertTrue(b.resyncOwed(), "the obligation stays")
+            b.store.setMeta(SyncV3Service.META_PENDING_REMAP, null)
+            assertTrue(b.sync())
+            assertFalse(b.resyncOwed())
+            assertFalse(b.repository.currentSnapshot.mangas.single { it.id == x }.favorite, "the prune went through once nothing waits")
+        } finally {
+            a.close(); b.close()
+        }
     }
 
     @Test
@@ -1219,11 +1247,11 @@ class SyncV3RepositoryReviewTest {
             b.service.onRemovalsWritten = { throw java.io.IOException("the cycle stopped") }
             assertFalse(b.sync())
             b.service.onRemovalsWritten = {}
-            assertEquals("1", b.store.meta(SyncV3Service.META_RESYNC), "the resync is not over")
+            assertTrue(b.resyncOwed(), "the resync is not over")
             b.repository.setMangaCategories(x, listOf(categoryId)) // the first edit after the stop
             assertTrue(b.sync())
             assertXKeptAndSentWhole(server, b, x, categoryId)
-            assertNull(b.store.meta(SyncV3Service.META_RESYNC))
+            assertFalse(b.resyncOwed())
         } finally {
             a.close(); b.close()
         }
@@ -1261,7 +1289,7 @@ class SyncV3RepositoryReviewTest {
             b.service.onEntitiesRemoved = {}
             assertTrue(b.sync())
             assertNull(b.store.loadRecord(SyncKinds.LIBRARY, workHash("book-x")), "the record is dropped")
-            assertNull(b.store.meta(SyncV3Service.META_RESYNC))
+            assertFalse(b.resyncOwed())
             assertFalse(b.repository.currentSnapshot.mangas.single { it.id == x }.favorite)
             assertTrue(
                 server.pushAttempts.drop(before).none { attempt -> attempt.request.records.any { it.key == workHash("book-x") } },
@@ -1303,13 +1331,13 @@ class SyncV3RepositoryReviewTest {
             assertFalse(b.sync(), "the write failed: the cycle fails")
             assertFalse(b.repository.currentSnapshot.mangas.single { it.id == x }.favorite, "in memory X is gone")
             assertNotNull(b.store.loadRecord(SyncKinds.LIBRARY, workHash("book-x")), "but its record is the only trace left of it, and stays")
-            assertEquals("1", b.store.meta(SyncV3Service.META_RESYNC))
+            assertTrue(b.resyncOwed())
             // The process dies here and the old file is read again: X comes back, and nothing has forgotten it should go.
             b.onPersist = { written += it }
             assertTrue(b.sync())
             assertNull(b.store.loadRecord(SyncKinds.LIBRARY, workHash("book-x")))
             assertTrue(written.isNotEmpty(), "the snapshot without X was written before the record went")
-            assertNull(b.store.meta(SyncV3Service.META_RESYNC))
+            assertFalse(b.resyncOwed())
         } finally {
             a.close(); b.close()
         }
@@ -1320,7 +1348,13 @@ class SyncV3RepositoryReviewTest {
         val server = fakeServer()
         val (b, a, _, categoryId) = removedAndNew(server)
         try {
+            // A title of the category, its link synced (the resync of X goes with this cycle).
+            assertTrue(b.sync())
+            val y = b.repository.currentSnapshot.mangas.single { it.title == "Y" }.id
+            b.repository.setMangaCategories(y, listOf(categoryId))
+            assertTrue(b.sync())
             val key = assertNotNull(b.store.categoryUuid(categoryId))
+            assertTrue(server.accountRecords("alice").getValue(SyncKinds.LIBRARY to workHash("book-y")).fields.getValue("categoryIds").value.toString().contains(key))
             val held = assertNotNull(b.store.loadRecord(SyncKinds.CATEGORY, key)).state.fields.mapValues { it.value.value }
             server.deleteRecord("alice", SyncKinds.CATEGORY, key, "${now()}:0:other")
             server.purgeRecord("alice", SyncKinds.CATEGORY, key)
@@ -1329,11 +1363,52 @@ class SyncV3RepositoryReviewTest {
             assertFalse(b.sync())
             b.service.onEntitiesRemoved = {}
             assertTrue(b.repository.currentSnapshot.categories.none { it.id == categoryId }, "the category is gone here")
-            assertEquals(categoryId, b.store.categoryLocalId(key), "and its binding is still there")
+            // Merged with ADR-0015: the prune's projection (its first phase, journaled in `prune.run`) already let the binding go with the
+            // category; the stopped run is finished forward by the next cycle. What counts is that the category comes back bound.
             server.putRecord("alice", SyncKinds.CATEGORY, key, held) // the account holds it again, with the same content
             assertTrue(b.sync())
             val back = assertNotNull(b.repository.currentSnapshot.categories.firstOrNull { it.name == "Reading" }, "the category is back")
             assertEquals(back.id, b.store.categoryLocalId(key), "bound to the one that is there")
+            assertTrue(
+                b.repository.currentSnapshot.mangaCategories.any { it.mangaId == y && it.categoryId == back.id },
+                "and the title the account holds in it is in it again",
+            )
+        } finally {
+            a.close(); b.close()
+        }
+    }
+
+    @Test
+    fun aTitleMovedHereWhileItsCategoryWasGoneStaysWhereTheUserPutItWhenTheCategoryComesBack() = runBlocking<Unit> {
+        val server = fakeServer()
+        val (b, a, _, categoryId) = removedAndNew(server)
+        try {
+            // A title of the category, its link synced (the resync of X goes with this cycle).
+            assertTrue(b.sync())
+            val y = b.repository.currentSnapshot.mangas.single { it.title == "Y" }.id
+            b.repository.setMangaCategories(y, listOf(categoryId))
+            assertTrue(b.sync())
+            val key = assertNotNull(b.store.categoryUuid(categoryId))
+            assertTrue(server.accountRecords("alice").getValue(SyncKinds.LIBRARY to workHash("book-y")).fields.getValue("categoryIds").value.toString().contains(key))
+            val held = assertNotNull(b.store.loadRecord(SyncKinds.CATEGORY, key)).state.fields.mapValues { it.value.value }
+            server.deleteRecord("alice", SyncKinds.CATEGORY, key, "${now()}:0:other")
+            server.purgeRecord("alice", SyncKinds.CATEGORY, key)
+            server.raiseFloor("alice")
+            b.service.onEntitiesRemoved = { throw java.io.IOException("the cycle stopped") }
+            assertFalse(b.sync())
+            b.service.onEntitiesRemoved = {}
+            assertTrue(b.repository.currentSnapshot.categories.none { it.id == categoryId }, "the category is gone here")
+            // Merged with ADR-0015: the prune's projection (its first phase, journaled in `prune.run`) already let the binding go with the
+            // category; the stopped run is finished forward by the next cycle. What counts is that the category comes back bound.
+            // The user moves the title to another category before the cycle that brings the category back: that move is not undone.
+            val elsewhere = b.repository.createCategory("Elsewhere")
+            b.repository.setMangaCategories(y, listOf(elsewhere.id))
+            server.putRecord("alice", SyncKinds.CATEGORY, key, held) // the account holds it again, with the same content
+            assertTrue(b.sync())
+            val back = assertNotNull(b.repository.currentSnapshot.categories.firstOrNull { it.name == "Reading" }, "the category is back")
+            assertEquals(back.id, b.store.categoryLocalId(key), "bound to the one that is there")
+            val links = b.repository.currentSnapshot.mangaCategories.filter { it.mangaId == y }.map { it.categoryId }
+            assertEquals(listOf(elsewhere.id), links, "the title stays where the user put it")
         } finally {
             a.close(); b.close()
         }
@@ -1379,7 +1454,12 @@ class SyncV3RepositoryReviewTest {
     // ---- the ninth review ---------------------------------------------------------------------------------------------
 
     /** The account lost the category B holds ("Reading"); a resync of B stops after the category is gone locally and before its record is. */
-    private suspend fun categoryGoneAndStopped(server: FakeSyncServer, storage: Boolean = false): Triple<RemovedAndNew, String, Map<String, kotlinx.serialization.json.JsonElement>> {
+    /** [stop]: where the prune is stopped instead of right after its entities were removed and flushed (a [PrunePoint] of the puller). */
+    private suspend fun categoryGoneAndStopped(
+        server: FakeSyncServer,
+        storage: Boolean = false,
+        stop: ((PrunePoint) -> Boolean)? = null,
+    ): Triple<RemovedAndNew, String, Map<String, kotlinx.serialization.json.JsonElement>> {
         val setup = removedAndNew(server, storage)
         val b = setup.b
         val key = assertNotNull(b.store.categoryUuid(setup.categoryId))
@@ -1387,11 +1467,16 @@ class SyncV3RepositoryReviewTest {
         server.deleteRecord("alice", SyncKinds.CATEGORY, key, "${now()}:0:other")
         server.purgeRecord("alice", SyncKinds.CATEGORY, key)
         server.raiseFloor("alice")
-        b.service.onEntitiesRemoved = { throw java.io.IOException("the cycle stopped") }
+        if (stop == null) {
+            b.service.onEntitiesRemoved = { throw java.io.IOException("the cycle stopped") }
+        } else {
+            b.service.pullerForTest.pruneFault = { point -> if (stop(point)) throw java.io.IOException("the cycle stopped") }
+        }
         assertFalse(b.sync())
         b.service.onEntitiesRemoved = {}
+        b.service.pullerForTest.pruneFault = null
         assertTrue(b.repository.currentSnapshot.categories.none { it.id == setup.categoryId })
-        assertTrue(b.store.prunePendings().isNotEmpty(), "the journal says what was being removed")
+        assertTrue(b.pruneJournaled(), "the journal says what was being removed")
         return Triple(setup, key, held)
     }
 
@@ -1405,7 +1490,7 @@ class SyncV3RepositoryReviewTest {
             assertTrue(fresh.id != setup.categoryId, "the freed id is not given out again")
             assertTrue(b.sync())
             assertTrue(b.sync())
-            assertTrue(b.store.prunePendings().isEmpty())
+            assertFalse(b.pruneJournaled())
             val account = server.accountRecords("alice")
             assertNull(account[SyncKinds.CATEGORY to oldKey], "nothing of the removed category went up again")
             val newKey = assertNotNull(b.store.categoryUuid(fresh.id))
@@ -1544,7 +1629,7 @@ class SyncV3RepositoryReviewTest {
             assertTrue(b.sync())
             assertNotNull(b.store.loadRecord(SyncKinds.CATEGORY, key), "the record is kept")
             assertEquals(categoryId, b.store.categoryLocalId(key))
-            assertTrue(b.store.prunePendings().isEmpty())
+            assertFalse(b.pruneJournaled())
             assertEquals(listOf("Renamed"), b.repository.currentSnapshot.categories.filter { it.id != 0L }.map { it.name })
         } finally {
             a.close(); b.close()
@@ -1775,19 +1860,21 @@ class SyncV3RepositoryReviewTest {
     @Test
     fun aJournalThatIsSettledTwiceOrStopsHalfWayConverges() = runBlocking<Unit> {
         val server = fakeServer()
-        val (setup, oldKey, _) = categoryGoneAndStopped(server, storage = true)
+        // Merged with ADR-0015: the prune is stopped after its projection was published and before it reached the disk, so settling its
+        // journal (`prune.run`) at the start of the next cycle has to write the snapshot first.
+        val (setup, oldKey, _) = categoryGoneAndStopped(server, storage = true, stop = { it == PrunePoint.AfterChunk(1) })
         val (b, a) = setup.b to setup.a
         try {
             val fresh = b.repository.createCategory("New")
             // The snapshot cannot be written: the cycle stops before it promotes anything, the journal stays.
             b.onPersist = { throw java.io.IOException("the disk is full (injected)") }
-            assertFalse(b.sync())
-            assertTrue(b.store.prunePendings().isNotEmpty())
+            assertFalse(b.sync(), "the write failed: the cycle fails")
+            assertTrue(b.pruneJournaled(), "and the journal is kept")
             assertNull(server.accountRecords("alice")[SyncKinds.CATEGORY to oldKey], "and nothing was promoted under the old uuid")
             b.onPersist = null
             assertTrue(b.sync())
             assertTrue(b.sync()) // the journal is looked at again: nothing left to do
-            assertTrue(b.store.prunePendings().isEmpty())
+            assertFalse(b.pruneJournaled())
             assertNull(server.accountRecords("alice")[SyncKinds.CATEGORY to oldKey])
             assertTrue(assertNotNull(b.store.categoryUuid(fresh.id)) != oldKey)
         } finally {
@@ -1825,10 +1912,10 @@ class SyncV3RepositoryReviewTest {
             val written = ArrayList<String>()
             b.onPersist = { json -> if (position.containsMatchIn(json)) throw java.io.IOException("the disk is full (injected)") else written += json }
             assertFalse(b.sync(), "the write failed: the resync is not over")
-            assertEquals("1", b.store.meta(SyncV3Service.META_RESYNC), "so its marker stays: a restart starts it over")
+            assertTrue(b.resyncOwed(), "so its marker stays: a restart starts it over")
             b.onPersist = { json -> written += json }
             assertTrue(b.sync())
-            assertNull(b.store.meta(SyncV3Service.META_RESYNC))
+            assertFalse(b.resyncOwed())
             assertTrue(written.any { position.containsMatchIn(it) }, "the position was written before the marker went")
             assertEquals(9, (b.repository.currentSnapshot.histories.single { it.chapterId == chB.id }.lastLocator as ReadingLocator.Text).offset)
         } finally {
@@ -1850,7 +1937,7 @@ class SyncV3RepositoryReviewTest {
             assertFalse(b.sync(), "and the next cycle cannot write it either")
             assertNotNull(b.store.loadRecord(SyncKinds.CATEGORY, key), "so the record, the only trace of it, stays")
             assertEquals(categoryId, b.store.categoryLocalId(key))
-            assertTrue(b.store.prunePendings().isNotEmpty())
+            assertTrue(b.pruneJournaled())
         } finally {
             a.close(); b.close()
         }
@@ -1864,7 +1951,7 @@ class SyncV3RepositoryReviewTest {
         val a = TestDevice(server, "A")
         try {
             a.signIn(register = true)
-            val token = assertNotNull(a.keyValues.getString(SyncV3Service.KEY_ACCESS_TOKEN))
+            val token = assertNotNull(a.storedAccessToken())
             val api = SyncApi(server.client())
             val clock = "${now()}:0:probe"
             val later = "${now() + 1_000}:0:probe"
@@ -1875,7 +1962,7 @@ class SyncV3RepositoryReviewTest {
                 hash = WorkKey(1, TestSourceKey.packageId, TestSourceKey.sourceId, "w").hash, repositoryUrl = http,
             )
             fun probe(vararg records: WirePushRecord, works: List<WireWork> = emptyList()) =
-                runBlocking { api.push(server.baseUrl, token, WirePushRequest("probe-${server.pushCount}", 0, works, records.toList())) }
+                runBlocking { api.push(server.baseUrl, token, WirePushRequest("probe-${server.pushCount}", 0, works, records.toList()), "none:0") }
             val removal = { url: String, at: String -> WirePushRecord(SyncKinds.REPOSITORY, url, deleted = WireDeleted(true, at)) }
             probe(removal(repoUrl, clock)) // https, but the account holds nothing of it
             probe(removal(http, clock))

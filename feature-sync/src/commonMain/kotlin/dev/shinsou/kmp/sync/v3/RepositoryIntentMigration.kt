@@ -5,7 +5,6 @@ import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_CURSOR
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_REPO_INTENT_VERSION
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.REPO_INTENT_VERSION
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_REPO_MIRROR_COMPLETE
-import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_RESYNC
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -48,10 +47,9 @@ internal class RepositoryIntentMigration(context: SyncV3Context, private val clo
         store.setMeta(META_REPAIR_PULL, null)
         if (interim || (store.meta(META_CURSOR)?.toLongOrNull() ?: 0L) == 0L) {
             // What the interim fixes left may not be the account's copy, and a store that never downloaded has none:
-            // the mirror is rebuilt by the resync that every download of the whole account is (its marker is the
-            // one a half-done download leaves), not by a path of its own.
+            // the mirror is rebuilt by a download of the whole account (SyncPuller.pullForRepositoryMirror), which the
+            // cycle starts while the mirror is not complete.
             store.setMeta(META_REPO_MIRROR_COMPLETE, null)
-            store.setMeta(META_RESYNC, "1")
         } else {
             // A version from before the intents downloaded every record of the account up to its cursor, so each
             // repository record with a sequence is the account's copy as of the cursor, once what this device had

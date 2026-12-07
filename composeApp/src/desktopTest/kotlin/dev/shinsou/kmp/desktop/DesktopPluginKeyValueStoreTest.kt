@@ -33,7 +33,7 @@ class DesktopPluginKeyValueStoreTest {
                 StandardCharsets.UTF_8,
             )
             val keychain = FakeMasterKeyStore()
-            val store = DesktopPluginKeyValueStore(directory, keychain)
+            val store = DesktopPluginKeyValueStore.createForTest(directory, keychain)
 
             assertEquals(0, keychain.readCount)
             assertEquals("https://extensions.example", store.getString("plugin.repositories.selected"))
@@ -48,7 +48,7 @@ class DesktopPluginKeyValueStoreTest {
     fun missingSensitiveValueNeverReadsProtectedCredentialStore() = runTest {
         withTemporaryDirectory { directory ->
             val keychain = FakeMasterKeyStore()
-            val store = DesktopPluginKeyValueStore(directory, keychain)
+            val store = DesktopPluginKeyValueStore.createForTest(directory, keychain)
 
             assertEquals(null, store.getString(SENSITIVE_KEY))
             assertEquals(0, keychain.readCount)
@@ -59,7 +59,7 @@ class DesktopPluginKeyValueStoreTest {
     fun sensitiveReadAndWriteAcquireProtectedMasterKeyOnDemand() = runTest {
         withTemporaryDirectory { directory ->
             val keychain = FakeMasterKeyStore()
-            val store = DesktopPluginKeyValueStore(directory, keychain)
+            val store = DesktopPluginKeyValueStore.createForTest(directory, keychain)
 
             store.putString(SENSITIVE_KEY, "session-cookie")
 
@@ -104,7 +104,7 @@ class DesktopPluginKeyValueStoreTest {
             writeLegacyState(directory, legacyKey, "session-cookie")
             val keychain = FakeMasterKeyStore()
 
-            val store = DesktopPluginKeyValueStore(directory, keychain)
+            val store = DesktopPluginKeyValueStore.createForTest(directory, keychain)
 
             assertEquals("session-cookie", store.getString(SENSITIVE_KEY))
             assertContentEquals(legacyKey, assertNotNull(keychain.value))
@@ -112,7 +112,7 @@ class DesktopPluginKeyValueStoreTest {
             assertFalse(directory.resolve(LEGACY_KEY_FILE).exists())
             assertFalse(directory.resolve("$LEGACY_KEY_FILE.tmp").exists())
 
-            val reopened = DesktopPluginKeyValueStore(directory, keychain)
+            val reopened = DesktopPluginKeyValueStore.createForTest(directory, keychain)
             assertEquals("session-cookie", reopened.getString(SENSITIVE_KEY))
         }
     }
@@ -126,7 +126,7 @@ class DesktopPluginKeyValueStoreTest {
             val keychain = FakeMasterKeyStore(failWrites = true)
 
             assertFailsWith<IllegalStateException> {
-                DesktopPluginKeyValueStore(directory, keychain).getString(SENSITIVE_KEY)
+                DesktopPluginKeyValueStore.createForTest(directory, keychain).getString(SENSITIVE_KEY)
             }
 
             assertTrue(directory.resolve(LEGACY_KEY_FILE).exists())
@@ -142,7 +142,7 @@ class DesktopPluginKeyValueStoreTest {
             val keychain = FakeMasterKeyStore(discardWrites = true)
 
             assertFailsWith<IllegalStateException> {
-                DesktopPluginKeyValueStore(directory, keychain).getString(SENSITIVE_KEY)
+                DesktopPluginKeyValueStore.createForTest(directory, keychain).getString(SENSITIVE_KEY)
             }
 
             assertTrue(directory.resolve(LEGACY_KEY_FILE).exists())
@@ -167,7 +167,7 @@ class DesktopPluginKeyValueStoreTest {
             val keychain = FakeMasterKeyStore()
 
             assertFailsWith<IllegalStateException> {
-                DesktopPluginKeyValueStore(directory, keychain).getString(SENSITIVE_KEY)
+                DesktopPluginKeyValueStore.createForTest(directory, keychain).getString(SENSITIVE_KEY)
             }
 
             assertTrue(directory.resolve(LEGACY_KEY_FILE).exists())
@@ -179,7 +179,7 @@ class DesktopPluginKeyValueStoreTest {
     fun newlyGeneratedKeyExistsOnlyInProtectedStore() = runTest {
         withTemporaryDirectory { directory ->
             val keychain = FakeMasterKeyStore()
-            val store = DesktopPluginKeyValueStore(directory, keychain)
+            val store = DesktopPluginKeyValueStore.createForTest(directory, keychain)
 
             store.putString(SENSITIVE_KEY, "new-secret")
 
@@ -451,10 +451,10 @@ class DesktopPluginKeyValueStoreTest {
     fun dataMovedToAnotherWindowsUserForgetsSecretsInsteadOfFailingForever() = runTest {
         withTemporaryDirectory { directory ->
             val protectedKeyFile = directory.resolve(DesktopMasterKeyStoreFactory.WINDOWS_PROTECTED_KEY_FILE)
-            DesktopPluginKeyValueStore(directory, WindowsDpapiMasterKeyStore(protectedKeyFile, UserBoundDpapi(1)))
+            DesktopPluginKeyValueStore.createForTest(directory, WindowsDpapiMasterKeyStore(protectedKeyFile, UserBoundDpapi(1)))
                 .putString(SENSITIVE_KEY, "cookie-for-user-1")
 
-            val movedStore = DesktopPluginKeyValueStore(
+            val movedStore = DesktopPluginKeyValueStore.createForTest(
                 directory,
                 WindowsDpapiMasterKeyStore(protectedKeyFile, UserBoundDpapi(2)),
             )
@@ -462,7 +462,7 @@ class DesktopPluginKeyValueStoreTest {
             movedStore.putString(SENSITIVE_KEY, "cookie-for-user-2")
             assertEquals("cookie-for-user-2", movedStore.getString(SENSITIVE_KEY))
 
-            val reopened = DesktopPluginKeyValueStore(
+            val reopened = DesktopPluginKeyValueStore.createForTest(
                 directory,
                 WindowsDpapiMasterKeyStore(protectedKeyFile, UserBoundDpapi(2)),
             )

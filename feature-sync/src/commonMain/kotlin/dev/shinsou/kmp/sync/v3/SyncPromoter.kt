@@ -250,8 +250,31 @@ internal class SyncPromoter(
             rejectReason = null,
             rejectedAt = null,
         )
-        store.saveRecord(record)
-        store.deleteDirty(rows)
+        store.transaction {
+            saveReleasingLocalOnly(record)
+            store.deleteDirty(rows)
+        }
+    }
+
+    /**
+     * A record kept only on this device (the user agreed to leave it out of an encryption change) that is edited is sent as a whole:
+     * every field and its removal register go out dirty, and it stops being kept back (ADR-0015 §11.13.4). Others are saved as they are.
+     */
+    private fun saveReleasingLocalOnly(record: StoredRecord) {
+        if (!store.isLocalOnly(record.kind, record.key)) {
+            store.saveRecord(record)
+            return
+        }
+        val state = record.state
+        store.saveRecord(
+            record.copy(
+                state = state.copy(
+                    fields = state.fields.mapValues { it.value.copy(dirty = true) },
+                    deleted = state.deleted?.copy(dirty = true),
+                ),
+            ),
+        )
+        store.releaseLocalOnly(record.kind, record.key)
     }
 
     /** `local:` library records carry title/author/kind themselves (records.md §2). */
@@ -285,13 +308,15 @@ internal class SyncPromoter(
                     if (known == null || LwwMerge.compare(row.clock, known.clock) > 0) {
                         val cleared = existing.state.cleared.let { c -> if (c == null || LwwMerge.compare(row.clock, c) > 0) row.clock else c }
                         val remaining = existing.state.fields.filterValues { LwwMerge.compare(it.clock, cleared) > 0 }
-                        store.saveRecord(
-                            existing.copy(
-                                state = LwwMerge.LocalState(remaining, LwwMerge.LocalDeleted(true, row.clock, dirty = true), cleared),
-                                rejectReason = null,
-                                rejectedAt = null,
-                            ),
-                        )
+                        store.transaction {
+                            saveReleasingLocalOnly(
+                                existing.copy(
+                                    state = LwwMerge.LocalState(remaining, LwwMerge.LocalDeleted(true, row.clock, dirty = true), cleared),
+                                    rejectReason = null,
+                                    rejectedAt = null,
+                                ),
+                            )
+                        }
                     }
                 }
             }

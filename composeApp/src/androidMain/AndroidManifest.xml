@@ -62,7 +62,33 @@
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="shinsou" />
+                <!-- 只列出 DeepLinkParser 認得的主機：`auth` 留給 PasskeyCallbackActivity，兩個
+                     Activity 不能同時接同一個網址（會跳出選擇器）。新增連結種類時，主機也加在這裡。 -->
+                <data android:scheme="shinsou" android:host="library" />
+                <data android:scheme="shinsou" android:host="updates" />
+                <data android:scheme="shinsou" android:host="history" />
+                <data android:scheme="shinsou" android:host="browse" />
+                <data android:scheme="shinsou" android:host="more" />
+                <data android:scheme="shinsou" android:host="settings" />
+                <data android:scheme="shinsou" android:host="manga" />
+                <data android:scheme="shinsou" android:host="chapter" />
+                <data android:scheme="shinsou" android:host="add-repository" />
+                <data android:scheme="shinsou" android:host="add-dev-repository" />
+            </intent-filter>
+        </activity>
+        <!-- Passkey 的瀏覽器交接導回 App（ADR-0015 §6.6）：授權碼交給等待中的 AndroidPasskeyAuthenticator，
+             再叫回 MainActivity 並清掉 Custom Tab。 -->
+        <activity
+            android:name="dev.shinsou.kmp.PasskeyCallbackActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="shinsou" android:host="auth" android:path="/callback" />
             </intent-filter>
         </activity>
         <!-- ONNX Runtime's usage telemetry starts itself through this provider on every launch.

@@ -5,6 +5,7 @@ import dev.shinsou.build.HostPlatform
 plugins {
     id("shinsou.kmp-library")
     id("shinsou.codegen")
+    alias(libs.plugins.kotlinSerialization)
 }
 
 shinsouCodegen {
@@ -23,6 +24,12 @@ kotlin {
         commonTest.dependencies {
             implementation(libs.kotlin.test)
             implementation(libs.kotlinx.coroutines.test)
+        }
+        val androidMain by getting {
+            dependencies {
+                // 與 ionspin 綁定同版本的 JNA（aar）；PlatformPwhash.jvm.kt 直接以位元組呼叫 libsodium。
+                implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
+            }
         }
         val desktopMain by getting {
             dependencies {

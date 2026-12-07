@@ -38,6 +38,8 @@ kotlin {
         val desktopTest by getting {
             dependencies {
                 implementation(libs.sqldelight.sqlite.driver)
+                // The durability tests open a real persisted library (the snapshot JSON and the hot rows).
+                implementation(project(":data-persistence-api"))
             }
         }
     }

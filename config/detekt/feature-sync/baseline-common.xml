@@ -16,10 +16,7 @@
     <ID>CyclomaticComplexMethod:SyncPromoter.kt:SyncPromoter$private fun promoteInto</ID>
     <ID>CyclomaticComplexMethod:SyncPromoter.kt:SyncPromoter$private fun promoteRef</ID>
     <ID>CyclomaticComplexMethod:SyncPuller.kt:SyncPuller$fun ingest</ID>
-    <ID>CyclomaticComplexMethod:SyncPusher.kt:SyncPusher$private fun buildPush: Pair&lt;WirePushRequest, List&lt;StoredRecord&gt;&gt;</ID>
-    <ID>CyclomaticComplexMethod:SyncPusher.kt:SyncPusher$suspend fun pushAll: Int</ID>
     <ID>LongParameterList:SyncApi.kt:SyncApi$private suspend fun &lt;B, R&gt; call: R</ID>
-    <ID>LongParameterList:SyncApi.kt:SyncApi$private suspend fun &lt;B&gt; exchange: Pair&lt;Int, String&gt;</ID>
     <ID>LongParameterList:SyncApi.kt:SyncApi$suspend fun listReviews: WireReviewPage</ID>
     <ID>LongParameterList:SyncDiff.kt:SyncDiff$private inline fun &lt;T&gt; diffList</ID>
     <ID>LongParameterList:SyncPromoter.kt:SyncPromoter$private fun promoteInto</ID>
@@ -30,7 +27,6 @@
     <ID>LoopWithTooManyJumpStatements:SyncPusher.kt:SyncPusher$for</ID>
     <ID>LoopWithTooManyJumpStatements:SyncPusher.kt:SyncPusher$while</ID>
     <ID>NestedBlockDepth:SyncPromoter.kt:SyncPromoter$private fun tombstone</ID>
-    <ID>NoNameShadowing:SyncPuller.kt:SyncPuller${ it.value to it.key }</ID>
     <ID>RedundantSuspendModifier:SyncApi.kt:SyncApi$suspend</ID>
     <ID>ReturnCount:LwwMerge.kt:LwwMerge$private fun validate: String?</ID>
     <ID>ReturnCount:SyncClockKeeper.kt:SyncClockKeeper$suspend fun rebaseClockIfAhead</ID>
@@ -51,7 +47,6 @@
     <ID>ReturnCount:SyncPuller.kt:SyncPuller$private fun projectionDiffers: Boolean</ID>
     <ID>ReturnCount:SyncV3Store.kt:SyncV3Store$private fun clockHead: Pair&lt;Long, Int&gt;?</ID>
     <ID>ReturnCount:WorkKey.kt:WorkKey.Companion$private fun hasLoneSurrogate: Boolean</ID>
-    <ID>ThrowsCount:SyncApi.kt:SyncApi$private suspend fun &lt;B&gt; exchange: Pair&lt;Int, String&gt;</ID>
     <ID>ThrowsCount:SyncApi.kt:SyncApi$suspend fun stream</ID>
     <ID>ThrowsCount:SyncNetworkPolicy.kt:SyncNetworkPolicy$public fun parse: SyncServerAddress</ID>
     <ID>ThrowsCount:SyncSessionTokens.kt:SyncSessionTokens$private suspend fun refreshLocked: String</ID>

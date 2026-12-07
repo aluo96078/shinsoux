@@ -189,7 +189,7 @@ class SyncV3Round17Test {
                 }
             }
             assertFalse(a.sync())
-            assertTrue(a.store.prunePendings().isEmpty(), "nothing was decided from the snapshot the replacement was about to change")
+            assertFalse(a.pruneJournaled(), "nothing was decided from the snapshot the replacement was about to change")
             a.onPersist = { }
             assertTrue(a.sync())
         } finally {

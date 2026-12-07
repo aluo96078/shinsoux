@@ -46,10 +46,16 @@ internal class AndroidAppRuntime private constructor(context: Context) {
         installConfiguredImageLoader(httpClient) {
             add(dev.shinsou.kmp.network.AndroidAvifDecoder.Factory())
         }
+        val pluginStore = AndroidPluginKeyValueStore(applicationContext)
+        val syncSecrets = AndroidSyncSecretStore(pluginStore)
         ShinsouComposition(
             repository = repository,
             httpClient = httpClient,
-            pluginKeyValueStore = AndroidPluginKeyValueStore(applicationContext),
+            pluginKeyValueStore = pluginStore,
+            syncSecrets = syncSecrets,
+            syncRefreshHttpClient = dev.shinsou.kmp.network.createRefreshHttpClient(),
+            // Counts the time the device is asleep too (System.nanoTime does not on Android).
+            syncMonotonicMillis = { android.os.SystemClock.elapsedRealtime() },
             fileSystem = sharedState.fileSystem,
             // ADR-0002 §10.1: every package runs in an isolated process
             // of its own (S2).
@@ -58,6 +64,9 @@ internal class AndroidAppRuntime private constructor(context: Context) {
             ),
             autoBackupService = sharedState.autoBackups,
             contentInfrastructure = sharedState.contentInfrastructure,
+            syncPasskeyAuthenticator = AndroidPasskeyAuthenticator,
+            // Outside Auto Backup and device transfer (ADR-0015 §11.14.6): two restored devices never share an id.
+            syncInstallationIds = dev.shinsou.kmp.sync.v3.SyncInstallationStore(syncSecrets, AndroidLegacyInstallationSource(syncSecrets, applicationContext.noBackupFilesDir)),
             platformTextToSpeechEngine = AndroidTextToSpeechEngine(applicationContext),
             offlineTranslation = dev.shinsou.kmp.translation.OfflineTranslationPlatform(
                 engine = dev.shinsou.kmp.translation.AndroidOfflineTranslationEngine(),

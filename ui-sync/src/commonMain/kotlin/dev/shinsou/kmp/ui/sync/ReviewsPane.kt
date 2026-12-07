@@ -66,6 +66,9 @@ import dev.shinsou.kmp.ui.i18n.LocalShinsouStrings
 import dev.shinsou.kmp.ui.i18n.ShinsouStrings
 import dev.shinsou.kmp.ui.i18n.StringKey
 import dev.shinsou.kmp.ui.i18n.text
+import dev.shinsou.kmp.ui.sync.e2ee.DisclosureDialog
+import dev.shinsou.kmp.ui.sync.e2ee.rememberDisclosureGate
+import dev.shinsou.kmp.ui.sync.e2ee.rememberSocialDisabled
 import dev.shinsou.kmp.ui.markdown.MarkdownBlock
 import dev.shinsou.kmp.ui.markdown.MarkdownInline
 import dev.shinsou.kmp.ui.markdown.parseReviewMarkdown
@@ -98,6 +101,8 @@ private sealed interface EntryState {
 @Composable
 public fun ReviewsEntry(sync: SyncReviews, workHash: String, title: String, inLibrary: Boolean) {
     val strings = LocalShinsouStrings.current
+    // 盲化加密帳號在 social=disabled 的實例上不能評論：整個入口隱藏（ADR-0015 §5.7）。
+    if (rememberSocialDisabled(sync)) return
     var tick by remember(workHash) { mutableIntStateOf(0) }
     var state by remember(workHash) { mutableStateOf<EntryState>(EntryState.Loading) }
     var sheetVisible by remember(workHash) { mutableStateOf(false) }
@@ -177,6 +182,7 @@ private fun Throwable.reviewMessage(strings: ShinsouStrings): String {
 private fun ReviewsSheet(sync: SyncReviews, workHash: String, title: String, inLibrary: Boolean, onDismiss: () -> Unit) {
     val strings = LocalShinsouStrings.current
     val scope = rememberCoroutineScope()
+    val gate = rememberDisclosureGate(sync)
     var sort by remember { mutableStateOf("newest") }
     var work by remember { mutableStateOf<WireWorkPage?>(null) }
     var reviews by remember { mutableStateOf<List<WireReview>?>(null) }
@@ -311,11 +317,15 @@ private fun ReviewsSheet(sync: SyncReviews, workHash: String, title: String, inL
         }
     }
 
+    DisclosureDialog(gate)
     if (editing) {
         ReviewEditorDialog(
             initial = mine,
             onDismiss = { editing = false },
-            save = { rating, body, spoiler -> sync.writeReview(workHash, rating, body, spoiler).map { } },
+            save = { rating, body, spoiler ->
+                // 盲化帳號：伺服器得知作品前先問使用者（DisclosureRequiredException）。
+                gate.run(title) { confirm, stamp -> sync.writeReview(workHash, rating, body, spoiler, confirm, stamp) }.map { }
+            },
             onSaved = { editing = false; notice = strings.text(StringKey.REVIEW_SAVED); reloadTick++ },
         )
     }

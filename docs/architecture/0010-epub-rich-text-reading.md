@@ -222,7 +222,7 @@ public data class RichTextAttachment(
   1. **EPUB 導覽**（nav 優先，其次 NCX，規則同 0009 §3.7 的 `EpubSplitPlan`）：導覽目標（文件加 `#id`）經版面的錨點表轉成 offset。條件：能切出 2 章以上、目標全部解得到、而且沒有超過 50% 的章短於 200 字元。
   2. **標題元素**：取「能切出 2 章以上，而且各章長度中位數 ≥ 1,000 字元」的最高層 `h1–h3`。
   3. **文字偵測器**（S10 的行為）。
-  
+
   實測的 book.epub 屬於第 3 種（NCX 只有一個「Start」，也沒有 `h` 元素），結果與 S10 相同（476 章）。
 - **分章計畫**：沿用 `TextSplitPlan`，新增 `source`（`DETECTOR`／`NAVIGATION`／`HEADINGS`）與 `plannerVersion`，兩者都用 `@EncodeDefault(NEVER)`，`source == DETECTOR` 時不寫入，所以 TXT 與 S10 計畫的 JSON 與摘要不變。預覽頁顯示計畫來源，可切換成其他可用的來源，之後的取消、改名、合併照原本的方式。
 - **章節邊界與圖片**：標題是它所在 spine 文件的第一段文字時，章節起點往前移到該文件的開頭，所以文件開頭的插畫（章名頁圖）歸給新的一章；否則就從標題開始。這條規則是確定性的，寫進黃金測試。

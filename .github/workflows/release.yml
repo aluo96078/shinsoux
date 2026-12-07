@@ -562,6 +562,7 @@ jobs:
             JAVA_TOOL_OPTIONS="-Duser.home=$probe_home" \
             SHINSOU_DESKTOP_PROBE_MARKER="$marker" \
             SHINSOU_DESKTOP_PROBE_TOKEN="$token" \
+            SHINSOU_DESKTOP_PROBE_ROOT="$probe_home/Library/Application Support/Shinsou" \
             "${applications[0]}" --verify-desktop-startup \
             >"$stdout_log" 2>"$stderr_log" &
           probe_pid=$!

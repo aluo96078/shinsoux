@@ -112,7 +112,7 @@ class SyncV3Round15Test {
             assertEquals(1, a.journal().size)
             val before = a.store.allDirty().single { it.field == "order" }.clock
             assertTrue(SyncClock.parse(before).millis > now() + 3_600_000, "the mark carries a clock from the future")
-            a.service.clocks.rebaseClockIfAhead { } // what a cycle does after its pull
+            a.service.clocks.rebaseClockIfAhead { true } // what a cycle does after its pull
             assertEquals(1, a.journal().size, "the correction does not touch the journal: it holds no clock")
             assertTrue(SyncClock.parse(a.store.allDirty().single { it.field == "order" }.clock).millis <= now() + 300_000, "the mark of the table was corrected")
             a.onPersist = { }
