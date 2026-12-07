@@ -48,7 +48,7 @@ class VerticalNovelSurfaceTest {
                 canonicalText = text,
                 navigation = navigation,
                 initialLocator = navigation.locatorForOffset(start),
-                settings = ReaderSettings(readingMode = mode, novelWritingMode = preference),
+                settings = ReaderSettings(readingMode = mode, novelWritingMode = preference, novelMaxWidthDp = narrowestHorizontalWidthDp),
                 initialVisualPageIndex = null,
                 initialVisualPageCount = null,
                 requestedPageIndex = null,
@@ -63,6 +63,11 @@ class VerticalNovelSurfaceTest {
             )
         }
     }
+
+    // Horizontal text is no wider than this (the smallest reading width there is) while vertical pages take the whole 900 dp: the two
+    // paginations of one text then differ by a margin no font's metrics can close (equal-sized glyphs fill equal areas, so with the
+    // same width the counts would depend on the platform's CJK font).
+    private val narrowestHorizontalWidthDp = 480f
 
     private fun reset() {
         requestedOffset = null
@@ -104,17 +109,17 @@ class VerticalNovelSurfaceTest {
 
     @Test
     fun theBooksOwnDirectionIsFollowedAndTheSettingOverridesIt() {
-        // "Follow the book" on a book that is vertical makes vertical pages: many more columns than a horizontal page has lines.
+        // "Follow the book" on a book that is vertical makes vertical pages, which are wider than the horizontal text and so fewer.
         reset()
         preference = NovelWritingModePreference.FOLLOW_BOOK
-        val text = book(3)
+        val text = book(8)
         show(text, ReadingMode.PAGER_LTR, bookVertical = true)
         rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { reportedCount > 0 }
         val verticalCount = reportedCount
         // Set horizontally, the same text has a different number of pages.
         rule.runOnIdle { preference = NovelWritingModePreference.HORIZONTAL }
         rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { reportedCount != verticalCount }
-        assertTrue(reportedCount != verticalCount)
+        assertTrue(reportedCount > verticalCount, "horizontal text of 480 dp has more pages than vertical text of 900 dp ($reportedCount > $verticalCount)")
     }
 
     @Test
