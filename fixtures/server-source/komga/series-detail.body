@@ -1,0 +1,62 @@
+{
+ "id": "0SBN8MQ5T1SY0",
+ "libraryId": "0SBN8MP921HMQ",
+ "name": "Pixel Tales",
+ "url": "/library/manga/Pixel Tales",
+ "created": "2026-11-26T18:06:22Z",
+ "lastModified": "2026-11-26T18:06:22Z",
+ "fileLastModified": "2026-11-26T18:04:33Z",
+ "booksCount": 5,
+ "booksReadCount": 0,
+ "booksUnreadCount": 4,
+ "booksInProgressCount": 1,
+ "metadata": {
+  "status": "ONGOING",
+  "statusLock": false,
+  "title": "Pixel Tales",
+  "titleLock": false,
+  "titleSort": "Pixel Tales",
+  "titleSortLock": false,
+  "summary": "",
+  "summaryLock": false,
+  "readingDirection": "",
+  "readingDirectionLock": false,
+  "publisher": "",
+  "publisherLock": false,
+  "ageRating": null,
+  "ageRatingLock": false,
+  "language": "en",
+  "languageLock": false,
+  "genres": [],
+  "genresLock": false,
+  "tags": [],
+  "tagsLock": false,
+  "totalBookCount": null,
+  "totalBookCountLock": false,
+  "sharingLabels": [],
+  "sharingLabelsLock": false,
+  "links": [],
+  "linksLock": false,
+  "alternateTitles": [],
+  "alternateTitlesLock": false,
+  "created": "2026-11-26T18:06:22Z",
+  "lastModified": "2026-11-26T18:06:33Z"
+ },
+ "booksMetadata": {
+  "authors": [
+   {
+    "name": "Synthetic Fixture",
+    "role": "writer"
+   }
+  ],
+  "notableEntities": [],
+  "tags": [],
+  "releaseDate": null,
+  "summary": "",
+  "summaryNumber": "",
+  "created": "2026-11-26T18:06:22Z",
+  "lastModified": "2026-11-26T18:06:33Z"
+ },
+ "deleted": false,
+ "oneshot": false
+}

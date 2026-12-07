@@ -1,0 +1,38 @@
+[
+ {
+  "number": 1,
+  "fileName": "001.png",
+  "mediaType": "image/png",
+  "width": 600,
+  "height": 900,
+  "sizeBytes": 3925,
+  "size": "3.8 KiB"
+ },
+ {
+  "number": 2,
+  "fileName": "002.png",
+  "mediaType": "image/png",
+  "width": 600,
+  "height": 900,
+  "sizeBytes": 3971,
+  "size": "3.9 KiB"
+ },
+ {
+  "number": 3,
+  "fileName": "003.png",
+  "mediaType": "image/png",
+  "width": 600,
+  "height": 900,
+  "sizeBytes": 3985,
+  "size": "3.9 KiB"
+ },
+ {
+  "number": 4,
+  "fileName": "004.png",
+  "mediaType": "image/png",
+  "width": 600,
+  "height": 900,
+  "sizeBytes": 3950,
+  "size": "3.9 KiB"
+ }
+]

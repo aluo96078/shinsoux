@@ -536,6 +536,8 @@ internal fun Throwable.userMessage(strings: ShinsouStrings): String = when (this
         SyncServerAddressException.Reason.EMPTY -> strings.text(StringKey.ENTER_THE_SERVER_ADDRESS)
         SyncServerAddressException.Reason.INSECURE_PUBLIC_HOST ->
             strings.text(StringKey.PLAIN_HTTP_IS_ONLY_ALLOWED_FOR_SERVERS)
+        SyncServerAddressException.Reason.PLAIN_HTTP_BLOCKED_ON_DEVICE ->
+            strings.text(StringKey.THIS_DEVICE_ALLOWS_PLAIN_HTTP_ONLY_TO)
         SyncServerAddressException.Reason.UNSUPPORTED_SCHEME -> strings.text(StringKey.USE_AN_HTTP_OR_HTTPS_ADDRESS)
         SyncServerAddressException.Reason.INVALID -> strings.text(StringKey.THIS_SERVER_ADDRESS_IS_NOT_VALID)
     }

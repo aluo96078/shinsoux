@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:dcterms="http://purl.org/dc/terms/"
+      xmlns:pse="http://vaemendis.net/opds-pse/ns" xmlns:opds="http://opds-spec.org/2010/catalog" xml:lang="en"
+      xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+    <id>86b39da4b8f8447cb97c4619c61b08b4-opdsRoot</id>
+    <title>Ubooquity catalog</title>
+    <updated>2026-11-26T18:19:56Z</updated>
+    <icon>/theme/common/favicon.ico</icon>
+    <author>
+        <name>Ubooquity server</name>
+        <uri></uri>
+    </author>
+
+    <link type="application/atom+xml; profile=opds-catalog; kind=navigation" rel="self" href="/opds"/>
+    <link type="application/atom+xml; profile=opds-catalog; kind=navigation" rel="start" href="/opds"/>
+    <link type="application/opensearchdescription+xml" rel="search" href="/opds/search"/>
+
+
+    <entry>
+        <title>Comics - by folder</title>
+        <id>ComicsByFolder</id>
+        <updated>2026-11-26T18:19:56Z</updated>
+        <content type="html">Comics grouped by folder.</content>
+        <link type="application/atom+xml; profile=opds-catalog; kind=navigation" rel="subsection"
+              href="/opds/comics"/>
+    </entry>
+    <entry>
+        <title>Comics - latest</title>
+        <id>ComicsLatest</id>
+        <updated>2026-11-26T18:19:56Z</updated>
+        <content type="html">Latest comics added to the collection</content>
+        <link type="application/atom+xml; profile=opds-catalog; kind=acquisition" rel="subsection"
+              href="/opds/comics?latest=true"/>
+    </entry>
+    <entry>
+        <title>Books - by folder</title>
+        <id>BooksByFolder</id>
+        <updated>2026-11-26T18:19:56Z</updated>
+        <content type="html">Books grouped by folder.</content>
+        <link type="application/atom+xml; profile=opds-catalog; kind=navigation" rel="subsection"
+              href="/opds/books"/>
+    </entry>
+    <entry>
+        <title>Books - latest</title>
+        <id>BooksLatest</id>
+        <updated>2026-11-26T18:19:56Z</updated>
+        <content type="html">Latest books added to the collection</content>
+        <link type="application/atom+xml; profile=opds-catalog; kind=acquisition" rel="subsection"
+              href="/opds/books?latest=true"/>
+    </entry>
+
+
+</feed>
+<!-- Powered by Ubooquity -->

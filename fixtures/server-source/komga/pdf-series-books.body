@@ -1,0 +1,80 @@
+{
+ "content": [
+  {
+   "id": "0SBN8MQ5J1ZYW",
+   "seriesId": "0SBN8MQ5E1K24",
+   "seriesTitle": "Vector Pages",
+   "libraryId": "0SBN8MP921HMQ",
+   "name": "Vector Pages 01",
+   "url": "/library/manga/Vector Pages/Vector Pages 01.pdf",
+   "number": 1,
+   "created": "2026-11-26T18:06:22Z",
+   "lastModified": "2026-11-26T18:06:33Z",
+   "fileLastModified": "2026-11-26T18:04:35Z",
+   "sizeBytes": 1657,
+   "size": "1.6 KiB",
+   "media": {
+    "status": "READY",
+    "mediaType": "application/pdf",
+    "pagesCount": 5,
+    "comment": "",
+    "epubDivinaCompatible": false,
+    "epubIsKepub": false,
+    "mediaProfile": "PDF"
+   },
+   "metadata": {
+    "title": "Vector Pages 01",
+    "titleLock": false,
+    "summary": "",
+    "summaryLock": false,
+    "number": "1",
+    "numberLock": false,
+    "numberSort": 1.0,
+    "numberSortLock": false,
+    "releaseDate": null,
+    "releaseDateLock": false,
+    "authors": [],
+    "authorsLock": false,
+    "notableEntities": [],
+    "notableEntitiesLock": false,
+    "tags": [],
+    "tagsLock": false,
+    "isbn": "",
+    "isbnLock": false,
+    "links": [],
+    "linksLock": false,
+    "created": "2026-11-26T18:06:22Z",
+    "lastModified": "2026-11-26T18:06:23Z"
+   },
+   "readProgress": null,
+   "deleted": false,
+   "fileHash": "2e6a06e0583cafb7ddcc1a95d693a9d0",
+   "oneshot": false
+  }
+ ],
+ "pageable": {
+  "pageNumber": 0,
+  "pageSize": 50,
+  "sort": {
+   "empty": false,
+   "sorted": true,
+   "unsorted": false
+  },
+  "offset": 0,
+  "paged": true,
+  "unpaged": false
+ },
+ "last": true,
+ "totalElements": 1,
+ "totalPages": 1,
+ "size": 50,
+ "number": 0,
+ "first": true,
+ "numberOfElements": 1,
+ "sort": {
+  "empty": false,
+  "sorted": true,
+  "unsorted": false
+ },
+ "empty": false
+}

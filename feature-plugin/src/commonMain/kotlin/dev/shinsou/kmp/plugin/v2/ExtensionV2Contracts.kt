@@ -640,6 +640,15 @@ public interface ExtensionSourceV2 {
     public suspend fun browse(options: BrowseOptionsV2, page: Int): PagedResultV2<RemotePublicationV2>
     public suspend fun details(remotePublicationId: String): RemotePublicationV2
     public suspend fun units(remotePublicationId: String, page: Int): PagedResultV2<RemoteUnitV2>
+
+    /**
+     * [units] as a library migration reads them: every unit the source has, page by page, or an
+     * error. A unit left out here would read as "no counterpart" and its reading progress would be
+     * dropped, so a source that leaves units out of [units] (or maps pages for the app's sake)
+     * answers here with exactly the source's own page, refusing rather than omitting.
+     */
+    public suspend fun migrationUnits(remotePublicationId: String, page: Int): PagedResultV2<RemoteUnitV2> =
+        units(remotePublicationId, page)
     public suspend fun content(remotePublicationId: String, remoteUnitId: String): UnitContentResultV2
     public suspend fun openTextStream(streamId: String): TextChunkStreamV2
     public suspend fun login(credentials: LoginCredentialsV2): LoginResultV2
@@ -771,6 +780,8 @@ public data class RemoteUnitV2(
     val remoteId: String,
     val title: String,
     val url: String? = null,
+    /** The chapter number the source states apart from the title, when it states one (finite, not negative). */
+    val number: Double? = null,
 ) {
     init { validate() }
 
@@ -778,6 +789,7 @@ public data class RemoteUnitV2(
         requireSafeIdentifier(remoteId, "Remote unit id")
         requirePrintable(title, "Remote unit title")
         url?.let { requireRemoteUri(it, "Remote unit URL") }
+        number?.let { require(it.isFinite() && it >= 0) { "Remote unit number must be a finite, non-negative number" } }
     }
 }
 

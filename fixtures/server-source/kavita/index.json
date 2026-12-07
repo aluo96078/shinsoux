@@ -1,0 +1,261 @@
+{
+  "server": "kavita",
+  "host": "http://kavita.fixture.lan",
+  "exchanges": [
+    {
+      "name": "health",
+      "method": "GET",
+      "path": "/api/health",
+      "auth": "none",
+      "status": 200,
+      "headers": {
+        "content-type": "text/plain; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 2,
+      "note": "Kavita signature probe; plain text Ok",
+      "body": "health.body"
+    },
+    {
+      "name": "libraries-unauthenticated",
+      "method": "GET",
+      "path": "/api/Library/libraries",
+      "auth": "none",
+      "status": 401,
+      "headers": {
+        "content-length": "0",
+        "server": "Kestrel",
+        "www-authenticate": "Bearer"
+      },
+      "bodyBytes": 0,
+      "body": "libraries-unauthenticated.body"
+    },
+    {
+      "name": "plugin-authenticate",
+      "method": "POST",
+      "path": "/api/Plugin/authenticate?apiKey=KAVITA_OPDS_KEY&pluginName=ShinsouX",
+      "auth": "none",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 838,
+      "note": "API key -> JWT; response also lists the opds and image-only auth keys",
+      "body": "plugin-authenticate.body"
+    },
+    {
+      "name": "libraries",
+      "method": "GET",
+      "path": "/api/Library/libraries",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 1111,
+      "body": "libraries.body"
+    },
+    {
+      "name": "series-v2",
+      "method": "POST",
+      "path": "/api/Series/v2?PageNumber=1&PageSize=20",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 4096,
+      "requestBody": {
+        "statements": [],
+        "combination": 1,
+        "sortOptions": {
+          "sortField": 1,
+          "isAscending": true
+        },
+        "limitTo": 0
+      },
+      "body": "series-v2.body"
+    },
+    {
+      "name": "series-detail",
+      "method": "GET",
+      "path": "/api/Series/2",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 1021,
+      "body": "series-detail.body"
+    },
+    {
+      "name": "volumes-chapters",
+      "method": "GET",
+      "path": "/api/Series/volumes?seriesId=2",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 9628,
+      "note": "loose chapters sit in a volume numbered -100000",
+      "body": "volumes-chapters.body"
+    },
+    {
+      "name": "volumes-volume-only",
+      "method": "GET",
+      "path": "/api/Series/volumes?seriesId=1",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 7151,
+      "note": "volume-only files are chapters numbered -100000",
+      "body": "volumes-volume-only.body"
+    },
+    {
+      "name": "chapter-info",
+      "method": "GET",
+      "path": "/api/Reader/chapter-info?chapterId=8",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 359,
+      "body": "chapter-info.body"
+    },
+    {
+      "name": "reader-image-page-0",
+      "method": "GET",
+      "path": "/api/Reader/image?chapterId=8&page=0&apiKey=KAVITA_IMAGE_KEY",
+      "auth": "none",
+      "status": 200,
+      "headers": {
+        "content-length": "3925",
+        "content-type": "image/png",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 3925,
+      "note": "0-based; image-only key is enough; no progress side effect",
+      "body": "reader-image-page-0.body"
+    },
+    {
+      "name": "reader-image-bearer-only",
+      "method": "GET",
+      "path": "/api/Reader/image?chapterId=8&page=0",
+      "auth": "header",
+      "status": 400,
+      "headers": {
+        "content-type": "application/problem+json; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 246,
+      "note": "the image endpoint ignores the bearer token",
+      "body": "reader-image-bearer-only.body"
+    },
+    {
+      "name": "reader-image-pdf",
+      "method": "GET",
+      "path": "/api/Reader/image?chapterId=9&page=0&apiKey=KAVITA_IMAGE_KEY",
+      "auth": "none",
+      "status": 404,
+      "headers": {
+        "content-type": "application/problem+json; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 162,
+      "note": "PDF pages are not rendered server-side",
+      "body": "reader-image-pdf.body"
+    },
+    {
+      "name": "progress-get",
+      "method": "GET",
+      "path": "/api/Reader/get-progress?chapterId=8",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 135,
+      "body": "progress-get.body"
+    },
+    {
+      "name": "progress-post",
+      "method": "POST",
+      "path": "/api/Reader/progress",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-length": "0",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 0,
+      "requestBody": {
+        "volumeId": 4,
+        "chapterId": 8,
+        "pageNum": 2,
+        "seriesId": 2,
+        "libraryId": 1
+      },
+      "body": "progress-post.body"
+    },
+    {
+      "name": "want-to-read",
+      "method": "POST",
+      "path": "/api/want-to-read/v2?PageNumber=1&PageSize=20",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 1032,
+      "requestBody": {
+        "statements": [],
+        "combination": 1,
+        "limitTo": 0
+      },
+      "body": "want-to-read.body"
+    },
+    {
+      "name": "opds-root",
+      "method": "GET",
+      "path": "/api/opds/KAVITA_OPDS_KEY",
+      "auth": "none",
+      "status": 200,
+      "headers": {
+        "content-length": "3147",
+        "content-type": "application/xml",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 3147,
+      "note": "Content-Type application/xml; relative hrefs",
+      "body": "opds-root.body"
+    },
+    {
+      "name": "opds-series",
+      "method": "GET",
+      "path": "/api/opds/KAVITA_OPDS_KEY/series/2",
+      "auth": "none",
+      "status": 200,
+      "headers": {
+        "content-length": "8637",
+        "content-type": "application/xml",
+        "server": "Kestrel"
+      },
+      "bodyBytes": 8637,
+      "note": "PSE attributes use the p5: prefix; titles carry a progress glyph; key in every URL",
+      "body": "opds-series.body"
+    }
+  ]
+}

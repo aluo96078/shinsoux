@@ -1,0 +1,104 @@
+{
+ "context": "https://readium.org/webpub-manifest/context.jsonld",
+ "metadata": {
+  "title": "Pixel Tales C1",
+  "conformsTo": "https://readium.org/webpub-manifest/profiles/divina",
+  "modified": "2026-11-26T18:06:33.591Z",
+  "language": "en",
+  "contributor": [
+   "Synthetic Fixture"
+  ],
+  "numberOfPages": 4,
+  "belongsTo": {
+   "series": [
+    {
+     "name": "Pixel Tales",
+     "position": 1.0,
+     "links": [
+      {
+       "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ5T1SY0",
+       "type": "application/opds+json"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "links": [
+  {
+   "rel": "self",
+   "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/manifest",
+   "type": "application/divina+json",
+   "properties": {
+    "authenticate": {
+     "href": "http://komga.fixture.lan/opds/v2/auth",
+     "type": "application/opds-authentication+json"
+    }
+   }
+  },
+  {
+   "rel": "http://opds-spec.org/acquisition",
+   "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/file",
+   "type": "application/vnd.comicbook+zip",
+   "properties": {
+    "authenticate": {
+     "href": "http://komga.fixture.lan/opds/v2/auth",
+     "type": "application/opds-authentication+json"
+    }
+   }
+  },
+  {
+   "rel": "http://www.cantook.com/api/progression",
+   "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/progression",
+   "type": "application/vnd.readium.progression+json",
+   "properties": {
+    "authenticate": {
+     "href": "http://komga.fixture.lan/opds/v2/auth",
+     "type": "application/opds-authentication+json"
+    }
+   }
+  }
+ ],
+ "images": [],
+ "readingOrder": [
+  {
+   "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/pages/1?contentNegotiation=false",
+   "type": "image/png",
+   "width": 600,
+   "height": 900
+  },
+  {
+   "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/pages/2?contentNegotiation=false",
+   "type": "image/png",
+   "width": 600,
+   "height": 900
+  },
+  {
+   "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/pages/3?contentNegotiation=false",
+   "type": "image/png",
+   "width": 600,
+   "height": 900
+  },
+  {
+   "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/pages/4?contentNegotiation=false",
+   "type": "image/png",
+   "width": 600,
+   "height": 900
+  }
+ ],
+ "resources": [
+  {
+   "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/thumbnail",
+   "type": "image/jpeg",
+   "properties": {
+    "authenticate": {
+     "href": "http://komga.fixture.lan/opds/v2/auth",
+     "type": "application/opds-authentication+json"
+    }
+   }
+  }
+ ],
+ "toc": [],
+ "landmarks": [],
+ "pageList": []
+}

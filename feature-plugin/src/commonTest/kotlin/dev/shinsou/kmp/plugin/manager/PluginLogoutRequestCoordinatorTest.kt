@@ -62,6 +62,16 @@ class PluginLogoutRequestCoordinatorTest {
         assertTrue(ExactPluginSessionOwnership.authorizesCleanup(owner, target))
         assertFalse(ExactPluginSessionOwnership.authorizesCleanup(owner, replacement))
         assertFalse(ExactPluginSessionOwnership.authorizesCleanup(null, target))
+        // Each sign-in's record carries an ID of its own, for the same target.
+        val first = ExactPluginSessionOwnership.ownerValue(target)
+        val second = ExactPluginSessionOwnership.ownerValue(target)
+        assertTrue(first != second)
+        assertTrue(ExactPluginSessionOwnership.authorizesCleanup(first, target))
+        assertFalse(ExactPluginSessionOwnership.authorizesCleanup(first, replacement))
+        assertFalse(ExactPluginSessionOwnership.authorizesCleanup(owner + "#", target))
+        assertFalse(ExactPluginSessionOwnership.authorizesCleanup(owner + "#" + "z".repeat(32), target))
+        assertFalse(ExactPluginSessionOwnership.authorizesCleanup(owner + "#" + "A".repeat(32), target))
+        assertFalse(ExactPluginSessionOwnership.authorizesCleanup(ExactPluginSessionOwnership.ownerValue(replacement), target))
     }
 
     private fun confirmation(eventId: String, sourceId: String) = PluginLogoutConfirmation(

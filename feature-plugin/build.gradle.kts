@@ -47,6 +47,10 @@ kotlin {
             implementation(libs.kotlinx.coroutines.test)
             implementation(libs.ktor.client.mock)
         }
+        iosMain.dependencies {
+            // ADR-0014 §5.4: the self-hosted server client installs its certificate pin in Darwin's challenge handler.
+            implementation(libs.ktor.client.darwin)
+        }
         val jvmCommonMain by getting {
             dependencies {
                 // The plugin network's pinned-DNS OkHttp client (PlatformPluginNetwork.jvm.kt).

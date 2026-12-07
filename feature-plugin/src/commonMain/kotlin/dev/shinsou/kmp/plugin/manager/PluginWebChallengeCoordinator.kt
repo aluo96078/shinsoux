@@ -248,48 +248,100 @@ internal class PluginWebChallengeCoordinator(
     }
 
     /**
-     * PluginStorage has no cross-key transaction primitive. Snapshot every touched value and
-     * restore both values and true absence on failure. If even rollback fails, unload the reviewed
-     * runtime so residual bytes cannot be consumed in this process. The UA is always written last
-     * and restored last as a commit marker convention.
+     * Cookies go in one by one inside this import's cookie session; the preferences, the UA and
+     * the closing session renewal go in as one session-guarded step ([PluginStorage.commitInCookieSession]).
+     * Snapshot every touched value and restore both values and true absence on failure. If even
+     * rollback fails, unload the reviewed runtime so residual bytes cannot be consumed in this process.
      */
-    @Suppress("SuspendFunSwallowedCancellation") // Runs under NonCancellable and rethrows the write failure after rolling back.
+    // Runs under NonCancellable and rethrows the write failure after rolling back; each ownership check is one branch.
+    @Suppress("SuspendFunSwallowedCancellation", "CyclomaticComplexMethod")
     private suspend fun commitWebChallengeSession(
         grant: WebChallengeGrant,
         cookies: List<PluginCookie>,
         localStorage: Map<String, String>,
         userAgent: String,
     ) = withContext(NonCancellable) {
-        val previousCookies = grant.storage.getCookies(grant.storageId)
-        val previousStorage = localStorage.keys.associateWith {
-            grant.storage.getPreference(grant.storageId, it)
+        // A browser sign-in (perhaps as another account) is a sign-in too: a new cookie session
+        // before the imported cookies are written and again after, so no request begun before or
+        // while they are written sends them or changes them with its response. The first one comes
+        // before anything is written: when it fails there is nothing to roll back, so nothing is.
+        // The session this import owns, as renewed (one step, so never a sign-out's started just
+        // after): a rollback puts the earlier jar back only while it still is, never over a
+        // sign-out (another instance's included) that came meanwhile.
+        val owned = grant.storage.renewCookieSession(grant.storageId)
+        // What a rollback puts back, read once the session is this import's: never a jar a sign-out
+        // (another instance's) cleared before the import began. A read that fails ends the import
+        // before anything is written, with the session moved on once more while it is still its own:
+        // no request begun during it outlives it.
+        val snapshot = runCatchingCancellable {
+            Triple(
+                grant.storage.getCookies(grant.storageId),
+                localStorage.keys.associateWith { grant.storage.getPreference(grant.storageId, it) },
+                grant.storage.getWebChallengeUserAgent(grant.storageId),
+            )
+        }.getOrElse { failure ->
+            runCatchingCancellable { grant.storage.renewCookieSessionIf(grant.storageId, owned) }
+                .exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
         }
-        val previousUserAgent = grant.storage.getWebChallengeUserAgent(grant.storageId)
+        val (previousCookies, previousStorage, previousUserAgent) = snapshot
+        if (grant.storage.cookieSession(grant.storageId) != owned) throw WebChallengeSessionLost()
         try {
-            cookies.forEach { grant.storage.setCookie(grant.storageId, it) }
-            localStorage.forEach { (key, value) -> grant.storage.setPreference(grant.storageId, key, value) }
-            grant.storage.setWebChallengeUserAgent(grant.storageId, userAgent)
+            // The cookies, the preferences, the User-Agent and the session after them in one step of the
+            // store, and only while the session is still this import's: after a sign-out (or another
+            // sign-in) meanwhile nothing of it is written, so a newer session never keeps part of it.
+            grant.storage.commitInCookieSession(grant.storageId, owned, localStorage, userAgent, cookies)
+                ?: throw WebChallengeSessionLost()
+        } catch (lost: WebChallengeSessionLost) {
+            // Another session is the source's now: its cookies, preferences and runtime are its own,
+            // so nothing is put back or cleared; the import just did not happen.
+            throw lost
         } catch (writeFailure: Throwable) {
+            // Put back, or cleared when that fails, only while the session is still this import's:
+            // a newer one (a sign-out or sign-in, here or elsewhere) is never undone or erased.
+            // A session that cannot be read is not known to be this import's: nothing is touched.
+            if (!runCatchingCancellable { grant.storage.cookieSession(grant.storageId) == owned }.getOrDefault(false)) throw writeFailure
+            // The session the rollback itself moves to (clearing starts one): a fallback clean-up
+            // below runs only while it is still that one.
+            var expected = owned
             val rollbackFailure = runCatchingCancellable {
-                grant.storage.clearCookies(grant.storageId)
-                previousCookies.forEach { grant.storage.setCookie(grant.storageId, it) }
-                previousStorage.forEach { (key, value) ->
-                    if (value == null) grant.storage.removePreference(grant.storageId, key)
-                    else grant.storage.setPreference(grant.storageId, key, value)
+                // A session of its own, read in the same step (never one another instance started
+                // just after), then the jar emptied and refilled only inside it: a sign-out meanwhile
+                // stops every write that follows.
+                expected = grant.storage.renewCookieSession(grant.storageId)
+                grant.storage.getCookies(grant.storageId).forEach { cookie ->
+                    check(grant.storage.deleteCookieExactInSession(grant.storageId, expected, cookie.name, cookie.domain, cookie.path)) {
+                        "Another session took over while rolling back"
+                    }
                 }
-                if (previousUserAgent == null) grant.storage.clearWebChallengeUserAgent(grant.storageId)
-                else grant.storage.setWebChallengeUserAgent(grant.storageId, previousUserAgent)
+                previousCookies.forEach { cookie ->
+                    check(grant.storage.setCookieInSession(grant.storageId, expected, cookie)) { "Another session took over while rolling back" }
+                }
+                // Preferences, the User-Agent and a new session after them (so no request begun while
+                // they were put back changes them later) in one step, only while the session is still
+                // the rollback's: a newer sign-in's is left as it is.
+                expected = checkNotNull(grant.storage.commitInCookieSession(grant.storageId, expected, previousStorage, previousUserAgent)) {
+                    "Another session took over while rolling back"
+                }
             }.exceptionOrNull()
-            if (rollbackFailure != null) {
+            val stillOwned = runCatchingCancellable { grant.storage.cookieSession(grant.storageId) == expected }.getOrDefault(false)
+            if (rollbackFailure != null && !stillOwned) {
+                // Another session took over while rolling back: it is left as it is.
                 writeFailure.addSuppressed(rollbackFailure)
-                runCatchingCancellable { grant.storage.clearCookies(grant.storageId) }
-                    .exceptionOrNull()?.let(writeFailure::addSuppressed)
-                grant.requiredLocalStorageKeys.forEach { key ->
-                    runCatchingCancellable { grant.storage.removePreference(grant.storageId, key) }
-                        .exceptionOrNull()?.let(writeFailure::addSuppressed)
-                }
-                runCatchingCancellable { grant.storage.clearWebChallengeUserAgent(grant.storageId) }
-                    .exceptionOrNull()?.let(writeFailure::addSuppressed)
+            } else if (rollbackFailure != null) {
+                writeFailure.addSuppressed(rollbackFailure)
+                // Cleared, then the required preferences removed, each step only while the session is
+                // still the one before it: a newer sign-in's (another instance's included) is not erased.
+                runCatchingCancellable {
+                    grant.storage.clearCookiesInSession(grant.storageId, expected)?.let { cleared ->
+                        grant.storage.commitInCookieSession(
+                            grant.storageId,
+                            cleared,
+                            grant.requiredLocalStorageKeys.associateWith { null },
+                            null,
+                        )
+                    }
+                }.exceptionOrNull()?.let(writeFailure::addSuppressed)
                 state.nativeArtifactIdentities.remove(grant.sourceKey.packageId)
                 state.nativeLifecycleRuntimes.remove(grant.sourceKey.packageId)
                 runCatchingCancellable { state.extensionRegistryV2.uninstall(grant.sourceKey.packageId) }
@@ -299,6 +351,9 @@ internal class PluginWebChallengeCoordinator(
             throw writeFailure
         }
     }
+
+    /** The source's cookie session moved on (a sign-out or sign-in) while a browser session was imported. */
+    private class WebChallengeSessionLost : IllegalStateException("The source signed out or in while the browser session was imported")
 
     private fun canonicalWebChallengeOrigin(value: String?): String? = value?.let { raw ->
         runCatching {

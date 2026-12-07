@@ -1,0 +1,79 @@
+{
+  "server": "codex",
+  "host": "http://codex.fixture.lan",
+  "exchanges": [
+    {
+      "name": "opds1-root",
+      "method": "GET",
+      "path": "/opds/v1.2/",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "content-type": "application/xml",
+        "server": "codex/2.8.1",
+        "content-length": "4881"
+      },
+      "bodyBytes": 4881,
+      "note": "navigation; sort options appear as entries in acquisition feeds",
+      "body": "opds1-root.body"
+    },
+    {
+      "name": "opds1-series",
+      "method": "GET",
+      "path": "/opds/v1.2/series/1?topCollection=series",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "content-type": "application/xml",
+        "server": "codex/2.8.1",
+        "content-length": "15245"
+      },
+      "bodyBytes": 15245,
+      "note": "multi-line attributes; PSE type says jpeg",
+      "body": "opds1-series.body"
+    },
+    {
+      "name": "pse-page-0",
+      "method": "GET",
+      "path": "/opds/bin/c/1/0/page.jpg",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "content-type": "image/jpeg",
+        "server": "codex/2.8.1",
+        "content-length": "3925"
+      },
+      "bodyBytes": 3925,
+      "note": "Content-Type image/jpeg but the bytes are PNG",
+      "body": "pse-page-0.body"
+    },
+    {
+      "name": "pse-page-out-of-range",
+      "method": "GET",
+      "path": "/opds/bin/c/1/4/page.jpg",
+      "auth": "basic",
+      "status": 404,
+      "headers": {
+        "content-type": "application/json",
+        "server": "codex/2.8.1",
+        "content-length": "105"
+      },
+      "bodyBytes": 105,
+      "body": "pse-page-out-of-range.body"
+    },
+    {
+      "name": "opds2-root",
+      "method": "GET",
+      "path": "/opds/v2.0/",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "content-type": "application/opds+json",
+        "server": "codex/2.8.1",
+        "content-length": "19944"
+      },
+      "bodyBytes": 19944,
+      "body": "opds2-root.body"
+    }
+  ]
+}

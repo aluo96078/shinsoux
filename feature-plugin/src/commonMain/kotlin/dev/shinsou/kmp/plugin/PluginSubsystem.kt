@@ -14,6 +14,7 @@ import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.domain.model.SourceKey
 import dev.shinsou.kmp.files.AppFileSystem
 import dev.shinsou.kmp.files.KeyValueStore
+import dev.shinsou.kmp.files.TransactionalKeyValueStore
 import dev.shinsou.kmp.plugin.events.BoundedPluginDiagnosticLog
 import dev.shinsou.kmp.plugin.events.ExactSourceRefreshInvalidations
 import dev.shinsou.kmp.plugin.events.KeyValuePluginEventGrantAdmission
@@ -53,6 +54,10 @@ import dev.shinsou.kmp.plugin.manager.PluginLogoutRequestCoordinator
 import dev.shinsou.kmp.plugin.manager.PluginManager
 import dev.shinsou.kmp.plugin.manager.pluginSystemEventHostPorts
 import dev.shinsou.kmp.plugin.model.isDeveloperInstallKey
+import dev.shinsou.kmp.plugin.server.ServerHostResolver
+import dev.shinsou.kmp.plugin.server.ServerSourceRuntimeHost
+import dev.shinsou.kmp.plugin.server.ServerSourceStore
+import dev.shinsou.kmp.plugin.server.defaultServerCatalogFactory
 import dev.shinsou.kmp.plugin.network.ConfiguredPluginProxyResolver
 import dev.shinsou.kmp.plugin.network.ConfiguredPluginUserAgentProvider
 import dev.shinsou.kmp.plugin.network.KtorPluginHttpTransport
@@ -124,14 +129,14 @@ public class PluginSubsystem private constructor(
      */
     public class PlatformInputs(
         public val httpClient: HttpClient,
-        public val keyValueStore: KeyValueStore,
+        public val keyValueStore: TransactionalKeyValueStore,
         public val fileSystem: AppFileSystem,
         public val runtimeFactory: ScriptPluginRuntimeFactory,
         public val browserSessionTransport: PluginBrowserSessionTransport,
         public val browserUserAgentProvider: PluginUserAgentProvider,
     )
 
-    private val keyValueStore: KeyValueStore = platform.keyValueStore
+    private val keyValueStore: TransactionalKeyValueStore = platform.keyValueStore
     private val fileSystem: AppFileSystem = platform.fileSystem
     private val browserSessionTransport: PluginBrowserSessionTransport = platform.browserSessionTransport
 
@@ -285,6 +290,15 @@ public class PluginSubsystem private constructor(
         // [browse] is opened later; this runs only when a chapter is loaded.
         awaitInstalledSources = { browse.awaitInstalledSources() },
     )
+    /** ADR-0014: self-hosted servers (OPDS, Komga, Kavita, Suwayomi) as host-native v2 sources. */
+    @OptIn(dev.shinsou.kmp.plugin.v2.ExtensionImplementationApi::class)
+    private val serverSources: ServerSourceRuntimeHost = ServerSourceRuntimeHost(
+        store = ServerSourceStore(keyValueStore),
+        resolver = ServerHostResolver { host -> platformPluginHostResolver.resolve(host) },
+        catalogFactory = defaultServerCatalogFactory(),
+        install = { runtime -> pluginManager.installExtensionRuntimeV2(runtime, replace = true) },
+        uninstall = { packageId -> pluginManager.uninstallExtensionRuntimeV2(packageId) },
+    )
     private var browseAdapter: PluginBrowseAdapter? = null
     private var proxySecretPersistenceJob: Job? = null
 
@@ -348,8 +362,10 @@ public class PluginSubsystem private constructor(
                         durableGrant = foundation.rightsGrants::find,
                         nowEpochMillis = { Clock.System.now().toEpochMilliseconds() },
                     ),
-                    resourceFetcher = PluginNetworkExtensionResourceFetcherV2(
-                        contentScope = pluginManager::contentNetworkScopeForSource,
+                    // ADR-0014 §5.2: server sources fetch through their own client; every other source
+                    // keeps the plugin content plane.
+                    resourceFetcher = serverSources.routing(
+                        PluginNetworkExtensionResourceFetcherV2(contentScope = pluginManager::contentNetworkScopeForSource),
                     ),
                     nowEpochMillis = { Clock.System.now().toEpochMilliseconds() },
                     localUnitProgress = repository::extensionLocalUnitProgress,
@@ -357,6 +373,7 @@ public class PluginSubsystem private constructor(
                 )
             },
             fileSystem = fileSystem,
+            serverSources = serverSources,
         ).also { browseAdapter = it }
     }
 
@@ -468,6 +485,11 @@ public class PluginSubsystem private constructor(
         }
     }
 
+    /** Startup: installs the saved self-hosted servers as sources (ADR-0014); one failing server never stops the rest. */
+    public suspend fun startServerSources() {
+        serverSources.start()
+    }
+
     /**
      * Startup: moves a proxy key still held in the settings snapshot to the protected store, puts
      * the protected value back into the settings (where the plugin network reads it), then keeps
@@ -508,9 +530,25 @@ public class PluginSubsystem private constructor(
         pluginEventUiJob.cancelAndJoin()
     }
 
-    /** Close: closes the package runtimes. */
+    /**
+     * Close: closes every server source's clients, then the package runtimes. Server sources go
+     * first: once closed they register nothing, so the registry that closes next holds every
+     * server runtime that was ever installed (ADR-0014 §5.2).
+     */
+    @Suppress("TooGenericExceptionCaught", "SuspendFunSwallowedCancellation") // both steps always run; the first failure, cancellation included, is thrown with the second added to it
     public suspend fun closeRuntimes() {
-        pluginManager.close()
+        var failure: Throwable? = null
+        try {
+            serverSources.close()
+        } catch (error: Throwable) {
+            failure = error
+        }
+        try {
+            pluginManager.close()
+        } catch (error: Throwable) {
+            failure?.addSuppressed(error) ?: run { failure = error }
+        }
+        failure?.let { throw it }
     }
 
     /** Close: closes the platform browser sessions. */

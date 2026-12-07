@@ -1,0 +1,47 @@
+[
+ {
+  "number": 1,
+  "fileName": "1",
+  "mediaType": "image/jpeg",
+  "width": 3200,
+  "height": 4800,
+  "sizeBytes": null,
+  "size": ""
+ },
+ {
+  "number": 2,
+  "fileName": "2",
+  "mediaType": "image/jpeg",
+  "width": 3200,
+  "height": 4800,
+  "sizeBytes": null,
+  "size": ""
+ },
+ {
+  "number": 3,
+  "fileName": "3",
+  "mediaType": "image/jpeg",
+  "width": 3200,
+  "height": 4800,
+  "sizeBytes": null,
+  "size": ""
+ },
+ {
+  "number": 4,
+  "fileName": "4",
+  "mediaType": "image/jpeg",
+  "width": 3200,
+  "height": 4800,
+  "sizeBytes": null,
+  "size": ""
+ },
+ {
+  "number": 5,
+  "fileName": "5",
+  "mediaType": "image/jpeg",
+  "width": 3200,
+  "height": 4800,
+  "sizeBytes": null,
+  "size": ""
+ }
+]

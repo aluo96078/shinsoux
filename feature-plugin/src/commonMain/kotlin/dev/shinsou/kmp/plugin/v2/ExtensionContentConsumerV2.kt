@@ -8,6 +8,7 @@ import dev.shinsou.kmp.content.acquisition.EpubAcquisitionRequest
 import dev.shinsou.kmp.content.acquisition.EpubAcquisitionService
 import dev.shinsou.kmp.content.acquisition.EpubArchiveExtractor
 import dev.shinsou.kmp.content.acquisition.ImageSequenceAcquisitionRequest
+import dev.shinsou.kmp.content.acquisition.ImageSequenceAcquisitionPolicy
 import dev.shinsou.kmp.content.acquisition.ImageSequenceAcquisitionService
 import dev.shinsou.kmp.content.acquisition.LocalAcquisitionIdentityDeriver
 import dev.shinsou.kmp.content.acquisition.LocalAcquisitionTarget
@@ -269,6 +270,7 @@ internal class ExtensionContentConsumerV2(
     private val syncedReading: (SourceKey, remotePublicationId: String) -> ExtensionSyncedReadingV2? = { _, _ -> null },
     private val identityDeriver: LocalAcquisitionIdentityDeriver = LocalAcquisitionIdentityDeriver(),
     private val epubArchiveExtractor: EpubArchiveExtractor = BoundedEpubArchiveExtractor(),
+    private val imagePolicy: ImageSequenceAcquisitionPolicy = ImageSequenceAcquisitionPolicy(),
 ) {
     private val ownerToken: Any = Any()
 
@@ -775,6 +777,9 @@ internal class ExtensionContentConsumerV2(
         // Resolve every transform before network I/O. Known transforms remain typed manifest
         // metadata and are applied lazily by the reader; unknown transforms fail closed.
         val transforms = payload.pages.map { it.transform?.toContentTransform() }
+        // Every page is held until the sequence is stored: the total limit is enforced as each page
+        // arrives, so an oversized chapter stops at the first page over it, not after all are held.
+        var heldBytes = 0L
         val pages = payload.pages.map { page ->
             val declaredMediaType = page.mediaType.lowercase()
             require(
@@ -789,6 +794,11 @@ internal class ExtensionContentConsumerV2(
                 verifyMediaType = false,
             )
             val storedMediaType = resolveFetchedImageMediaType(declaredMediaType, fetched.mediaType)
+            // Judged by its size before a copy of it is made.
+            val size = fetched.byteSize.toLong()
+            require(size <= imagePolicy.maximumPageBytes) { "Local image exceeds the page size limit" }
+            require(heldBytes <= imagePolicy.maximumTotalBytes - size) { "Image sequence exceeds the total size limit" }
+            heldBytes += size
             LocalImagePageSource(page.resourceId, storedMediaType, fetched.copyBytes())
         }
         val target = target(selection, payload.representationId)
@@ -799,6 +809,7 @@ internal class ExtensionContentConsumerV2(
             ImageSequenceAcquisitionService(
                 blobStore = StableExtensionBlobStore(foundation.blobStore, target.stableImportId),
                 identityDeriver = identityDeriver,
+                policy = imagePolicy,
                 authorizeOfflineStore = { byteCount ->
                     require(byteCount == totalBytes) { "Extension image aggregate changed byte size" }
                 },

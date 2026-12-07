@@ -1,0 +1,64 @@
+[
+ {
+  "lastScanned": "2026-11-26T18:19:33.7644552",
+  "coverImage": null,
+  "folderWatching": false,
+  "includeInDashboard": false,
+  "includeInRecommended": true,
+  "manageCollections": false,
+  "manageReadingLists": false,
+  "includeInSearch": true,
+  "allowScrobbling": false,
+  "folders": [
+   "/library/books"
+  ],
+  "collapseSeriesRelationships": false,
+  "libraryFileTypes": [
+   1,
+   2,
+   3,
+   4
+  ],
+  "excludePatterns": [],
+  "allowMetadataMatching": false,
+  "enableMetadata": false,
+  "removePrefixForSortName": false,
+  "inheritWebLinksFromFirstChapter": false,
+  "defaultLanguage": "",
+  "metadataProvider": 3,
+  "id": 2,
+  "name": "Books",
+  "type": 2
+ },
+ {
+  "lastScanned": "2026-11-26T18:08:57.6502018",
+  "coverImage": null,
+  "folderWatching": false,
+  "includeInDashboard": false,
+  "includeInRecommended": true,
+  "manageCollections": false,
+  "manageReadingLists": false,
+  "includeInSearch": true,
+  "allowScrobbling": false,
+  "folders": [
+   "/library/manga"
+  ],
+  "collapseSeriesRelationships": false,
+  "libraryFileTypes": [
+   1,
+   2,
+   3,
+   4
+  ],
+  "excludePatterns": [],
+  "allowMetadataMatching": false,
+  "enableMetadata": false,
+  "removePrefixForSortName": false,
+  "inheritWebLinksFromFirstChapter": false,
+  "defaultLanguage": "",
+  "metadataProvider": 3,
+  "id": 1,
+  "name": "Manga",
+  "type": 0
+ }
+]

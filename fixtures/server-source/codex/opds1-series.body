@@ -1,0 +1,907 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
+
+
+<feed
+  xmlns="http://www.w3.org/2005/Atom"
+  xmlns:opds="http://opds-spec.org/2010/acquisition"
+  xmlns:dc="http://purl.org/dc/terms/"
+  xmlns:thr="http://purl.org/syndication/thread/1.0"
+  xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"
+  
+    xmlns:pse="http://vaemendis.net/opds-pse/ns"
+  
+  >
+<id>http://codex.fixture.lan/opds/v1.2/series/1?topCollection=series</id>
+<icon>/static/img/logo-32.webp</icon>
+<title>All Pixel Tales</title>
+<generator uri="https://codex-reader.app" version="2.8.1">Codex</generator>
+<updated>2026-11-26T18:17:14.319621+00:00</updated>
+
+
+
+<link
+  
+  rel="self"
+  href="/opds/v1.2/series/1?topCollection=series"
+  type="application/atom+xml;profile=opds-catalog;kind=acquisition"
+  
+  
+  
+  />
+
+<link
+  
+  rel="http://opds-spec.org/auth/document"
+  href="/opds/auth/v1"
+  type="application/opds-authentication+json"
+  
+  
+  
+  />
+
+<link
+  
+  rel="start"
+  href="/opds/v1.2/"
+  type="application/atom+xml;profile=opds-catalog;kind=navigation"
+  
+  
+  
+  />
+
+<link
+  
+  rel="search"
+  href="/opds/v1.2/opensearch/v1.1"
+  type="application/opensearchdescription+xml"
+  
+  
+  
+  />
+
+<link
+  
+  rel="up"
+  href="/opds/v1.2/series/1?topCollection=series"
+  type="application/atom+xml;profile=opds-catalog;kind=navigation"
+  
+  
+  
+  />
+
+
+<entry>
+  <id>/opds/v1.2/</id>
+  <title>⌂ Start of catalog</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/"
+      type="application/atom+xml;profile=opds-catalog;kind=navigation"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/series/1?topCollection=series&amp;orderBy=date</id>
+  <title>➠ Order By Date</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/series/1?topCollection=series&amp;orderBy=date"
+      type="application/atom+xml;profile=opds-catalog;kind=acquisition"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/series/1?topCollection=series&amp;orderBy=sort_name</id>
+  <title>➠ Order By Name</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/series/1?topCollection=series&amp;orderBy=sort_name"
+      type="application/atom+xml;profile=opds-catalog;kind=acquisition"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/series/1?topCollection=series&amp;orderBy=filename</id>
+  <title>➠ Order By Filename</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/series/1?topCollection=series&amp;orderBy=filename"
+      type="application/atom+xml;profile=opds-catalog;kind=acquisition"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/series/1?topCollection=series&amp;orderReverse=false</id>
+  <title>⇕ Order Ascending</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/series/1?topCollection=series&amp;orderReverse=false"
+      type="application/atom+xml;profile=opds-catalog;kind=acquisition"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/series/1?topCollection=series&amp;orderReverse=true</id>
+  <title>⇕ Order Descending</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/series/1?topCollection=series&amp;orderReverse=true"
+      type="application/atom+xml;profile=opds-catalog;kind=acquisition"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/comics/1?topCollection=series</id>
+  <title>Pixel Tales #1 Pixel Tales C1</title>
+  
+    <link
+      rel="http://opds-spec.org/image/thumbnail"
+      href="/opds/bin/c/1/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/image"
+      href="/opds/bin/c/1/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/acquisition"
+      href="/opds/bin/c/1/download/Pixel+Tales+c001.cbz"
+      type="application/vnd.comicbook+zip"
+      
+      
+        length="16634"
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://vaemendis.net/opds-pse/stream"
+      href="/opds/bin/c/1/{pageNumber}/page.jpg?bookmark=1"
+      type="image/jpeg"
+      
+      
+      
+        pse:count="4"
+      
+      
+        pse:lastRead="2"
+      
+      
+        pse:lastReadDate="2026-11-26T18:16:20.160468Z"
+      
+      />
+  
+    <link
+      rel="alternate"
+      href="/opds/v1.2/comics/1?topCollection=series&amp;opdsMetadata=1"
+      type="application/atom+xml;type=entry;profile=opds-catalog"
+      
+        thr:count="1"
+      
+      
+      
+      
+      
+      />
+  
+  
+    <dc:issued>0001-01-01</dc:issued>
+  
+  
+    <published>2026-11-26T18:15:43.311435+00:00</published>
+  
+  
+  <updated>2026-11-26T18:15:43.311533+00:00</updated>
+  
+  
+    <dc:language>English</dc:language>
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/comics/10?topCollection=series</id>
+  <title>Pixel Tales #1 Pixel Tales C1</title>
+  
+    <link
+      rel="http://opds-spec.org/image/thumbnail"
+      href="/opds/bin/c/10/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/image"
+      href="/opds/bin/c/10/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/acquisition"
+      href="/opds/bin/c/10/download/Chapter+1.cbz"
+      type="application/vnd.comicbook+zip"
+      
+      
+        length="16634"
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://vaemendis.net/opds-pse/stream"
+      href="/opds/bin/c/10/{pageNumber}/page.jpg?bookmark=1"
+      type="image/jpeg"
+      
+      
+      
+        pse:count="4"
+      
+      
+      
+      />
+  
+    <link
+      rel="alternate"
+      href="/opds/v1.2/comics/10?topCollection=series&amp;opdsMetadata=1"
+      type="application/atom+xml;type=entry;profile=opds-catalog"
+      
+        thr:count="1"
+      
+      
+      
+      
+      
+      />
+  
+  
+    <dc:issued>0001-01-01</dc:issued>
+  
+  
+    <published>2026-11-26T18:15:43.311523+00:00</published>
+  
+  
+  <updated>2026-11-26T18:15:43.311552+00:00</updated>
+  
+  
+    <dc:language>English</dc:language>
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/comics/2?topCollection=series</id>
+  <title>Pixel Tales #2 Pixel Tales C2</title>
+  
+    <link
+      rel="http://opds-spec.org/image/thumbnail"
+      href="/opds/bin/c/2/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/image"
+      href="/opds/bin/c/2/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/acquisition"
+      href="/opds/bin/c/2/download/Pixel+Tales+c002.cbz"
+      type="application/vnd.comicbook+zip"
+      
+      
+        length="16535"
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://vaemendis.net/opds-pse/stream"
+      href="/opds/bin/c/2/{pageNumber}/page.jpg?bookmark=1"
+      type="image/jpeg"
+      
+      
+      
+        pse:count="4"
+      
+      
+      
+      />
+  
+    <link
+      rel="alternate"
+      href="/opds/v1.2/comics/2?topCollection=series&amp;opdsMetadata=1"
+      type="application/atom+xml;type=entry;profile=opds-catalog"
+      
+        thr:count="1"
+      
+      
+      
+      
+      
+      />
+  
+  
+    <dc:issued>0001-01-01</dc:issued>
+  
+  
+    <published>2026-11-26T18:15:43.311460+00:00</published>
+  
+  
+  <updated>2026-11-26T18:15:43.311535+00:00</updated>
+  
+  
+    <dc:language>English</dc:language>
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/comics/11?topCollection=series</id>
+  <title>Pixel Tales #2 Pixel Tales C2</title>
+  
+    <link
+      rel="http://opds-spec.org/image/thumbnail"
+      href="/opds/bin/c/11/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/image"
+      href="/opds/bin/c/11/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/acquisition"
+      href="/opds/bin/c/11/download/Chapter+2.cbz"
+      type="application/vnd.comicbook+zip"
+      
+      
+        length="16535"
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://vaemendis.net/opds-pse/stream"
+      href="/opds/bin/c/11/{pageNumber}/page.jpg?bookmark=1"
+      type="image/jpeg"
+      
+      
+      
+        pse:count="4"
+      
+      
+      
+      />
+  
+    <link
+      rel="alternate"
+      href="/opds/v1.2/comics/11?topCollection=series&amp;opdsMetadata=1"
+      type="application/atom+xml;type=entry;profile=opds-catalog"
+      
+        thr:count="1"
+      
+      
+      
+      
+      
+      />
+  
+  
+    <dc:issued>0001-01-01</dc:issued>
+  
+  
+    <published>2026-11-26T18:15:43.311528+00:00</published>
+  
+  
+  <updated>2026-11-26T18:15:43.311554+00:00</updated>
+  
+  
+    <dc:language>English</dc:language>
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/comics/3?topCollection=series</id>
+  <title>Pixel Tales #3 Pixel Tales C3</title>
+  
+    <link
+      rel="http://opds-spec.org/image/thumbnail"
+      href="/opds/bin/c/3/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/image"
+      href="/opds/bin/c/3/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/acquisition"
+      href="/opds/bin/c/3/download/Pixel+Tales+c003.cbz"
+      type="application/vnd.comicbook+zip"
+      
+      
+        length="16476"
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://vaemendis.net/opds-pse/stream"
+      href="/opds/bin/c/3/{pageNumber}/page.jpg?bookmark=1"
+      type="image/jpeg"
+      
+      
+      
+        pse:count="4"
+      
+      
+        pse:lastRead="2"
+      
+      
+        pse:lastReadDate="2026-11-26T18:17:14.319621Z"
+      
+      />
+  
+    <link
+      rel="alternate"
+      href="/opds/v1.2/comics/3?topCollection=series&amp;opdsMetadata=1"
+      type="application/atom+xml;type=entry;profile=opds-catalog"
+      
+        thr:count="1"
+      
+      
+      
+      
+      
+      />
+  
+  
+    <dc:issued>0001-01-01</dc:issued>
+  
+  
+    <published>2026-11-26T18:15:43.311464+00:00</published>
+  
+  
+  <updated>2026-11-26T18:15:43.311537+00:00</updated>
+  
+  
+    <dc:language>English</dc:language>
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/comics/12?topCollection=series</id>
+  <title>Pixel Tales #3 Pixel Tales C3</title>
+  
+    <link
+      rel="http://opds-spec.org/image/thumbnail"
+      href="/opds/bin/c/12/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/image"
+      href="/opds/bin/c/12/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/acquisition"
+      href="/opds/bin/c/12/download/Chapter+3.cbz"
+      type="application/vnd.comicbook+zip"
+      
+      
+        length="16476"
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://vaemendis.net/opds-pse/stream"
+      href="/opds/bin/c/12/{pageNumber}/page.jpg?bookmark=1"
+      type="image/jpeg"
+      
+      
+      
+        pse:count="4"
+      
+      
+      
+      />
+  
+    <link
+      rel="alternate"
+      href="/opds/v1.2/comics/12?topCollection=series&amp;opdsMetadata=1"
+      type="application/atom+xml;type=entry;profile=opds-catalog"
+      
+        thr:count="1"
+      
+      
+      
+      
+      
+      />
+  
+  
+    <dc:issued>0001-01-01</dc:issued>
+  
+  
+    <published>2026-11-26T18:15:43.311530+00:00</published>
+  
+  
+  <updated>2026-11-26T18:15:43.311556+00:00</updated>
+  
+  
+    <dc:language>English</dc:language>
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/comics/4?topCollection=series</id>
+  <title>Pixel Tales #4 Pixel Tales C4</title>
+  
+    <link
+      rel="http://opds-spec.org/image/thumbnail"
+      href="/opds/bin/c/4/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/image"
+      href="/opds/bin/c/4/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/acquisition"
+      href="/opds/bin/c/4/download/Pixel+Tales+c004.cbz"
+      type="application/vnd.comicbook+zip"
+      
+      
+        length="16707"
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://vaemendis.net/opds-pse/stream"
+      href="/opds/bin/c/4/{pageNumber}/page.jpg?bookmark=1"
+      type="image/jpeg"
+      
+      
+      
+        pse:count="4"
+      
+      
+      
+      />
+  
+    <link
+      rel="alternate"
+      href="/opds/v1.2/comics/4?topCollection=series&amp;opdsMetadata=1"
+      type="application/atom+xml;type=entry;profile=opds-catalog"
+      
+        thr:count="1"
+      
+      
+      
+      
+      
+      />
+  
+  
+    <dc:issued>0001-01-01</dc:issued>
+  
+  
+    <published>2026-11-26T18:15:43.311467+00:00</published>
+  
+  
+  <updated>2026-11-26T18:15:43.311539+00:00</updated>
+  
+  
+    <dc:language>English</dc:language>
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/comics/5?topCollection=series</id>
+  <title>Pixel Tales #5 Pixel Tales C5</title>
+  
+    <link
+      rel="http://opds-spec.org/image/thumbnail"
+      href="/opds/bin/c/5/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/image"
+      href="/opds/bin/c/5/cover.webp?ts=1795716943"
+      type="image/webp"
+      
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://opds-spec.org/acquisition"
+      href="/opds/bin/c/5/download/Pixel+Tales+c005.cbz"
+      type="application/vnd.comicbook+zip"
+      
+      
+        length="16530"
+      
+      
+      
+      
+      />
+  
+    <link
+      rel="http://vaemendis.net/opds-pse/stream"
+      href="/opds/bin/c/5/{pageNumber}/page.jpg?bookmark=1"
+      type="image/jpeg"
+      
+      
+      
+        pse:count="4"
+      
+      
+      
+      />
+  
+    <link
+      rel="alternate"
+      href="/opds/v1.2/comics/5?topCollection=series&amp;opdsMetadata=1"
+      type="application/atom+xml;type=entry;profile=opds-catalog"
+      
+        thr:count="1"
+      
+      
+      
+      
+      
+      />
+  
+  
+    <dc:issued>0001-01-01</dc:issued>
+  
+  
+    <published>2026-11-26T18:15:43.311469+00:00</published>
+  
+  
+  <updated>2026-11-26T18:15:43.311541+00:00</updated>
+  
+  
+    <dc:language>English</dc:language>
+  
+  
+  
+  
+  
+</entry>
+
+</feed>

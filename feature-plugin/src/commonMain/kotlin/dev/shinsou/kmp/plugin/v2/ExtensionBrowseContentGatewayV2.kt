@@ -55,6 +55,13 @@ internal class ExtensionBrowseContentGatewayV2(
         page: Int = 0,
     ): PagedResultV2<RemoteUnitV2> = requireSource(sourceKey).units(remotePublicationId, page)
 
+    /** The units a library migration reads ([ExtensionSourceV2.migrationUnits]). */
+    public suspend fun migrationUnits(
+        sourceKey: SourceKey,
+        remotePublicationId: String,
+        page: Int,
+    ): PagedResultV2<RemoteUnitV2> = requireSource(sourceKey).migrationUnits(remotePublicationId, page)
+
     public suspend fun content(
         sourceKey: SourceKey,
         remotePublicationId: String,

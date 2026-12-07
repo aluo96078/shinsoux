@@ -47,6 +47,7 @@ import dev.shinsou.kmp.plugin.contracts.SourceSettings
 import dev.shinsou.kmp.plugin.contracts.SourceWebSession
 import dev.shinsou.kmp.plugin.contracts.BrowseRepository
 import dev.shinsou.kmp.plugin.contracts.BrowseSource
+import dev.shinsou.kmp.plugin.server.ServerSourceIdentity
 import dev.shinsou.kmp.contract.ImportedDocument
 import dev.shinsou.kmp.ui.components.EmptyState
 import dev.shinsou.kmp.ui.i18n.LocalShinsouStrings
@@ -140,7 +141,7 @@ internal fun SourcesPane(
             sourceGroupItems(group, key, key in collapsedGroups, toggleGroup, sourceRow)
         }
     }
-    sources.firstOrNull { it.identityKey == settingsSourceIdentity }?.let { source ->
+    sources.firstOrNull { it.identityKey == settingsSourceIdentity && !isHostOwnedSource(it) }?.let { source ->
         SourceSettingsDialog(
             source = source,
             settings = settings,
@@ -281,6 +282,21 @@ internal data class SourceSettingsSections(
  * Login UI is capability-driven. A stale credential from an older plugin version must not make
  * username/password controls reappear after that source stops implementing the login contract.
  */
+/**
+ * A source the app itself runs (a self-hosted server, ADR-0014): it has no plugin storage, so the
+ * plugin's settings (cookies, browser sign-in, preferences) are never offered for it; the server's
+ * own settings are in the Servers section.
+ */
+internal fun isHostOwnedSource(source: BrowseSource): Boolean =
+    source.sourceKey?.packageId?.let(ServerSourceIdentity::isHostReserved) == true
+
+/** Whether a source row offers the plugin source settings at all. */
+internal fun pluginSettingsAvailable(source: BrowseSource): Boolean {
+    if (isHostOwnedSource(source)) return false
+    val sections = sourceSettingsSections(source)
+    return source.sourceKey == null || sections.credentials || sections.preferences || source.baseUrl.isNotBlank()
+}
+
 internal fun sourceSettingsSections(source: BrowseSource): SourceSettingsSections =
     SourceSettingsSections(
         credentials = source.supportsLogin,
@@ -310,10 +326,7 @@ private fun SourceListRow(
     onSettings: () -> Unit,
 ) {
     val strings = LocalShinsouStrings.current
-    val legacyActions = source.sourceKey == null
-    val settingsSections = sourceSettingsSections(source)
-    val settingsAvailable = legacyActions || settingsSections.credentials ||
-        settingsSections.preferences || source.baseUrl.isNotBlank()
+    val settingsAvailable = pluginSettingsAvailable(source)
     var menuVisible by remember(source.identityKey) { mutableStateOf(false) }
     Surface(
         onClick = { if (source.enabled) onOpen(source) },
@@ -342,7 +355,7 @@ private fun SourceListRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (source.canSignIn) {
+            if (source.canSignIn && !isHostOwnedSource(source)) {
                 IconButton(onClick = onSettings, modifier = Modifier.testTag("source-row-login")) {
                     SourceAccountIcon(source.signedIn)
                 }

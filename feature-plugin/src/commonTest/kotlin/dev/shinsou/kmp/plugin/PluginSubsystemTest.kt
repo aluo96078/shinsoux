@@ -1,8 +1,11 @@
 package dev.shinsou.kmp.plugin
 
+import kotlinx.coroutines.currentCoroutineContext
+import dev.shinsou.kmp.plugin.storage.PluginSignInSession
 import dev.shinsou.kmp.crypto.Sha256
 import dev.shinsou.kmp.domain.content.ContentKind
 import dev.shinsou.kmp.domain.model.SourceKey
+import dev.shinsou.kmp.plugin.storage.SourceKeyPluginStorage
 import dev.shinsou.kmp.files.KeyValueStore
 import dev.shinsou.kmp.plugin.v2.BrowseOptionsSchemaV2
 import dev.shinsou.kmp.plugin.v2.BrowseOptionsV2
@@ -30,6 +33,8 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import dev.shinsou.kmp.contract.SourceLoginRequest
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -87,6 +92,7 @@ import dev.shinsou.kmp.plugin.runtime.ScriptPluginEnvironment
 import dev.shinsou.kmp.plugin.runtime.ScriptPluginRuntime
 import dev.shinsou.kmp.plugin.runtime.ScriptPluginRuntimeFactory
 import dev.shinsou.kmp.plugin.storage.BILIMANGA_MANGA_SOURCE_ID
+import dev.shinsou.kmp.plugin.storage.BoundPluginStorage
 import dev.shinsou.kmp.plugin.storage.InMemoryPluginKeyValueStore
 import dev.shinsou.kmp.plugin.storage.InMemoryPluginPackageStore
 import dev.shinsou.kmp.plugin.storage.KeyValuePluginPackageStore
@@ -183,20 +189,39 @@ class PluginSubsystemTest {
     }
 
     @Test
-    fun sourceCookieJarIsLoadedOnlyOnceForRepeatedImageRequests() = runTest {
+    fun aCookieDeletedByHandGoesInTheStepTheSessionMovesOn() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        storage.setCookie(1, PluginCookie("sid", "a", ".example.com"))
+        storage.setCookie(1, PluginCookie("keep", "b", "example.com"))
+        val before = storage.cookieSession(1)
+        val renewed = storage.renewCookieSessionDeleting(1, "sid", ".example.com")
+        // One step: the session read back is the one returned, and the cookie is already gone in it.
+        assertTrue(renewed != before)
+        assertEquals(renewed, storage.cookieSession(1))
+        assertEquals(listOf("keep"), storage.getCookies(1).map { it.name })
+        // A response to a request begun before never writes it back.
+        assertFalse(storage.setCookieInSession(1, before, PluginCookie("sid", "a", "example.com")))
+        assertEquals(listOf("keep"), storage.getCookies(1).map { it.name })
+    }
+
+    @Test
+    fun sourceCookieJarIsReadOncePerRequestAndSeesAnotherInstancesChange() = runTest {
         val persisted = InMemoryPluginKeyValueStore()
-        KeyValuePluginStorage(persisted).setCookie(
-            42,
-            PluginCookie("session", "value", "images.example"),
-        )
+        val other = KeyValuePluginStorage(persisted)
+        other.setCookie(42, PluginCookie("session", "value", "images.example"))
         val counting = CountingPluginKeyValueStore(persisted)
         val reconstructed = KeyValuePluginStorage(counting)
 
+        // The stored text is read once per request (the platform stores keep it in memory); it is
+        // decoded again only when it changed.
         repeat(20) {
             assertEquals("value", reconstructed.getCookies(42).single().value)
         }
+        assertEquals(20, counting.reads["source.42.cookies"])
 
-        assertEquals(1, counting.reads["source.42.cookies"])
+        // A sign-out by another instance is seen at the next request, never served from a cache.
+        other.clearCookies(42)
+        assertTrue(reconstructed.getCookies(42).isEmpty())
     }
 
     @Test
@@ -1137,6 +1162,433 @@ class PluginSubsystemTest {
     }
 
     @Test
+    fun aCookieSetByHandStartsANewCookieSession() = runTest {
+        val fixture = uiAdapterFixture()
+        val sourceStorage = fixture.refreshAndInstallTestExtension()
+        val before = sourceStorage.cookieSession(123)
+        // A cookie-file import, perhaps of another account: a request begun before it never overwrites it.
+        fixture.browse.setSourceCookie(123, dev.shinsou.kmp.contract.SourceCookie("sid", "account-b", ".source.example"))
+        assertTrue(sourceStorage.cookieSession(123) != before)
+        assertFalse(sourceStorage.setCookieInSession(123, before, PluginCookie("sid", "account-a", "source.example")))
+        // Deleting one by hand moves the session on too: a response begun before never brings it back.
+        val beforeDelete = sourceStorage.cookieSession(123)
+        fixture.browse.deleteSourceCookie(123, "sid", ".source.example")
+        assertTrue(sourceStorage.getCookies(123).none { it.name == "sid" })
+        assertFalse(sourceStorage.setCookieInSession(123, beforeDelete, PluginCookie("sid", "account-b", "source.example")))
+    }
+
+    @Test
+    fun aCookieSetByHandAndClearedBeforeItsSessionMovesOnIsNoSuccess() = runTest {
+        var signOutBeforeMovingOn = true
+        val fixture = uiAdapterFixture { storage ->
+            // Another instance signs the source out just after the cookie was written.
+            SignOutBeforeSessionMovesOn(storage, storage as SourceKeyPluginStorage) { signOutBeforeMovingOn }
+        }
+        val real = fixture.refreshAndInstallTestExtension()
+        assertFailsWith<IllegalStateException> {
+            fixture.browse.setSourceCookie(123, dev.shinsou.kmp.contract.SourceCookie("sid", "account-b", ".source.example"))
+        }
+        assertTrue(real.getCookies(123).isEmpty(), "the sign-out stays: ${real.getCookies(123)}")
+        val keyValues = assertNotNull(fixture.keyValues)
+        assertNull(keyValues.getString("source.123.signed-in"), "this edit never marks the source signed in")
+
+        signOutBeforeMovingOn = false
+        fixture.browse.setSourceCookie(123, dev.shinsou.kmp.contract.SourceCookie("sid", "account-b", ".source.example"))
+        assertEquals(listOf("account-b"), real.getCookies(123).map { it.value })
+        assertEquals("1", keyValues.getString("source.123.signed-in"))
+    }
+
+    @Test
+    fun aSignInStartsANewCookieSessionAndKeepsTheJar() = runTest {
+        val fixture = uiAdapterFixture()
+        val browse = fixture.browse
+        val sourceStorage = fixture.refreshAndInstallTestExtension()
+        sourceStorage.setCookie(123, PluginCookie("sid", "account-a", "source.example"))
+        val before = sourceStorage.cookieSession(123)
+        // A request begun while the sign-in runs takes the session it is in.
+        var during: String? = null
+        fixture.runtimeFactory.duringLogin = { during = sourceStorage.cookieSession(123) }
+        // Signing in as another account without signing out first: a request begun before it
+        // (holding [before]) never sends, nor changes, what the sign-in stores.
+        assertTrue(browse.saveSourceCredentials(123, "alice", "secret"))
+        val signedIn = sourceStorage.cookieSession(123)
+        assertTrue(signedIn != before)
+        // Nor does one begun while it ran: the sign-in done, the session moved on again.
+        assertNotNull(during)
+        assertTrue(during != before && during != signedIn)
+        assertFalse(sourceStorage.setCookieInSession(123, during!!, PluginCookie("sid", "refreshed-a", "source.example")))
+        assertEquals(listOf("account-a"), sourceStorage.getCookies(123).map { it.value })
+        assertFalse(sourceStorage.setCookieInSession(123, before, PluginCookie("sid", "stale", "source.example")))
+        // A failed sign-in also starts one, and ends with another: what a request begun while it
+        // ran holds is no session any more. The cookies stay.
+        during = null
+        assertFalse(browse.saveSourceCredentialsResult(123, "alice", "wrong").succeeded)
+        assertTrue(sourceStorage.cookieSession(123) != signedIn)
+        assertNotNull(during)
+        assertFalse(sourceStorage.setCookieInSession(123, during!!, PluginCookie("sid", "half-signed-in", "source.example")))
+        assertEquals(listOf("account-a"), sourceStorage.getCookies(123).map { it.value })
+    }
+
+    @Test
+    fun anOlderSignInEndingNeverMovesANewerOnesSessionOn() = runTest {
+        val fixture = uiAdapterFixture()
+        val sourceStorage = fixture.refreshAndInstallTestExtension()
+        // Another instance begins its own sign-in while this one waits for the source.
+        var newer: String? = null
+        fixture.runtimeFactory.duringLogin = { newer = sourceStorage.renewCookieSession(123) }
+        assertFalse(fixture.browse.saveSourceCredentialsResult(123, "alice", "wrong").succeeded)
+        // The older attempt ended without moving the newer one's session on: its login answer still stores.
+        assertEquals(assertNotNull(newer), sourceStorage.cookieSession(123))
+        assertTrue(sourceStorage.setCookieInSession(123, newer!!, PluginCookie("sid", "account-b", "source.example")))
+    }
+
+    @Test
+    fun anOlderSignInFailingNeverRollsBackANewerOnesCredential() = runTest {
+        val fixture = uiAdapterFixture()
+        val sourceStorage = fixture.refreshAndInstallTestExtension()
+        sourceStorage.setCredential(123, PluginCredential("before", "old"))
+        // Another instance signs in (its session, its credential) while this attempt waits for the source.
+        fixture.runtimeFactory.duringLogin = {
+            val newer = sourceStorage.renewCookieSession(123)
+            assertTrue(sourceStorage.setCredentialInCookieSession(123, newer, PluginCredential("bob", "right")))
+        }
+        assertFalse(fixture.browse.saveSourceCredentialsResult(123, "alice", "wrong").succeeded)
+        // The refused older attempt puts nothing back over the newer sign-in's credential.
+        assertEquals(PluginCredential("bob", "right"), sourceStorage.getCredential(123))
+        // Nor does an older attempt the source accepts: its credential is never stored over the newer one,
+        // and it is not reported signed in.
+        fixture.runtimeFactory.duringLogin = {
+            val newer = sourceStorage.renewCookieSession(123)
+            assertTrue(sourceStorage.setCredentialInCookieSession(123, newer, PluginCredential("dave", "right")))
+        }
+        assertFalse(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        assertEquals(PluginCredential("dave", "right"), sourceStorage.getCredential(123))
+        // An attempt that still owns its session stores its credential.
+        fixture.runtimeFactory.duringLogin = {}
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        assertEquals(PluginCredential("alice", "secret"), sourceStorage.getCredential(123))
+    }
+
+    @Test
+    fun theSourceSignsInWithTheSessionItsAttemptOwns() = runTest {
+        val fixture = uiAdapterFixture()
+        val sourceStorage = fixture.refreshAndInstallTestExtension()
+        var carried: String? = null
+        var current: String? = null
+        fixture.runtimeFactory.duringLogin = {
+            carried = currentCoroutineContext()[PluginSignInSession]?.session
+            current = sourceStorage.cookieSession(123)
+        }
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        assertEquals(assertNotNull(current), carried, "the login runs with the session the attempt's opening renewal began")
+    }
+
+    @Test
+    fun aSignInSupersededAsItEndsIsNoSuccess() = runTest {
+        var supersede = true
+        val fixture = uiAdapterFixture { storage ->
+            // Another instance moves the session on just before this attempt's closing renewal.
+            SignOutBeforeSessionMovesOn(storage, storage as SourceKeyPluginStorage) { supersede }
+        }
+        fixture.refreshAndInstallTestExtension()
+        assertFalse(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        supersede = false
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+    }
+
+    @Test
+    fun aCredentialIsWrittenOnlyInItsOwnCookieSession() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        val owned = storage.renewCookieSession(9)
+        assertTrue(storage.setCredentialInCookieSession(9, owned, PluginCredential("a", "1")))
+        val newer = storage.renewCookieSession(9)
+        assertFalse(storage.setCredentialInCookieSession(9, owned, null))
+        assertEquals(PluginCredential("a", "1"), storage.getCredential(9))
+        assertTrue(storage.setCredentialInCookieSession(9, newer, null))
+        assertNull(storage.getCredential(9))
+        val exact = BoundPluginStorage(storage, SourceKey.fromLegacy("package.cred", 10L), allowLegacyMigration = true)
+        val exactOwned = exact.renewCookieSession(10)
+        exact.renewCookieSession(10)
+        assertFalse(exact.setCredentialInCookieSession(10, exactOwned, PluginCredential("x", "y")))
+        assertNull(exact.getCredential(10))
+    }
+
+    @Test
+    fun aRefusedSignInPutsBackOnlyTheCredentialLastVerified() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        storage.setCredential(9, PluginCredential("verified", "1"))
+        // Attempt A stages what was typed; attempt B (another instance's) begins before A is answered.
+        val a = storage.renewCookieSession(9)
+        assertTrue(storage.stageCredentialInCookieSession(9, a, PluginCredential("typed-a", "?")))
+        val b = storage.renewCookieSession(9)
+        assertFalse(storage.stageCredentialInCookieSession(9, a, PluginCredential("late-a", "?")))
+        assertTrue(storage.stageCredentialInCookieSession(9, b, PluginCredential("typed-b", "?")))
+        assertEquals(PluginCredential("typed-b", "?"), storage.getCredential(9), "the source reads the staged one")
+        assertEquals(PluginCredential("verified", "1"), storage.getVerifiedCredential(9), "the mark follows the verified one")
+        // A superseded attempt takes nothing back; B, refused, puts back the verified one, never A's.
+        assertFalse(storage.unstageCredentialInCookieSession(9, a))
+        assertTrue(storage.unstageCredentialInCookieSession(9, b))
+        assertEquals(PluginCredential("verified", "1"), storage.getCredential(9))
+        // A verified write ends staging: nothing is put back over it.
+        val c = storage.renewCookieSession(9)
+        assertTrue(storage.stageCredentialInCookieSession(9, c, PluginCredential("typed-c", "?")))
+        assertTrue(storage.setCredentialInCookieSession(9, c, PluginCredential("typed-c", "?")))
+        assertFalse(storage.unstageCredentialInCookieSession(9, c), "nothing put back, so nothing to reconcile")
+        assertEquals(PluginCredential("typed-c", "?"), storage.getCredential(9))
+        // With no credential before, a refused one leaves none.
+        val none = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        val d = none.renewCookieSession(9)
+        assertTrue(none.stageCredentialInCookieSession(9, d, PluginCredential("typed-d", "?")))
+        assertNull(none.getVerifiedCredential(9), "an attempt in progress is no sign-in")
+        assertTrue(none.unstageCredentialInCookieSession(9, d))
+        assertNull(none.getCredential(9))
+        // A cookie-only change (another instance's) moves the session on: the refused attempt still
+        // puts back the credential it staged over, and nothing once a newer attempt staged its own.
+        val moved = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        moved.setCredential(9, PluginCredential("verified", "1"))
+        val g = moved.renewCookieSession(9)
+        assertTrue(moved.stageCredentialInCookieSession(9, g, PluginCredential("typed-g", "?")))
+        moved.renewCookieSession(9)
+        assertTrue(moved.unstageCredentialInCookieSession(9, g))
+        assertEquals(PluginCredential("verified", "1"), moved.getCredential(9))
+        val h = moved.renewCookieSession(9)
+        assertTrue(moved.stageCredentialInCookieSession(9, h, PluginCredential("typed-h", "?")))
+        val i = moved.renewCookieSession(9)
+        assertTrue(moved.stageCredentialInCookieSession(9, i, PluginCredential("typed-i", "?")))
+        assertFalse(moved.unstageCredentialInCookieSession(9, h))
+        assertEquals(PluginCredential("typed-i", "?"), moved.getCredential(9))
+        moved.renewCookieSession(9)
+        assertTrue(moved.unstageCredentialInCookieSession(9, i))
+        assertEquals(PluginCredential("verified", "1"), moved.getCredential(9))
+        // The exact scope does the same, the legacy credential being the one a read would give.
+        val shared = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        shared.setCredential(10, PluginCredential("legacy", "1"))
+        val exact = BoundPluginStorage(shared, SourceKey.fromLegacy("package.cred", 10L), allowLegacyMigration = true)
+        val e = exact.renewCookieSession(10)
+        assertTrue(exact.stageCredentialInCookieSession(10, e, PluginCredential("typed-e", "?")))
+        assertEquals(PluginCredential("legacy", "1"), exact.getVerifiedCredential(10))
+        val f = exact.renewCookieSession(10)
+        // Superseded before the newer attempt staged anything: e still puts back what it staged over.
+        assertTrue(exact.unstageCredentialInCookieSession(10, e))
+        assertEquals(PluginCredential("legacy", "1"), exact.getCredential(10))
+        assertTrue(exact.stageCredentialInCookieSession(10, f, PluginCredential("typed-f", "?")))
+        assertTrue(exact.unstageCredentialInCookieSession(10, f))
+        assertEquals(PluginCredential("legacy", "1"), exact.getCredential(10))
+        assertTrue(exact.stageCredentialInCookieSession(10, f, PluginCredential("typed-x", "?")))
+        val afterCookieChange = exact.renewCookieSession(10)
+        assertTrue(exact.unstageCredentialInCookieSession(10, f), "put back after a cookie-only renewal")
+        assertEquals(PluginCredential("legacy", "1"), exact.getCredential(10))
+        val f2 = afterCookieChange
+        assertTrue(exact.stageCredentialInCookieSession(10, f2, PluginCredential("typed-g", "?")))
+        assertTrue(exact.setCredentialInCookieSession(10, f2, PluginCredential("typed-g", "?")))
+        assertFalse(exact.unstageCredentialInCookieSession(10, f2))
+        assertEquals(PluginCredential("typed-g", "?"), exact.getCredential(10), "a verified one stays")
+    }
+
+    @Test
+    fun anOlderSignInNeverTakesANewerOnesSignedInMark() = runTest {
+        val fixture = uiAdapterFixture { storage ->
+            // Another instance signs in as another account just after this attempt stored its credential.
+            NewerSignInAfterCredentialStored(storage, storage as SourceKeyPluginStorage)
+        }
+        val real = fixture.refreshAndInstallTestExtension()
+        val keyValues = assertNotNull(fixture.keyValues)
+        assertFalse(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        assertEquals(PluginCredential("bob", "newer"), real.getCredential(123))
+        assertEquals("1", keyValues.getString("source.123.signed-in"), "the newer sign-in's mark stays")
+    }
+
+    @Test
+    fun aSignOutNeverClearsASignInThatBeganAfterIt() = runTest {
+        var signInDuringSignOut = false
+        val fixture = uiAdapterFixture { storage ->
+            NewerSignInAfterRenewal(storage, storage as SourceKeyPluginStorage) { signInDuringSignOut }
+        }
+        val real = fixture.refreshAndInstallTestExtension()
+        val keyValues = assertNotNull(fixture.keyValues)
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        signInDuringSignOut = true
+        // Not signed out: the caller is told, and reloads what is stored.
+        assertFailsWith<IllegalStateException> { fixture.browse.logoutSource(123) }
+        assertEquals(PluginCredential("bob", "newer"), real.getCredential(123), "the newer sign-in's credential stays")
+        assertEquals("1", keyValues.getString("source.123.signed-in"))
+        // The source signs out in the session the sign-out began.
+        signInDuringSignOut = false
+        var carried: String? = null
+        var current: String? = null
+        fixture.runtimeFactory.duringLogout = {
+            carried = currentCoroutineContext()[PluginSignInSession]?.session
+            current = real.cookieSession(123)
+        }
+        fixture.browse.logoutSource(123)
+        assertEquals(assertNotNull(current), carried)
+        // It ends with a new session: a request begun in the sign-out's (another instance's) stores nothing after it.
+        assertTrue(real.cookieSession(123) != carried)
+        assertFalse(real.setCookieInSession(123, carried!!, PluginCookie("sid", "account-a", "source.example")))
+    }
+
+    @Test
+    fun aWithdrawnMarkComesBackForASignInThatLandedMeanwhile() = runTest {
+        val fixture = uiAdapterFixture { storage ->
+            SignOutThenNewerSignIn(storage, storage as SourceKeyPluginStorage)
+        }
+        val real = fixture.refreshAndInstallTestExtension()
+        val keyValues = assertNotNull(fixture.keyValues)
+        assertFalse(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        assertEquals(PluginCredential("bob", "newer"), real.getCredential(123))
+        assertEquals("1", keyValues.getString("source.123.signed-in"), "the newer sign-in is not shown signed out")
+    }
+
+    @Test
+    fun aSignOutsMarkFollowsASignInThatLandsAsItIsWithdrawn() = runTest {
+        val fixture = uiAdapterFixture { storage ->
+            SignInAfterSignOutRead(storage, storage as SourceKeyPluginStorage)
+        }
+        val real = fixture.refreshAndInstallTestExtension()
+        val keyValues = assertNotNull(fixture.keyValues)
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        fixture.browse.logoutSource(123)
+        assertEquals(PluginCredential("bob", "newer"), real.getCredential(123))
+        assertEquals("1", keyValues.getString("source.123.signed-in"), "the newer sign-in is not shown signed out")
+    }
+
+    @Test
+    fun aSignOutNeverWithdrawsTheMarkOfABrowserSignInAfterIt() = runTest {
+        var keyValues: PluginKeyValueStoreForTest? = null
+        val fixture = uiAdapterFixture { storage ->
+            BrowserSignInAfterClear(storage, storage as SourceKeyPluginStorage) { sourceId, real ->
+                // A browser sign-in (cookies alone, another instance's): its own session, then its mark.
+                real.renewCookieSession(sourceId)
+                checkNotNull(keyValues).putString("source.$sourceId.signed-in", "1")
+            }
+        }
+        val real = fixture.refreshAndInstallTestExtension()
+        keyValues = PluginKeyValueStoreForTest(assertNotNull(fixture.keyValues))
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        // The newer sign-in began before the sign-out ended its session: the sign-out reports it did not finish.
+        assertFailsWith<IllegalStateException> { fixture.browse.logoutSource(123) }
+        assertNull(real.getCredential(123))
+        assertEquals("1", assertNotNull(fixture.keyValues).getString("source.123.signed-in"), "the browser sign-in stays shown")
+    }
+
+    @Test
+    fun aCancelledSignOutStillEndsItsSession() = runTest {
+        val fixture = uiAdapterFixture()
+        val real = fixture.refreshAndInstallTestExtension()
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        var during: String? = null
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        // The dialog closes while the source signs out.
+        fixture.runtimeFactory.duringLogout = {
+            during = real.cookieSession(123)
+            entered.complete(Unit)
+            kotlinx.coroutines.awaitCancellation()
+        }
+        val signOut = launch { fixture.browse.logoutSource(123) }
+        entered.await()
+        signOut.cancelAndJoin()
+        assertTrue(real.cookieSession(123) != assertNotNull(during))
+        assertFalse(real.setCookieInSession(123, during!!, PluginCookie("sid", "account-a", "source.example")))
+    }
+
+    @Test
+    fun aSourceSignOutFailureStaysTheOneReportedWhenEndingTheSessionFailsToo() = runTest {
+        var failRenewal = false
+        val fixture = uiAdapterFixture { storage -> FailingSessionRenewal(storage, storage as SourceKeyPluginStorage) { failRenewal } }
+        fixture.refreshAndInstallTestExtension()
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        fixture.runtimeFactory.duringLogout = {
+            failRenewal = true
+            throw IllegalStateException("the source could not sign out")
+        }
+        val failure = assertFailsWith<IllegalStateException> { fixture.browse.logoutSource(123) }
+        assertEquals("the source could not sign out", failure.message)
+        assertTrue(failure.suppressedExceptions.any { it.message == "storage could not renew" }, "the session failure is kept with it")
+    }
+
+    @Test
+    fun aSourceSignOutFailureStaysTheOneReportedWhenClearingTheCredentialFailsToo() = runTest {
+        var failClear = false
+        val fixture = uiAdapterFixture { storage -> FailingCredentialClear(storage, storage as SourceKeyPluginStorage) { failClear } }
+        val real = fixture.refreshAndInstallTestExtension()
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        val signedIn = real.cookieSession(123)
+        fixture.runtimeFactory.duringLogout = {
+            failClear = true
+            throw IllegalStateException("the source could not sign out")
+        }
+        val failure = assertFailsWith<IllegalStateException> { fixture.browse.logoutSource(123) }
+        assertEquals("the source could not sign out", failure.message)
+        assertTrue(failure.suppressedExceptions.any { it.message == "storage could not clear" })
+        assertTrue(real.cookieSession(123) != signedIn, "the session is ended all the same")
+    }
+
+    @Test
+    fun aVerifiedCredentialStoredBeforeItsWriteFailedIsASignIn() = runTest {
+        val fixture = uiAdapterFixture { storage -> CommitThenFail(storage, storage as SourceKeyPluginStorage) }
+        val real = fixture.refreshAndInstallTestExtension()
+        // Its time ran out after the record was committed: what is stored is what was verified.
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        assertEquals(PluginCredential("alice", "secret"), real.getCredential(123))
+        assertEquals("1", assertNotNull(fixture.keyValues).getString("source.123.signed-in"))
+    }
+
+    @Test
+    fun theSettingsShowAndMarkOnlyAVerifiedCredential() = runTest {
+        val fixture = uiAdapterFixture()
+        val real = fixture.refreshAndInstallTestExtension()
+        // Another instance's sign-in is under way: what it typed is staged, not yet verified.
+        val attempt = real.renewCookieSession(123)
+        assertTrue(real.stageCredentialInCookieSession(123, attempt, PluginCredential("typed", "?")))
+        val secrets = fixture.browse.loadSourceSecrets(123)
+        assertNull(secrets.secrets.credential, "an attempt still under way is not shown")
+        assertNull(assertNotNull(fixture.keyValues).getString("source.123.signed-in"), "nor marked signed in")
+    }
+
+    @Test
+    fun aCookieEditKeepsItsOwnFailureWhenEndingTheSessionFailsToo() = runTest {
+        var failing = false
+        val fixture = uiAdapterFixture { storage -> FailingCookieEdit(storage, storage as SourceKeyPluginStorage) { failing } }
+        fixture.refreshAndInstallTestExtension()
+        failing = true
+        val failure = assertFailsWith<IllegalStateException> {
+            fixture.browse.setSourceCookie(123, dev.shinsou.kmp.contract.SourceCookie("sid", "account-b", ".source.example"))
+        }
+        assertEquals("storage could not store the cookie", failure.message)
+        assertTrue(failure.suppressedExceptions.any { it.message == "storage could not renew" })
+    }
+
+    @Test
+    fun aSignOutStartsANewCookieSession() = runTest {
+        val fixture = uiAdapterFixture()
+        val real = fixture.refreshAndInstallTestExtension()
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        val signedIn = real.cookieSession(123)
+        fixture.browse.logoutSource(123)
+        // A sign-in still under way (another instance's) can no longer store its credential.
+        assertTrue(real.cookieSession(123) != signedIn)
+        assertFalse(real.setCredentialInCookieSession(123, signedIn, PluginCredential("alice", "secret")))
+        assertNull(real.getCredential(123))
+    }
+
+    @Test
+    fun aSignInSignedOutAsItEndsLeavesNoSignedInMark() = runTest {
+        var signOut = true
+        val fixture = uiAdapterFixture { storage ->
+            // Another instance signs the source out just after this attempt stored its credential.
+            SignOutAfterCredentialStored(storage, storage as SourceKeyPluginStorage) { signOut }
+        }
+        val real = fixture.refreshAndInstallTestExtension()
+        val keyValues = assertNotNull(fixture.keyValues)
+        assertFalse(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        assertNull(real.getCredential(123))
+        assertNull(keyValues.getString("source.123.signed-in"), "the sign-out's mark stays")
+        signOut = false
+        assertTrue(fixture.browse.saveSourceCredentialsResult(123, "alice", "secret").succeeded)
+        assertEquals("1", keyValues.getString("source.123.signed-in"))
+    }
+
+    @Test
     fun uiAdapterBrowseAndThumbnailLoadingUseScopedContentPlane() = runTest {
         val fixture = uiAdapterFixture()
         val browse = fixture.browse
@@ -1311,9 +1763,10 @@ private class UiAdapterFixture(
     val runtimeFactory: RecordingRuntimeFactory,
     val loginRequests: PluginLoginRequestCoordinator,
     val indexRequestCount: () -> Int,
+    val keyValues: InMemoryPluginKeyValueStore? = null,
 )
 
-private suspend fun uiAdapterFixture(): UiAdapterFixture {
+private suspend fun uiAdapterFixture(wrapStorage: (PluginStorage) -> PluginStorage = { it }): UiAdapterFixture {
     val index = """[{"id":"all.test","name":"Test","version":"1.0.0","versionCode":1,
         "lang":"all","nsfw":0,"runtimePermissions":["EXECUTE_SCRIPT","NETWORK","COOKIE_STORAGE","CREDENTIAL_ACCESS","LOGIN_PROMPT","FAVORITE_MUTATION","BROWSER_CHALLENGE"],"scriptUrl":"plugins/all.test.js","sources":[
         {"name":"Test Source","lang":"all","id":123,"baseUrl":"https://source.example",
@@ -1373,7 +1826,7 @@ private suspend fun uiAdapterFixture(): UiAdapterFixture {
                 requestGate = PerHostRequestGate(PluginRateLimitProvider { PluginRateLimit(1, 0) }),
                 hostResolver = PluginHostResolver { listOf("93.184.216.34") },
             ),
-            storage,
+            wrapStorage(storage),
             loginRequester = loginRequests,
         ),
         executionAdmissionMode = PluginExecutionAdmissionMode.UNSAFE_DEVELOPER_COMPATIBILITY,
@@ -1402,6 +1855,7 @@ private suspend fun uiAdapterFixture(): UiAdapterFixture {
         runtimeFactory = runtimeFactory,
         loginRequests = loginRequests,
         indexRequestCount = { indexRequestCount },
+        keyValues = kv,
     )
 }
 
@@ -1535,6 +1989,10 @@ private class RecordingRuntimeFactory(
 ) : ScriptPluginRuntimeFactory {
     var runtime: RecordingRuntime? = null
     val createdPluginIds = mutableListOf<String>()
+    /** Runs inside every sign-in of a runtime this factory makes, as a request of the plugin would. */
+    var duringLogin: suspend () -> Unit = {}
+    /** Runs inside every sign-out of a runtime this factory makes. */
+    var duringLogout: suspend () -> Unit = {}
     val runtimes = mutableMapOf<String, RecordingRuntime>()
 
     override suspend fun create(
@@ -1547,6 +2005,8 @@ private class RecordingRuntimeFactory(
         sourceHeaders,
         webChallengeUrl,
         browserSessionOrigins,
+        duringLogin = { duringLogin() },
+        duringLogout = { duringLogout() },
     ).also {
         runtime = it
         createdPluginIds += manifest.id
@@ -1560,6 +2020,8 @@ private class RecordingRuntime(
     override val headers: Map<String, String>,
     override val webChallengeUrl: String? = null,
     override val browserSessionOrigins: Set<String> = emptySet(),
+    private val duringLogin: suspend () -> Unit = {},
+    private val duringLogout: suspend () -> Unit = {},
 ) : ScriptPluginRuntime {
     private val source = requireNotNull(manifest.sources?.firstOrNull())
     var popularPage: Int? = null
@@ -1639,11 +2101,14 @@ private class RecordingRuntime(
     override suspend fun login(username: String, password: String): Boolean =
         username == "alice" && password == "secret"
     override suspend fun loginResult(username: String, password: String): LoginAttemptResult =
-        LoginAttemptResult(
+        duringLogin().let {
+            LoginAttemptResult(
             loggedIn = login(username, password),
             errorMessage = if (password == "secret") null else "帳號或密碼錯誤",
-        )
+            )
+        }
     override suspend fun logout() {
+        duringLogout()
         loggedOut = true
     }
     override suspend fun close() {
@@ -1751,5 +2216,219 @@ private class SessionAccessTrackingKeyValueStore : KeyValueStore {
         ) {
             accessedSessionKeys += key
         }
+    }
+}
+
+private class NewerSignInAfterRenewal(
+    private val real: PluginStorage,
+    private val bindable: SourceKeyPluginStorage?,
+    private val active: () -> Boolean,
+) : PluginStorage by real, SourceKeyPluginStorage {
+    override fun bindSource(sourceKey: SourceKey, allowLegacyMigration: Boolean): PluginStorage =
+        NewerSignInAfterRenewal(checkNotNull(bindable).bindSource(sourceKey, allowLegacyMigration), null, active)
+
+    // Another instance signs in just after this step's session began.
+    override suspend fun renewCookieSession(sourceId: Long): String = real.renewCookieSession(sourceId).also {
+        if (active()) {
+            val newer = real.renewCookieSession(sourceId)
+            real.setCredentialInCookieSession(sourceId, newer, PluginCredential("bob", "newer"))
+        }
+    }
+}
+
+/** The key-value store a wrapper writes the signed-in mark through, set once the fixture is built. */
+private class PluginKeyValueStoreForTest(private val store: dev.shinsou.kmp.files.KeyValueStore) {
+    suspend fun putString(key: String, value: String) = store.putString(key, value)
+}
+
+/** [onClear] runs once, just after a sign-out cleared the credential. */
+private class BrowserSignInAfterClear(
+    private val real: PluginStorage,
+    private val bindable: SourceKeyPluginStorage?,
+    private val state: BooleanArray = BooleanArray(1),
+    private val onClear: suspend (Long, PluginStorage) -> Unit,
+) : PluginStorage by real, SourceKeyPluginStorage {
+    constructor(real: PluginStorage, bindable: SourceKeyPluginStorage?, onClear: suspend (Long, PluginStorage) -> Unit) :
+        this(real, bindable, BooleanArray(1), onClear)
+
+    override fun bindSource(sourceKey: SourceKey, allowLegacyMigration: Boolean): PluginStorage =
+        BrowserSignInAfterClear(checkNotNull(bindable).bindSource(sourceKey, allowLegacyMigration), null, state, onClear)
+
+    override suspend fun setCredentialInCookieSession(sourceId: Long, session: String, credential: PluginCredential?): Boolean =
+        real.setCredentialInCookieSession(sourceId, session, credential).also { written ->
+            if (written && credential == null && !state[0]) {
+                state[0] = true
+                onClear(sourceId, real)
+            }
+        }
+}
+
+/** Another instance signs in once a sign-out, having cleared the credential, read that back. */
+private class SignInAfterSignOutRead(
+    private val real: PluginStorage,
+    private val bindable: SourceKeyPluginStorage?,
+    private val state: BooleanArray = BooleanArray(1),
+) : PluginStorage by real, SourceKeyPluginStorage {
+    override fun bindSource(sourceKey: SourceKey, allowLegacyMigration: Boolean): PluginStorage =
+        SignInAfterSignOutRead(checkNotNull(bindable).bindSource(sourceKey, allowLegacyMigration), null, state)
+
+    override suspend fun setCredentialInCookieSession(sourceId: Long, session: String, credential: PluginCredential?): Boolean =
+        real.setCredentialInCookieSession(sourceId, session, credential).also { written ->
+            if (written && credential == null) state[0] = true
+        }
+
+    override suspend fun getCredential(sourceId: Long): PluginCredential? = real.getCredential(sourceId).also { afterRead(sourceId, it) }
+
+    // The signed-in mark follows the verified credential: the same read, as the mark reads it.
+    override suspend fun getVerifiedCredential(sourceId: Long): PluginCredential? =
+        real.getVerifiedCredential(sourceId).also { afterRead(sourceId, it) }
+
+    private suspend fun afterRead(sourceId: Long, read: PluginCredential?) {
+        if (state[0] && read == null) {
+            state[0] = false
+            val newer = real.renewCookieSession(sourceId)
+            real.setCredentialInCookieSession(sourceId, newer, PluginCredential("bob", "newer"))
+        }
+    }
+}
+
+/** Another instance signs out just after this attempt stored its credential; a third signs in once this one read that back. */
+private class SignOutThenNewerSignIn(
+    private val real: PluginStorage,
+    private val bindable: SourceKeyPluginStorage?,
+    private val state: BooleanArray = BooleanArray(1),
+) : PluginStorage by real, SourceKeyPluginStorage {
+    private var signedOut: Boolean
+        get() = state[0]
+        set(value) { state[0] = value }
+
+    override fun bindSource(sourceKey: SourceKey, allowLegacyMigration: Boolean): PluginStorage =
+        SignOutThenNewerSignIn(checkNotNull(bindable).bindSource(sourceKey, allowLegacyMigration), null, state)
+
+    override suspend fun setCredentialInCookieSession(sourceId: Long, session: String, credential: PluginCredential?): Boolean =
+        real.setCredentialInCookieSession(sourceId, session, credential).also { written ->
+            if (written && credential?.username == "alice") {
+                real.clearCredential(sourceId)
+                signedOut = true
+            }
+        }
+
+    override suspend fun getCredential(sourceId: Long): PluginCredential? = real.getCredential(sourceId).also { afterRead(sourceId, it) }
+
+    override suspend fun getVerifiedCredential(sourceId: Long): PluginCredential? =
+        real.getVerifiedCredential(sourceId).also { afterRead(sourceId, it) }
+
+    private suspend fun afterRead(sourceId: Long, read: PluginCredential?) {
+        if (signedOut && read == null) {
+            signedOut = false
+            val newer = real.renewCookieSession(sourceId)
+            real.setCredentialInCookieSession(sourceId, newer, PluginCredential("bob", "newer"))
+        }
+    }
+}
+
+private class NewerSignInAfterCredentialStored(
+    private val real: PluginStorage,
+    private val bindable: SourceKeyPluginStorage?,
+) : PluginStorage by real, SourceKeyPluginStorage {
+    override fun bindSource(sourceKey: SourceKey, allowLegacyMigration: Boolean): PluginStorage =
+        NewerSignInAfterCredentialStored(checkNotNull(bindable).bindSource(sourceKey, allowLegacyMigration), null)
+
+    override suspend fun setCredentialInCookieSession(sourceId: Long, session: String, credential: PluginCredential?): Boolean =
+        real.setCredentialInCookieSession(sourceId, session, credential).also { written ->
+            if (written && credential != null && credential.username != "bob") {
+                val newer = real.renewCookieSession(sourceId)
+                real.setCredentialInCookieSession(sourceId, newer, PluginCredential("bob", "newer"))
+            }
+        }
+}
+
+private class SignOutAfterCredentialStored(
+    private val real: PluginStorage,
+    private val bindable: SourceKeyPluginStorage?,
+    private val active: () -> Boolean,
+) : PluginStorage by real, SourceKeyPluginStorage {
+    override fun bindSource(sourceKey: SourceKey, allowLegacyMigration: Boolean): PluginStorage =
+        SignOutAfterCredentialStored(checkNotNull(bindable).bindSource(sourceKey, allowLegacyMigration), null, active)
+
+    override suspend fun setCredentialInCookieSession(sourceId: Long, session: String, credential: PluginCredential?): Boolean =
+        real.setCredentialInCookieSession(sourceId, session, credential).also { written ->
+            if (written && credential != null && active()) real.clearCredential(sourceId)
+        }
+}
+
+private class FailingSessionRenewal(
+    private val real: PluginStorage,
+    private val bindable: SourceKeyPluginStorage?,
+    private val failing: () -> Boolean,
+) : PluginStorage by real, SourceKeyPluginStorage {
+    override fun bindSource(sourceKey: SourceKey, allowLegacyMigration: Boolean): PluginStorage =
+        FailingSessionRenewal(checkNotNull(bindable).bindSource(sourceKey, allowLegacyMigration), null, failing)
+
+    override suspend fun renewCookieSessionIf(sourceId: Long, session: String): String? {
+        check(!failing()) { "storage could not renew" }
+        return real.renewCookieSessionIf(sourceId, session)
+    }
+}
+
+private class FailingCredentialClear(
+    private val real: PluginStorage,
+    private val bindable: SourceKeyPluginStorage?,
+    private val failing: () -> Boolean,
+) : PluginStorage by real, SourceKeyPluginStorage {
+    override fun bindSource(sourceKey: SourceKey, allowLegacyMigration: Boolean): PluginStorage =
+        FailingCredentialClear(checkNotNull(bindable).bindSource(sourceKey, allowLegacyMigration), null, failing)
+
+    override suspend fun setCredentialInCookieSession(sourceId: Long, session: String, credential: PluginCredential?): Boolean {
+        check(credential != null || !failing()) { "storage could not clear" }
+        return real.setCredentialInCookieSession(sourceId, session, credential)
+    }
+}
+
+/** The verified write is committed, then reported failed (as one whose time ran out in its cleanup). */
+private class CommitThenFail(
+    private val real: PluginStorage,
+    private val bindable: SourceKeyPluginStorage?,
+) : PluginStorage by real, SourceKeyPluginStorage {
+    override fun bindSource(sourceKey: SourceKey, allowLegacyMigration: Boolean): PluginStorage =
+        CommitThenFail(checkNotNull(bindable).bindSource(sourceKey, allowLegacyMigration), null)
+
+    override suspend fun setCredentialInCookieSession(sourceId: Long, session: String, credential: PluginCredential?): Boolean {
+        val written = real.setCredentialInCookieSession(sourceId, session, credential)
+        check(credential == null || !written) { "cleanup after the commit failed" }
+        return written
+    }
+}
+
+private class FailingCookieEdit(
+    private val real: PluginStorage,
+    private val bindable: SourceKeyPluginStorage?,
+    private val failing: () -> Boolean,
+) : PluginStorage by real, SourceKeyPluginStorage {
+    override fun bindSource(sourceKey: SourceKey, allowLegacyMigration: Boolean): PluginStorage =
+        FailingCookieEdit(checkNotNull(bindable).bindSource(sourceKey, allowLegacyMigration), null, failing)
+
+    override suspend fun setCookieInSession(sourceId: Long, session: String, cookie: PluginCookie): Boolean {
+        check(!failing()) { "storage could not store the cookie" }
+        return real.setCookieInSession(sourceId, session, cookie)
+    }
+
+    override suspend fun renewCookieSessionIf(sourceId: Long, session: String): String? {
+        check(!failing()) { "storage could not renew" }
+        return real.renewCookieSessionIf(sourceId, session)
+    }
+}
+
+private class SignOutBeforeSessionMovesOn(
+    private val real: PluginStorage,
+    private val bindable: SourceKeyPluginStorage?,
+    private val active: () -> Boolean,
+) : PluginStorage by real, SourceKeyPluginStorage {
+    override fun bindSource(sourceKey: SourceKey, allowLegacyMigration: Boolean): PluginStorage =
+        SignOutBeforeSessionMovesOn(checkNotNull(bindable).bindSource(sourceKey, allowLegacyMigration), null, active)
+
+    override suspend fun renewCookieSessionIf(sourceId: Long, session: String): String? {
+        if (active()) real.clearCookies(sourceId)
+        return real.renewCookieSessionIf(sourceId, session)
     }
 }

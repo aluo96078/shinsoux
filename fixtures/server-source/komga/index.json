@@ -1,0 +1,399 @@
+{
+  "server": "komga",
+  "host": "http://komga.fixture.lan",
+  "exchanges": [
+    {
+      "name": "claim-unauthenticated",
+      "method": "GET",
+      "path": "/api/v1/claim",
+      "auth": "none",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "18"
+      },
+      "bodyBytes": 18,
+      "note": "Komga signature probe; no auth needed",
+      "body": "claim-unauthenticated.body"
+    },
+    {
+      "name": "libraries-unauthenticated",
+      "method": "GET",
+      "path": "/api/v1/libraries",
+      "auth": "none",
+      "status": 401,
+      "headers": {
+        "www-authenticate": "Basic realm=\"Realm\"",
+        "content-type": "application/json"
+      },
+      "bodyBytes": 133,
+      "body": "libraries-unauthenticated.body"
+    },
+    {
+      "name": "actuator-info",
+      "method": "GET",
+      "path": "/actuator/info",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "content-type": "application/vnd.spring-boot.actuator.v3+json"
+      },
+      "bodyBytes": 509,
+      "body": "actuator-info.body"
+    },
+    {
+      "name": "libraries",
+      "method": "GET",
+      "path": "/api/v1/libraries",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "1441"
+      },
+      "bodyBytes": 1441,
+      "body": "libraries.body"
+    },
+    {
+      "name": "series",
+      "method": "GET",
+      "path": "/api/v1/series?size=20",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "5101"
+      },
+      "bodyBytes": 5101,
+      "body": "series.body"
+    },
+    {
+      "name": "series-search",
+      "method": "GET",
+      "path": "/api/v1/series?search=pixel&size=20",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "1514"
+      },
+      "bodyBytes": 1514,
+      "body": "series-search.body"
+    },
+    {
+      "name": "series-detail",
+      "method": "GET",
+      "path": "/api/v1/series/0SBN8MQ5T1SY0",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "1196"
+      },
+      "bodyBytes": 1196,
+      "body": "series-detail.body"
+    },
+    {
+      "name": "series-books",
+      "method": "GET",
+      "path": "/api/v1/series/0SBN8MQ5T1SY0/books?size=50&sort=metadata.numberSort,asc",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "5916"
+      },
+      "bodyBytes": 5916,
+      "body": "series-books.body"
+    },
+    {
+      "name": "pdf-series-books",
+      "method": "GET",
+      "path": "/api/v1/series/0SBN8MQ5E1K24/books?size=50",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "1357"
+      },
+      "bodyBytes": 1357,
+      "body": "pdf-series-books.body"
+    },
+    {
+      "name": "epub-series-books",
+      "method": "GET",
+      "path": "/api/v1/series/0SBN8MX521Z33/books?size=50",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "2533"
+      },
+      "bodyBytes": 2533,
+      "body": "epub-series-books.body"
+    },
+    {
+      "name": "book-pages",
+      "method": "GET",
+      "path": "/api/v1/books/0SBN8MQ661WTK/pages",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "469"
+      },
+      "bodyBytes": 469,
+      "body": "book-pages.body"
+    },
+    {
+      "name": "book-page-1",
+      "method": "GET",
+      "path": "/api/v1/books/0SBN8MQ661WTK/pages/1",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "image/png",
+        "content-length": "3925"
+      },
+      "bodyBytes": 3925,
+      "note": "REST pages are 1-based",
+      "body": "book-page-1.body"
+    },
+    {
+      "name": "book-page-0",
+      "method": "GET",
+      "path": "/api/v1/books/0SBN8MQ661WTK/pages/0",
+      "auth": "header",
+      "status": 400,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "bodyBytes": 164,
+      "note": "0 is rejected",
+      "body": "book-page-0.body"
+    },
+    {
+      "name": "pdf-book-pages",
+      "method": "GET",
+      "path": "/api/v1/books/0SBN8MQ5J1ZYW/pages",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "536"
+      },
+      "bodyBytes": 536,
+      "body": "pdf-book-pages.body"
+    },
+    {
+      "name": "pdf-page-1-accept-any",
+      "method": "GET",
+      "path": "/api/v1/books/0SBN8MQ5J1ZYW/pages/1",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/pdf",
+        "content-length": "816"
+      },
+      "bodyBytes": 816,
+      "note": "with Accept: */* a PDF page comes back as a one-page PDF"
+    },
+    {
+      "name": "pdf-page-1-accept-image",
+      "method": "GET",
+      "path": "/api/v1/books/0SBN8MQ5J1ZYW/pages/1",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "image/jpeg",
+        "content-length": "257981"
+      },
+      "bodyBytes": 257981,
+      "note": "rendered to JPEG by the server"
+    },
+    {
+      "name": "read-progress-patch",
+      "method": "PATCH",
+      "path": "/api/v1/books/0SBN8MQ661WTK/read-progress",
+      "auth": "header",
+      "status": 204,
+      "headers": {},
+      "bodyBytes": 0,
+      "requestBody": {
+        "page": 2,
+        "completed": false
+      },
+      "body": "read-progress-patch.body"
+    },
+    {
+      "name": "book-detail",
+      "method": "GET",
+      "path": "/api/v1/books/0SBN8MQ661WTK",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/json",
+        "content-length": "1246"
+      },
+      "bodyBytes": 1246,
+      "body": "book-detail.body"
+    },
+    {
+      "name": "opds1-catalog",
+      "method": "GET",
+      "path": "/opds/v1.2/catalog",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/atom+xml",
+        "content-length": "3317"
+      },
+      "bodyBytes": 3317,
+      "body": "opds1-catalog.body"
+    },
+    {
+      "name": "opds1-search-description",
+      "method": "GET",
+      "path": "/opds/v1.2/search",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/atom+xml",
+        "content-length": "383"
+      },
+      "bodyBytes": 383,
+      "body": "opds1-search-description.body"
+    },
+    {
+      "name": "opds1-series",
+      "method": "GET",
+      "path": "/opds/v1.2/series/0SBN8MQ5T1SY0",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/atom+xml",
+        "content-length": "4670"
+      },
+      "bodyBytes": 4670,
+      "note": "pse:count, pse:lastRead (Komga writes its 1-based REST page number), pageNumber 0-based",
+      "body": "opds1-series.body"
+    },
+    {
+      "name": "opds1-latest-books",
+      "method": "GET",
+      "path": "/opds/v1.2/books/latest",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/atom+xml",
+        "content-length": "9400"
+      },
+      "bodyBytes": 9400,
+      "note": "book entries carry no series link",
+      "body": "opds1-latest-books.body"
+    },
+    {
+      "name": "opds1-pse-page-0",
+      "method": "GET",
+      "path": "/opds/v1.2/books/0SBN8MQ661WTK/pages/0",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "image/png",
+        "content-length": "3925"
+      },
+      "bodyBytes": 3925,
+      "body": "opds1-pse-page-0.body"
+    },
+    {
+      "name": "opds1-pse-page-out-of-range",
+      "method": "GET",
+      "path": "/opds/v1.2/books/0SBN8MQ661WTK/pages/4",
+      "auth": "header",
+      "status": 400,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "bodyBytes": 167,
+      "body": "opds1-pse-page-out-of-range.body"
+    },
+    {
+      "name": "opds2-catalog",
+      "method": "GET",
+      "path": "/opds/v2/catalog",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/opds+json",
+        "content-length": "11136"
+      },
+      "bodyBytes": 11136,
+      "body": "opds2-catalog.body"
+    },
+    {
+      "name": "opds2-series-epub",
+      "method": "GET",
+      "path": "/opds/v2/series/0SBN8MX521Z33",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/opds+json",
+        "content-length": "3423"
+      },
+      "bodyBytes": 3423,
+      "note": "belongsTo.series with position and links",
+      "body": "opds2-series-epub.body"
+    },
+    {
+      "name": "opds2-series-comic",
+      "method": "GET",
+      "path": "/opds/v2/series/0SBN8MQ5T1SY0",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/opds+json",
+        "content-length": "7836"
+      },
+      "bodyBytes": 7836,
+      "body": "opds2-series-comic.body"
+    },
+    {
+      "name": "opds2-divina-manifest",
+      "method": "GET",
+      "path": "/opds/v2/books/0SBN8MQ661WTK/manifest",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/opds-publication+json",
+        "content-length": "2110"
+      },
+      "bodyBytes": 2110,
+      "body": "opds2-divina-manifest.body"
+    },
+    {
+      "name": "opds2-auth-document",
+      "method": "GET",
+      "path": "/opds/v2/auth",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/opds-authentication+json",
+        "content-length": "360"
+      },
+      "bodyBytes": 360,
+      "body": "opds2-auth-document.body"
+    },
+    {
+      "name": "epub-file",
+      "method": "GET",
+      "path": "/api/v1/books/0SBN8MX5J1XPX/file",
+      "auth": "header",
+      "status": 200,
+      "headers": {
+        "content-type": "application/epub+zip",
+        "content-length": "2615"
+      },
+      "bodyBytes": 2615
+    }
+  ]
+}

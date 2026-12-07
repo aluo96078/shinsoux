@@ -1,0 +1,11 @@
+{
+ "data": null,
+ "meta": {},
+ "errors": [
+  {
+   "status": "404",
+   "title": "Not Found",
+   "detail": "comic 1 has no page 4."
+  }
+ ]
+}

@@ -2,6 +2,7 @@
 
 package dev.shinsou.kmp.plugin.manager
 
+import dev.shinsou.kmp.plugin.server.ServerSourceIdentity
 import dev.shinsou.kmp.plugin.events.BoundPluginScopeFactory
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.logging.Log
@@ -222,6 +223,9 @@ internal class PluginRuntimeLoader(
         // invariant here so even a weak/custom implementation cannot split event-grant identity,
         // manifest signature, and the exact bytes handed to a runtime.
         requireValidStoredPluginPackage(stored)
+        // ADR-0014 §4: `host.` belongs to the host's own sources. A package stored under it before
+        // installs refused the prefix never runs; it stays listed as blocked so it can be uninstalled.
+        requireNotHostReserved(stored.manifest.id)
         if (stored.isMetadataOnly()) {
             val trusted = PluginVerifier.isLegacyTrustValid(stored) ||
                 verifier.isTrusted(stored.manifest, stored.metadata.installedSha256)
@@ -297,6 +301,7 @@ internal class PluginRuntimeLoader(
     @Suppress("SuspendFunSwallowedCancellation") // Rethrows unchanged after closing the partially built runtimes.
     internal suspend fun createRuntimeCandidates(stored: StoredPlugin): List<ScriptPluginRuntime> {
         val manifest = stored.manifest
+        requireNotHostReserved(manifest.id)
         requireSupportedGenericRuntime(manifest)
         val declaredRuntimePermissions = requireNotNull(manifest.runtimePermissions) {
             "Plugin '${manifest.id}' has no executable runtime permission declaration"
@@ -441,7 +446,7 @@ internal class PluginRuntimeLoader(
     }
 
     internal fun addMetadataSources(stored: StoredPlugin): List<CatalogueSource> =
-        stored.manifest.sources.orEmpty().map {
+        stored.manifest.sources.orEmpty().also { requireNotHostReserved(stored.manifest.id) }.map {
             MetadataStubCatalogueSource(stored.manifest.id, it)
         }.also { stubs ->
             require(stubs.map(CatalogueSource::id).distinct().size == stubs.size) {
@@ -500,10 +505,20 @@ internal class PluginRuntimeLoader(
         }
     }
 
+    /**
+     * ADR-0014 §4: `host.` belongs to the host's own sources. A package stored under it before
+     * installs refused the prefix never registers a source or runs, whichever path asks (start-up,
+     * a trust toggle, an approval); it stays listed as blocked so it can be uninstalled.
+     */
+    private fun requireNotHostReserved(packageId: String) {
+        require(!ServerSourceIdentity.isHostReserved(packageId)) { "Plugin package ids cannot use the reserved host. prefix" }
+    }
+
     internal data class SourceReservation(val packageId: String, val sourceIds: Set<Long>)
 
     /** Must run under [lifecycleMutex] before creating/evaluating any package runtime. */
     internal fun reserveManifestSources(manifest: PluginManifest): SourceReservation {
+        requireNotHostReserved(manifest.id)
         val sourceIds = declaredSourceIds(manifest)
         require(sourceIds.size == manifest.sources.orEmpty().size.coerceAtLeast(1)) {
             "Plugin '${manifest.id}' declares duplicate source ids"
@@ -522,23 +537,25 @@ internal class PluginRuntimeLoader(
         return SourceReservation(manifest.id, sourceIds)
     }
 
-    /** One inert pass ensures a corrupt stored collision cannot run whichever package lists first. */
     /**
      * The installed packages that can load together. Packages whose stored source ids collide
      * (which one owns an id is then ambiguous), or that repeat an id, stay installed but none of
-     * them runs; one collision no longer keeps every other package from loading.
+     * them runs; one collision no longer keeps every other package from loading. A package under
+     * the reserved `host.` prefix never runs (ADR-0014 §4), so it is set aside before ids are
+     * counted: its stale claim cannot take a legitimate package's source down with it.
      */
     private fun preflightInstalledManifestSources(storedPlugins: List<StoredPlugin>): List<StoredPlugin> {
         val owners = mutableMapOf<Long, MutableSet<String>>()
         val invalid = mutableSetOf<String>()
-        storedPlugins.forEach { stored ->
+        val loadable = storedPlugins.filterNot { ServerSourceIdentity.isHostReserved(it.manifest.id) }
+        loadable.forEach { stored ->
             val manifest = stored.manifest
             val sourceIds = declaredSourceIds(manifest)
             if (sourceIds.size != manifest.sources.orEmpty().size.coerceAtLeast(1)) invalid += manifest.id
             sourceIds.forEach { owners.getOrPut(it, ::linkedSetOf) += manifest.id }
         }
         owners.values.filter { it.size > 1 }.forEach(invalid::addAll)
-        return storedPlugins.filter { it.manifest.id !in invalid }
+        return loadable.filter { it.manifest.id !in invalid }
     }
 
     internal fun commitReservation(reservation: SourceReservation) {
