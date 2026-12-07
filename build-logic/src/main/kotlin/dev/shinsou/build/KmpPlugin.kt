@@ -24,6 +24,13 @@ public class KmpPlugin : Plugin<Project> {
         target.pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform") {
             target.configureKotlin(target.extensions.getByType(KotlinMultiplatformExtension::class.java))
         }
+        // Shared CI runners (Windows above all, whose file I/O is many times slower than a workstation's) need far longer
+        // than runTest's one-minute default, which is a hang detector, not a budget. Every module's JVM tests, on CI only.
+        if (target.providers.environmentVariable("CI").orNull == "true") {
+            target.tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
+                systemProperty("kotlinx.coroutines.test.default_timeout", "10m")
+            }
+        }
     }
 }
 

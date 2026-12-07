@@ -55,7 +55,7 @@ class ReaderTocItemsTest {
         content = contentOf(first, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
         text = first
         rule.setContent { items = rememberReaderTocItems(content, text, dispatcher) }
-        rule.waitUntil(5_000) { dispatcher.runAll(); items != null }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { dispatcher.runAll(); items != null }
         assertEquals(listOf("第一章 起", "第二章 承"), items!!.map { it.title })
 
         // Another chapter is opened: its outline is not found yet, and the old entries are gone.
@@ -66,7 +66,7 @@ class ReaderTocItemsTest {
         rule.waitForIdle()
         assertNull(items, "the previous text's entries must not stay while the new outline is found")
 
-        rule.waitUntil(5_000) { dispatcher.runAll(); items != null }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { dispatcher.runAll(); items != null }
         assertNotNull(items)
         assertEquals(listOf("第一節 甲", "第二節 乙", "第三節 丙"), items!!.map { it.title })
     }
