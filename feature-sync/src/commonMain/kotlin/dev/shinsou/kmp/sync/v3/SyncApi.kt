@@ -36,8 +36,10 @@ import kotlinx.serialization.json.put
  * `Shinsou-Api-Version: 1`; failures surface as [SyncApiException] with the server's error code.
  */
 /**
- * [refreshHttp] carries the refresh request only: a transport that neither repeats a request on its own nor follows redirects (one send of the state
- * machine is one POST on the wire); everything else goes through [http].
+ * [refreshHttp] is a transport that neither repeats a request on its own nor follows redirects (one send is one POST on the wire). It carries the
+ * refresh request and every upload whose content passed the repository gate (push, staged transition records): a transport retry would send the
+ * same body again after the gate's answer may have changed (docs/architecture/0017), so retries stay with the callers, which ask the gate each time.
+ * Everything else goes through [http].
  */
 internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = http) {
     private val client = http
@@ -95,7 +97,7 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
      */
     suspend fun push(baseUrl: String, token: String, request: WirePushRequest, epochState: String): WirePushResponse = call(
         baseUrl, HttpMethod.Post, "/api/v1/sync/push", token, request, WirePushRequest.serializer(), WirePushResponse.serializer(),
-        epochState = epochState,
+        epochState = epochState, transport = refreshHttp, uploadTimeouts = true,
     )
 
     /**
@@ -213,7 +215,7 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
     /** `POST …/records` (creator device only): stages up to 500 records and their work descriptors. */
     suspend fun stageRecords(baseUrl: String, token: String, id: String, request: WireStageRequest): WireStageResponse = call(
         baseUrl, HttpMethod.Post, "/api/v1/me/e2ee/transitions/${id.encodeURLPathPart()}/records", token, request,
-        WireStageRequest.serializer(), WireStageResponse.serializer(),
+        WireStageRequest.serializer(), WireStageResponse.serializer(), transport = refreshHttp, uploadTimeouts = true,
     )
 
     /** `POST …/commit` (creator device only); answering again after a commit returns the same result. */
@@ -429,7 +431,12 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
         epochState: String? = null,
         transport: HttpClient = client,
         sendGate: (() -> Boolean)? = null,
-    ): R = decode(responseSerializer, perform(ApiCall(baseUrl, method, path, token, ifMatch, epochState), body, bodySerializer, transport, sendGate), path)
+        uploadTimeouts: Boolean = false,
+    ): R = decode(
+        responseSerializer,
+        perform(ApiCall(baseUrl, method, path, token, ifMatch, epochState, uploadTimeouts), body, bodySerializer, transport, sendGate),
+        path,
+    )
 
     private fun <R> decode(serializer: KSerializer<R>, reply: Reply, path: String): R {
         if (reply.status == 204 || reply.text.isBlank()) {
@@ -448,6 +455,7 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
     }
 
     /** Where a request goes and who sends it; [ifMatch] is the quoted ETag of an optimistic update. */
+    @Suppress("LongParameterList") // A plain description of one request: where, who, and its preconditions.
     private class ApiCall(
         val baseUrl: String,
         val method: HttpMethod,
@@ -456,6 +464,8 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
         val ifMatch: String? = null,
         /** `Shinsou-E2EE-Epoch` of a sync request. */
         val epochState: String? = null,
+        /** An upload: it keeps the ordinary client's longer timeouts whichever transport carries it. */
+        val upload: Boolean = false,
     )
 
     /** A 2xx answer: its status and body text. */
@@ -472,6 +482,13 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
         val reply = try {
             val response = transport.request {
                 if (sendGate != null) attributes.put(SEND_GATE, sendGate)
+                // An upload on the single-send transport keeps the time the ordinary client gives a large body.
+                if (call.upload) {
+                    timeout {
+                        requestTimeoutMillis = UPLOAD_TIMEOUT_MILLIS
+                        socketTimeoutMillis = UPLOAD_TIMEOUT_MILLIS
+                    }
+                }
                 method = call.method
                 url(call.baseUrl + call.path)
                 header(API_VERSION_HEADER, API_VERSION)
@@ -546,6 +563,7 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
         const val E2EE_EPOCH_HEADER: String = "Shinsou-E2EE-Epoch"
         const val PAGE_SIZE: Int = 500
         private const val PING_INTERVAL_MILLIS: Long = 25_000L
+        private const val UPLOAD_TIMEOUT_MILLIS: Long = 45_000L
     }
 }
 
