@@ -489,7 +489,7 @@ internal class PackageDocumentReducer(
     }
 
     override fun end(element: XmlElement, depth: Int) {
-        val frame = frames.removeLast()
+        val frame = frames.removeAt(frames.lastIndex)
         if (depth == metadataDepth) {
             insideMetadata = false
             metadataDepth = -1
@@ -596,7 +596,7 @@ internal class NavigationDocumentReader(private val maximumPoints: Int) : XmlStr
             anchorDepth = -1
             anchorHref = null
         } else if (anchorDepth < 0 && listDepths.lastOrNull() == depth) {
-            listDepths.removeLast()
+            listDepths.removeAt(listDepths.lastIndex)
             lists--
         }
         if (depth == tocDepth) tocDone = true
@@ -684,7 +684,7 @@ internal class NcxReader(private val maximumPoints: Int) : XmlStreamHandler {
             }
             depth == navLabelDepth -> navLabelDepth = -1
             element.hasExpandedName(NCX_NAMESPACE_URI, "navPoint") -> {
-                val frame = frames.removeLast()
+                val frame = frames.removeAt(frames.lastIndex)
                 val src = frame.src
                 if (frame.slot >= 0 && src != null) points[frame.slot] = RawPoint(frame.label.orEmpty(), src, frame.level)
             }

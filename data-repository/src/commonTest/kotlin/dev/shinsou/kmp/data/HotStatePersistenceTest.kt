@@ -361,7 +361,7 @@ class HotStatePersistenceTest {
         }
 
         val failed = runCatching {
-            repository.commitSnapshotMutationAtomically(restored, SnapshotReplacementOrigin.DIRECT) { _, _, commitSyncJournal ->
+            repository.commitSnapshotMutationAtomically(restored, SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, commitSyncJournal ->
                 store.hostTransaction {
                     commitSyncJournal()
                     error("the content transaction failed half-way")
@@ -372,7 +372,7 @@ class HotStatePersistenceTest {
         assertEquals(before, store.rows, "the rows rolled back with the host")
         assertEquals(hotLibrary(), repository.currentSnapshot)
 
-        val committed = repository.commitSnapshotMutationAtomically(restored, SnapshotReplacementOrigin.DIRECT) { _, _, commitSyncJournal ->
+        val committed = repository.commitSnapshotMutationAtomically(restored, SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, commitSyncJournal ->
             store.hostTransaction { commitSyncJournal() }
         }
         // In the host's transaction, before the writer got to it.

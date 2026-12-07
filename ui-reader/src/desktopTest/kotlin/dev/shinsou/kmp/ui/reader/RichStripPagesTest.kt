@@ -111,7 +111,7 @@ class RichStripPagesTest {
             },
         )
         val expected = pages.drop(first).take(count).sumOf { page -> (page as NovelVisualPage.Rich).items.count { it is RichPageItem.Picture } }
-        rule.waitUntil(20_000) { RichImageCaches.shared.count >= expected }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { RichImageCaches.shared.count >= expected }
         rule.waitForIdle()
         assertEquals(expected, RichImageCaches.shared.count)
         // However many pages the strip has, what is held is what the pages shown need, within the cache's limit.

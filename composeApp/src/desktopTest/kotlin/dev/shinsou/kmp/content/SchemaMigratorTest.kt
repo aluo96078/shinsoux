@@ -36,7 +36,7 @@ class SchemaMigratorTest {
         assertEquals(5, singleton("content_transaction_schema"))
         assertEquals(2, shared("content_blobs"))
         assertEquals(1, shared("content_annotations"))
-        assertEquals(1, shared("sync_v3"))
+        assertEquals(2, shared("sync_v3"))
         assertEquals(1, shared("legacy_hot_state"))
         assertEquals(TranslationMemorySchema.VERSION, shared("translation_memory"))
         assertEquals(2, singleton("content_search_v2_schema"))

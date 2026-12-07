@@ -132,6 +132,11 @@ jobs:
         with:
           cache-read-only: ${{ github.event_name == 'pull_request' }}
 
+      # The reader tests lay out Japanese and Chinese text with the system's own fonts; the Ubuntu runner has no CJK font, so Skia
+      # falls back to one with other glyph advances and the page and ruby counts the tests expect come out differently.
+      - name: Install a CJK font
+        run: sudo apt-get update && sudo apt-get install -y fonts-noto-cjk
+
       # The merged line coverage may not fall below MERGED_LINE_COVERAGE_FLOOR (build-logic
       # QualityPlugin.kt); --continue still writes the report when the bound fails.
       - name: Desktop tests and coverage

@@ -68,7 +68,14 @@ import dev.shinsou.kmp.plugin.trust.PublisherTrustStore
 import dev.shinsou.kmp.plugin.trust.RepositoryTrustPolicies
 import dev.shinsou.kmp.plugin.trust.SandboxOnlyScriptPluginRuntimeFactory
 import dev.shinsou.kmp.plugin.trust.publisherRoot
+import dev.shinsou.kmp.plugin.trust.RepositorySignedDocumentType
+import dev.shinsou.kmp.plugin.trust.RepositoryTrustException
+import dev.shinsou.kmp.plugin.trust.signedPublisherEnvelope
 import dev.shinsou.kmp.plugin.trust.signedRevocations
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
+import kotlin.test.assertFailsWith
 
 /** Installing the sync account's packages without approving them: only from a trusted, added repository. */
 class PluginPreinstallTest {
@@ -101,6 +108,7 @@ class PluginPreinstallTest {
     private inner class Harness(
         directory: Directory,
         publisherDocuments: (suspend (String) -> PluginHttpResponse)? = null,
+        portable: dev.shinsou.kmp.data.ShinsouRepository? = null,
         onRequest: suspend (String) -> Unit = {},
     ) {
         val keyValues = InMemoryPluginKeyValueStore()
@@ -166,6 +174,7 @@ class PluginPreinstallTest {
             trustStore = KeyValuePluginTrustStore(keyValues),
             packageSecurity = PluginPackageSecurity(publishers, revocations, blocklist, client),
             accountPackages = directory,
+            portableRepository = portable,
         )
 
         /** What the repository publishes; signed (carrying an admission) unless [signed] is false. */
@@ -193,6 +202,129 @@ class PluginPreinstallTest {
             name = "Tier fixture",
             version = "1.0.0",
             versionCode = 1,
+        )
+    }
+
+    @Test
+    fun aRestoredSpellingOfARepositoryStillSyncsItsPublisherAndIsReleasedOnRemoval() = runTest {
+        val key = SodiumPrimitives.generateEd25519KeyPair().also { keys += it }
+        var withdrawal: kotlinx.serialization.json.JsonObject? = null
+        val h = Harness(Directory(), publisherDocuments = { url ->
+            val body = withdrawal?.takeIf { PublisherRevocationStore.REVOCATIONS_DOCUMENT_ID in url }
+            if (body != null) PluginHttpResponse(200, body.toString().encodeToByteArray()) else PluginHttpResponse(404, ByteArray(0))
+        })
+        val publisher = h.publishers.trustRepository(REPOSITORY.baseUrl, publisherRoot(key)).publisherId
+        h.revocations.applyRevocations(REPOSITORY.baseUrl, signedRevocations(key, REPOSITORY.baseUrl, publisher, expiresAt = 10_000))
+        withdrawal = signedRevocations(key, REPOSITORY.baseUrl, publisher, listOf(WITHDRAWN), expiresAt = 10_000, sequence = 2)
+        // As a backup restore or a sync can leave it: a trailing slash and an upper-case scheme.
+        val restored = ExtensionRepository("HTTPS://repo.example/", "Repo")
+        h.repositories.put(restored)
+
+        runCatching { h.adapter.refresh() } // the index itself does not matter here
+        assertEquals(listOf(WITHDRAWN), h.revocations.revocations(publisher)?.revokedArtifacts, "the new withdrawal is in effect")
+
+        h.adapter.removeRepository(restored.baseUrl)
+        assertTrue(h.repositories.list().isEmpty(), "the stored spelling itself was deleted, not only its trust mapping")
+        assertNull(h.publishers.publisherForRepository(REPOSITORY.baseUrl), "the URL's publisher mapping was released")
+        assertNotNull(h.publishers.publisher(publisher), "the publisher itself stays")
+    }
+
+    @Test
+    fun aLocalHttpRepositoryLeftWithDeveloperModeOffIsNotAWarningOnEveryRefresh() = runTest {
+        val h = Harness(Directory(), publisherDocuments = { PluginHttpResponse(404, ByteArray(0)) })
+        h.repositories.put(REPOSITORY)
+        // Left in the settings after developer mode was switched off: the client refuses the URL outright.
+        h.repositories.put(ExtensionRepository("http://192.168.1.5/repo", "Local"))
+        h.repositories.select(REPOSITORY.baseUrl)
+        val records = mutableListOf<Pair<dev.shinsou.kmp.logging.LogLevel, String>>()
+        val previousLogger = dev.shinsou.kmp.logging.Log.logger
+        val previousLevel = dev.shinsou.kmp.logging.Log.minimumLevel
+        dev.shinsou.kmp.logging.Log.logger = dev.shinsou.kmp.logging.Logger { level, _, message, _ -> records += level to message }
+        dev.shinsou.kmp.logging.Log.minimumLevel = dev.shinsou.kmp.logging.LogLevel.DEBUG
+        try {
+            runCatching { h.adapter.refresh() } // the index itself does not matter here
+        } finally {
+            dev.shinsou.kmp.logging.Log.logger = previousLogger
+            dev.shinsou.kmp.logging.Log.minimumLevel = previousLevel
+        }
+        assertTrue(
+            records.none { (level, message) -> level >= dev.shinsou.kmp.logging.LogLevel.WARN && "not being refreshed" in message },
+            "an unsyncable local repository is not a warning: $records",
+        )
+        assertTrue(records.any { (level, message) -> level == dev.shinsou.kmp.logging.LogLevel.DEBUG && "not an admitted repository URL" in message })
+    }
+
+    @Test
+    fun aRepositoryStoredWithAnIndexFileNameIsRemovedAndReleasedWhateverItsSpelling() = runTest {
+        for (spelling in listOf("https://repo.example/index.json", "HTTPS://repo.example/repo.json", "https://repo.example/index.min.json?x=1")) {
+            val key = SodiumPrimitives.generateEd25519KeyPair().also { keys += it }
+            val h = Harness(Directory(), publisherDocuments = { PluginHttpResponse(404, ByteArray(0)) })
+            h.publishers.trustRepository(REPOSITORY.baseUrl, publisherRoot(key))
+            h.repositories.put(ExtensionRepository(spelling, "Repo"))
+            h.repositories.select(spelling)
+
+            h.adapter.removeRepository(REPOSITORY.baseUrl)
+            assertTrue(h.repositories.list().isEmpty(), "$spelling was deleted: ${h.repositories.list()}")
+            assertNull(h.publishers.publisherForRepository(REPOSITORY.baseUrl), "$spelling: the binding was released")
+
+            // The same, asking by the stored spelling itself.
+            h.repositories.put(ExtensionRepository(spelling, "Repo"))
+            h.adapter.removeRepository(spelling)
+            assertTrue(h.repositories.list().isEmpty(), "$spelling was deleted by its own id")
+        }
+    }
+
+    @Test
+    fun aRepositoryStoredWithAnIndexFileNameCountsAsConfiguredAndRefusesAnotherKey() = runTest {
+        for (spelling in listOf("https://repo.example/index.json", "HTTPS://repo.example/repo.json")) {
+            val h = Harness(Directory(), publisherDocuments = { impostorRepoJson(it) })
+            val publisher = h.trustPublisher()
+            h.repositories.put(ExtensionRepository(spelling, "Repo"))
+
+            val prompt = assertNotNull(h.adapter.inspectRepositoryTrust(REPOSITORY.baseUrl))
+            assertFailsWith<RepositoryTrustException.KeySubstitution> { h.adapter.trustAndAddRepository(prompt, null) }
+            assertEquals(publisher, h.publishers.publisherForRepository(REPOSITORY.baseUrl)?.publisherId, spelling)
+        }
+    }
+
+    @Test
+    fun aBoundRepositoryNotYetMirroredFromThePortableStoreRefusesAnotherKey() = runTest {
+        val portable = dev.shinsou.kmp.data.ShinsouRepository()
+        val h = Harness(Directory(), portable = portable, publisherDocuments = { impostorRepoJson(it) })
+        val publisher = h.trustPublisher()
+        // As a restore leaves it: in the portable snapshot, not yet mirrored into the repository store.
+        portable.replaceSnapshot(
+            portable.currentSnapshot.copy(
+                extensionRepositories = listOf(dev.shinsou.kmp.domain.model.ExtensionRepo(baseUrl = REPOSITORY.baseUrl, name = "Repo")),
+            ),
+        )
+        assertTrue(h.repositories.list().isEmpty())
+
+        val prompt = assertNotNull(h.adapter.inspectRepositoryTrust(REPOSITORY.baseUrl))
+        assertFailsWith<RepositoryTrustException.KeySubstitution> { h.adapter.trustAndAddRepository(prompt, null) }
+        assertEquals(publisher, h.publishers.publisherForRepository(REPOSITORY.baseUrl)?.publisherId, "the binding is unchanged")
+    }
+
+    @Test
+    fun aNonHttpInvalidRepositoryUrlStillWarnsOnRefresh() = runTest {
+        val h = Harness(Directory(), publisherDocuments = { PluginHttpResponse(404, ByteArray(0)) })
+        h.repositories.put(REPOSITORY)
+        h.repositories.put(ExtensionRepository("ftp://192.168.1.5/repo", "Odd"))
+        h.repositories.select(REPOSITORY.baseUrl)
+        val records = mutableListOf<Pair<dev.shinsou.kmp.logging.LogLevel, String>>()
+        val previousLogger = dev.shinsou.kmp.logging.Log.logger
+        val previousLevel = dev.shinsou.kmp.logging.Log.minimumLevel
+        dev.shinsou.kmp.logging.Log.logger = dev.shinsou.kmp.logging.Logger { level, _, message, _ -> records += level to message }
+        dev.shinsou.kmp.logging.Log.minimumLevel = dev.shinsou.kmp.logging.LogLevel.DEBUG
+        try {
+            runCatching { h.adapter.refresh() }
+        } finally {
+            dev.shinsou.kmp.logging.Log.logger = previousLogger
+            dev.shinsou.kmp.logging.Log.minimumLevel = previousLevel
+        }
+        assertTrue(
+            records.any { (level, message) -> level >= dev.shinsou.kmp.logging.LogLevel.WARN && "not being refreshed" in message },
+            "an invalid non-http URL is still a warning: $records",
         )
     }
 
@@ -383,6 +515,22 @@ class PluginPreinstallTest {
         assertEquals(1, fetches)
     }
 
+    /** A repo.json signed by a key other than the one the repository is bound to. */
+    private suspend fun impostorRepoJson(url: String): PluginHttpResponse {
+        if (!url.endsWith("/repo.json")) return PluginHttpResponse(404, ByteArray(0))
+        val other = SodiumPrimitives.generateEd25519KeyPair().also { keys += it }
+        val envelope = signedPublisherEnvelope(
+            other, REPOSITORY.baseUrl, RepositorySignedDocumentType.REPOSITORY, "repo.json", 1,
+            buildJsonObject {
+                putJsonObject("meta") {
+                    put("name", "Impostor")
+                    put("signingKeyFingerprint", publisherRoot(other).fingerprint)
+                }
+            },
+        )
+        return PluginHttpResponse(200, envelope.toString().encodeToByteArray())
+    }
+
     /** The harness adapter with its directory replaced (the directory is a constructor argument). */
     private fun Harness.withDirectory(
         directory: Directory,
@@ -409,6 +557,7 @@ class PluginPreinstallTest {
         const val SECOND_PLUGIN_ID = "all.preinstall-second"
         const val SECOND_SOURCE_ID = 8_202L
         const val SCRIPT = "var source = { version: 1 };"
+        val WITHDRAWN = "c".repeat(64)
         val REPOSITORY = ExtensionRepository("https://repo.example", "Repo")
 
         fun entry(id: String = PLUGIN_ID, sourceId: Long = SOURCE_ID) = PluginIndexEntry(

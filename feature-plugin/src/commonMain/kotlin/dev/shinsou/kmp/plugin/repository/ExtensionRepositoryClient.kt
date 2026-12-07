@@ -697,6 +697,8 @@ public class ExtensionRepositoryClient(
         val trustDecision = trustDecisionFor(normalized)
         repositorySecurityState.requireDurableFor(trustDecision)
         if (trustDecision is RepositoryTrustDecision.RequirePinnedSignature) {
+            // An index admitted under a key that a journaled rotation is replacing installs nothing.
+            requireNoPendingTrustChange(normalized)
             artifactAdmissionMutex.withLock {
                 requireCurrentAuthenticatedArtifact(normalized, entry, admission, trustDecision)
             }
@@ -813,14 +815,29 @@ public class ExtensionRepositoryClient(
             throw RepositoryTrustException.KeyRotatedDuringFetch()
         }
         // A journaled rotation not yet applied may already have replaced this key: nothing it signed is adopted.
-        (repositoryTrustPolicy as? RepositoryTrustCommitGuard)?.requireNoPendingTrustChange(normalizedBaseUrl)
+        requireNoPendingTrustChange(normalizedBaseUrl)
         signedDocuments.commit(admission)
         afterCommit()
+    }
+
+    /**
+     * [RepositoryTrustCommitGuard.requireNoPendingTrustChange]: never takes the trust-commit lock, so
+     * it may run with it held (an install's commit) or without it (an artifact pre-check).
+     */
+    private suspend fun requireNoPendingTrustChange(normalizedBaseUrl: String) {
+        (repositoryTrustPolicy as? RepositoryTrustCommitGuard)?.requireNoPendingTrustChange(normalizedBaseUrl)
     }
 
     /** See [RepositoryTrustCommitGuard]; a policy whose decisions never change needs no lock. */
     private suspend fun <T> withTrustCommitLock(block: suspend () -> T): T =
         (repositoryTrustPolicy as? RepositoryTrustCommitGuard)?.withTrustCommitLock(block) ?: block()
+
+    /**
+     * Runs [block] under this client's trust-commit lock (none when the policy's decisions never
+     * change). For an install commit that is not already inside the execution-tier gate's commit;
+     * inside [block] use [recordCommittedArtifactUnderTrustLock]. Not reentrant.
+     */
+    internal suspend fun <T> withRepositoryTrustCommit(block: suspend () -> T): T = withTrustCommitLock(block)
 
     private suspend fun clearAuthenticatedIndex(normalizedBaseUrl: String) {
         artifactAdmissionMutex.withLock { authenticatedIndexEntries.remove(normalizedBaseUrl) }
@@ -837,8 +854,26 @@ public class ExtensionRepositoryClient(
      * [repositoryAdmission] must be the opaque capability returned with the exact selected index.
      * The capability and row fingerprint are rechecked under the index lock immediately before
      * advancing durable downgrade state, so an index refresh during download invalidates commit.
+     *
+     * Takes the trust-commit lock itself, so the pending-rotation check and the watermark write are
+     * one step. A caller that already holds that lock (an install's commit) must call
+     * [recordCommittedArtifactUnderTrustLock] instead: the lock is not reentrant.
      */
     public suspend fun recordCommittedArtifact(
+        baseUrl: String,
+        entry: PluginIndexEntry,
+        actualSha256: String,
+        repositoryAdmission: RepositoryIndexAdmission? = null,
+    ): Unit = withTrustCommitLock {
+        recordCommittedArtifactUnderTrustLock(baseUrl, entry, actualSha256, repositoryAdmission)
+    }
+
+    /**
+     * [recordCommittedArtifact] for a caller that already holds the trust-commit lock (see
+     * [withRepositoryTrustCommit]); never takes it. Lock order: trust-commit lock, then the
+     * artifact admission mutex.
+     */
+    internal suspend fun recordCommittedArtifactUnderTrustLock(
         baseUrl: String,
         entry: PluginIndexEntry,
         actualSha256: String,
@@ -852,6 +887,8 @@ public class ExtensionRepositoryClient(
         val trustDecision = trustDecisionFor(normalized)
         repositorySecurityState.requireDurableFor(trustDecision)
         if (trustDecision is RepositoryTrustDecision.RequirePinnedSignature) {
+            // The caller holds the trust-commit lock: the check and the write below are one step.
+            requireNoPendingTrustChange(normalized)
             artifactAdmissionMutex.withLock {
                 requireCurrentAuthenticatedArtifact(
                     normalized,

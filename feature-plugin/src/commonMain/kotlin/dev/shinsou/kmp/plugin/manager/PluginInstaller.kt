@@ -223,6 +223,7 @@ internal class PluginInstaller(
                 if (candidates.isNotEmpty()) {
                     state.lifecycleMutex.withLock { runtimeLoader.validateRuntimeCandidates(installKey, candidates) }
                 }
+                // Always runs under the trust-commit lock (both call sites below), so it uses the lock-held recorder.
                 val commit: suspend () -> Unit = {
                     withContext(NonCancellable) {
                         packageStore.put(stored)
@@ -238,7 +239,7 @@ internal class PluginInstaller(
                             runtimeLoader.commitReservation(reservation)
                         }
                         if (entry.sha256 != null) {
-                            repositoryClient.recordCommittedArtifact(
+                            repositoryClient.recordCommittedArtifactUnderTrustLock(
                                 repository.baseUrl,
                                 entry,
                                 verified.sha256,
@@ -258,7 +259,9 @@ internal class PluginInstaller(
                 if (publisherId != null) {
                     executionTierGate.withInstallableCommit(canonicalRepository, entry.id, publisherId, actualHash, commit)
                 } else {
-                    commit()
+                    // No publisher bound (no gate, or an unbound repository): the client's own trust
+                    // policy may still journal a rotation, so commit under its lock all the same.
+                    repositoryClient.withRepositoryTrustCommit { commit() }
                 }
                 // An obsolete exact-artifact grant cannot authorize the replacement runtime. It
                 // is removed only after the new durable/live state is committed, so a failed

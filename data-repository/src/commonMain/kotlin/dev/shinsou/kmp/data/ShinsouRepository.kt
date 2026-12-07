@@ -88,6 +88,7 @@ public class ShinsouRepository(
             storage = it,
             current = { mutableSnapshot.value },
             dispatcher = persistenceDispatcher,
+            durable = { written -> mutationObserver?.afterDurable(written) },
         )
     }
 
@@ -110,6 +111,7 @@ public class ShinsouRepository(
         imported = imported,
         notifyMutationObserver = true,
         origin = SnapshotReplacementOrigin.DIRECT,
+        change = SnapshotChange.WHOLE_REPLACEMENT,
     )
 
     /**
@@ -120,6 +122,7 @@ public class ShinsouRepository(
         imported = imported,
         notifyMutationObserver = true,
         origin = SnapshotReplacementOrigin.SYNCHRONIZED_BULK,
+        change = SnapshotChange.WHOLE_REPLACEMENT,
     )
 
     /**
@@ -156,12 +159,14 @@ public class ShinsouRepository(
         imported = imported,
         notifyMutationObserver = false,
         origin = SnapshotReplacementOrigin.SYNC_MATERIALIZER,
+        change = SnapshotChange.EDIT,
     )
 
     private suspend fun replaceSnapshot(
         imported: AppSnapshot,
         notifyMutationObserver: Boolean,
         origin: SnapshotReplacementOrigin,
+        change: SnapshotChange,
     ): AppSnapshot = mutex.withLock {
         ensurePersistenceOpen()
         val current = mutableSnapshot.value
@@ -170,33 +175,47 @@ public class ShinsouRepository(
             throw IllegalStateException("Cloudflare bulk replacement requires an installed sync mutation observer")
         }
         val next = imported.withRequiredDefaults()
+            .keepingHighWaterOf(current)
             .copy(revision = nextRevision(current.revision, imported.revision))
             .validate()
-        if (notifyMutationObserver) mutationObserver?.beforeCommit(current, next)
+        if (notifyMutationObserver) mutationObserver?.beforeCommit(current, next, change)
         replacements.addAndFetch(1L)
         mutableSnapshot.value = next
         persistence?.enqueue(next)
+        if (notifyMutationObserver) mutationObserver?.afterCommit(current, next, change)
+        // A whole replacement is on disk before it is reported done: what the observer wrote about it (bindings moved to other ids)
+        // must not get ahead of the snapshot a restart would read.
+        if (change == SnapshotChange.WHOLE_REPLACEMENT) {
+            persistence?.flush(next, false)
+        }
+        if (notifyMutationObserver) durableWithoutStorage(next)
         next
     }
 
-    /** Optimistic replacement used by sync so a concurrent local edit is never overwritten. */
-    public suspend fun replaceSnapshotIfRevision(expectedRevision: Long, imported: AppSnapshot): AppSnapshot? =
+    /** Optimistic replacement so a concurrent local edit is never overwritten; [change] says what the ids of the rows in [imported] mean. */
+    public suspend fun replaceSnapshotIfRevision(expectedRevision: Long, imported: AppSnapshot, change: SnapshotChange): AppSnapshot? =
         replaceSnapshotIfRevision(
             expectedRevision,
             imported,
-            notifyMutationObserver = true,
             origin = SnapshotReplacementOrigin.DIRECT,
+            change = change,
         )
 
-    /** Remote replica projection CAS that cannot feed materialized fields back into the outbox. */
+    /**
+     * Remote replica projection CAS that cannot feed materialized fields back into the outbox. [onPublish] runs inside the
+     * repository's critical section, after the revision is checked and before the snapshot is published (a failure publishes
+     * nothing): what must change together with the snapshot (the bindings of the rows it created) is written there.
+     */
     public suspend fun replaceSnapshotFromSyncIfRevision(
         expectedRevision: Long,
         imported: AppSnapshot,
+        onPublish: suspend () -> Unit = {},
     ): AppSnapshot? = replaceSnapshotIfRevision(
         expectedRevision = expectedRevision,
         imported = imported,
-        notifyMutationObserver = false,
         origin = SnapshotReplacementOrigin.SYNC_MATERIALIZER,
+        change = SnapshotChange.EDIT,
+        onPublish = onPublish,
     )
 
     /**
@@ -211,15 +230,16 @@ public class ShinsouRepository(
     ): AppSnapshot? = replaceSnapshotIfRevision(
         expectedRevision = expectedRevision,
         imported = requested,
-        notifyMutationObserver = false,
         origin = SnapshotReplacementOrigin.CONTENT_AUTHORITY_MATERIALIZER,
+        change = SnapshotChange.EDIT,
     )
 
     private suspend fun replaceSnapshotIfRevision(
         expectedRevision: Long,
         imported: AppSnapshot,
-        notifyMutationObserver: Boolean,
         origin: SnapshotReplacementOrigin,
+        change: SnapshotChange,
+        onPublish: suspend () -> Unit = {},
     ): AppSnapshot? = mutex.withLock {
         ensurePersistenceOpen()
         val current = mutableSnapshot.value
@@ -229,12 +249,21 @@ public class ShinsouRepository(
             throw IllegalStateException("Cloudflare bulk replacement requires an installed sync mutation observer")
         }
         val next = imported.withRequiredDefaults()
+            .keepingHighWaterOf(current)
             .copy(revision = nextRevision(current.revision, imported.revision))
             .validate()
-        if (notifyMutationObserver) mutationObserver?.beforeCommit(current, next)
+        // Only a replacement that does not come from the sync is seen by the observer.
+        val notifyMutationObserver = origin == SnapshotReplacementOrigin.DIRECT
+        if (notifyMutationObserver) mutationObserver?.beforeCommit(current, next, change)
+        onPublish()
         replacements.addAndFetch(1L)
         mutableSnapshot.value = next
         persistence?.enqueue(next)
+        if (notifyMutationObserver) mutationObserver?.afterCommit(current, next, change)
+        if (change == SnapshotChange.WHOLE_REPLACEMENT) {
+            persistence?.flush(next, false)
+        }
+        if (notifyMutationObserver) durableWithoutStorage(next)
         next
     }
 
@@ -742,7 +771,7 @@ public class ShinsouRepository(
         }
 
         val resolved = Category(
-            id = nextId(state.categories.map { it.id }),
+            id = state.nextCategoryId(),
             name = normalizedName,
             sort = (state.categories.maxOfOrNull { it.sort } ?: -1) + 1,
         )
@@ -779,7 +808,7 @@ public class ShinsouRepository(
                 defaultUpdate -> Category.Default.id
                 existingIndex >= 0 -> state.categories[existingIndex].id
                 normalized.id > 0 -> normalized.id
-                else -> nextId(state.categories.map { it.id })
+                else -> state.nextCategoryId()
             },
         )
         val categories = state.categories.toMutableList().apply {
@@ -1264,6 +1293,7 @@ public class ShinsouRepository(
     public suspend fun <T> commitSnapshotMutationAtomically(
         requested: AppSnapshot,
         origin: SnapshotReplacementOrigin,
+        change: SnapshotChange,
         hostCommit: suspend (
             previous: AppSnapshot,
             next: AppSnapshot,
@@ -1279,6 +1309,7 @@ public class ShinsouRepository(
             )
         }
         val next = requested.withRequiredDefaults()
+            .keepingHighWaterOf(previous)
             .copy(revision = nextRevision(previous.revision, requested.revision))
             .validate()
         var journalCommitted = false
@@ -1288,7 +1319,7 @@ public class ShinsouRepository(
             joinHostTransaction(persistence) { writeHotRows ->
                 hostCommit(previous, next) {
                     check(!journalCommitted) { "The sync journal callback may be committed only once" }
-                    mutationObserver?.beforeAtomicHostCommit(previous, next)
+                    mutationObserver?.beforeAtomicHostCommit(previous, next, change)
                     writeHotRows(next)
                     journalCommitted = true
                 }
@@ -1307,6 +1338,19 @@ public class ShinsouRepository(
         replacements.addAndFetch(1L)
         mutableSnapshot.value = next
         persistence?.enqueue(next)
+        mutationObserver?.afterCommit(previous, next, change)
+        durableWithoutStorage(next)
+        // The host transaction made the hot rows and the journal durable, and a start after a stop replays the restore from
+        // them, so a file that cannot be written now is the writer's to retry (its failure is published), not the restore's.
+        if (change == SnapshotChange.WHOLE_REPLACEMENT) {
+            try {
+                persistence?.flush(next, false)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Reported through persistenceFailure by the worker.
+            }
+        }
         AtomicSnapshotMutationResult(snapshot = next, result = result)
     }
 
@@ -1323,6 +1367,7 @@ public class ShinsouRepository(
      * library" atomic with the write, including for URL formats the row equality below cannot see.
      * Lock order for callers: coordinator mutex, then operation mutex, then this repository's mutex.
      */
+    @Suppress("LongParameterList", "CyclomaticComplexMethod") // One atomic commit: the plan, the snapshot it was made from, every check.
     public suspend fun rebindLibraryTitle(
         mangaId: Long,
         expectedUrl: String,
@@ -1351,10 +1396,10 @@ public class ShinsouRepository(
             validateChapter(chapter)
         }
         val updated = transform(current).copy(id = current.id)
-        if (state.mangas.any {
-                it.id != mangaId && it.source == updated.source && (it.url == updated.url || isTargetDuplicate(it))
-            }
-        ) {
+        val takenByAnother = { other: Manga ->
+            other.id != mangaId && other.source == updated.source && (other.url == updated.url || isTargetDuplicate(other))
+        }
+        if (state.mangas.any(takenByAnother)) {
             throw RepositoryConstraintException("The migration target is already in the library")
         }
         val rebound = replaceMangaAt(state, index, updated)
@@ -1422,11 +1467,25 @@ public class ShinsouRepository(
     private suspend fun <T> commit(current: AppSnapshot, mutation: Mutation<T>): T {
         val next = mutation.snapshot.withRequiredDefaults()
             .copy(revision = nextRevision(current.revision, mutation.snapshot.revision))
-        mutationObserver?.beforeCommit(current, next)
+        mutationObserver?.beforeCommit(current, next, SnapshotChange.EDIT)
         mutableSnapshot.value = next
         persistence?.enqueue(next)
+        mutationObserver?.afterCommit(current, next, SnapshotChange.EDIT)
+        durableWithoutStorage(next)
         return mutation.result
     }
+
+    /** A repository with no storage has nothing to wait for: what it published is as durable as it will get. */
+    private suspend fun durableWithoutStorage(next: AppSnapshot) {
+        if (persistence == null) mutationObserver?.afterDurable(next)
+    }
+
+    /**
+     * The revision of the snapshot this repository was opened with, which is what the file held: a record an observer kept for a
+     * revision above it names a snapshot that never got there. Revisions only go up, also across restarts (the revision is written
+     * with the rows).
+     */
+    public val openedRevision: Long = mutableSnapshot.value.revision
 
     private data class Mutation<T>(val snapshot: AppSnapshot, val result: T)
 
@@ -1464,14 +1523,29 @@ public data class AtomicSnapshotMutationResult<T>(
  * must not call back into this repository while [beforeCommit] is running.
  */
 public fun interface SnapshotMutationObserver {
-    public suspend fun beforeCommit(previous: AppSnapshot, next: AppSnapshot)
+    public suspend fun beforeCommit(previous: AppSnapshot, next: AppSnapshot, change: SnapshotChange)
 
     /**
      * Joins a host-owned durable transaction. Implementations that normally switch dispatchers
      * must override this callback and remain on the enclosing SQLDelight transaction context.
      */
-    public suspend fun beforeAtomicHostCommit(previous: AppSnapshot, next: AppSnapshot): Unit =
-        beforeCommit(previous, next)
+    public suspend fun beforeAtomicHostCommit(previous: AppSnapshot, next: AppSnapshot, change: SnapshotChange): Unit =
+        beforeCommit(previous, next, change)
+
+    /**
+     * Runs after [next] is published (and, for [beforeAtomicHostCommit], after the host transaction committed), inside the
+     * repository's critical section; a failure here is the observer's own to handle.
+     */
+    public suspend fun afterCommit(previous: AppSnapshot, next: AppSnapshot, change: SnapshotChange): Unit = Unit
+
+    /**
+     * Runs once [durable] (or a newer snapshot) is on disk, whichever writer put it there: the immediate flush of a replacement, the
+     * background writer after a failure, an explicit [ShinsouRepository.flushPersistence], the checkpoint, the close (a
+     * repository with no storage calls it as it publishes). It is called again for every
+     * later write, so an observer must take it as "everything up to [AppSnapshot.revision] is durable", not as an event. Not called
+     * when the write failed. An observer that fails here keeps what it holds for the next call.
+     */
+    public suspend fun afterDurable(durable: AppSnapshot): Unit = Unit
 
     /**
      * Reconciles observer-owned memory after [beforeAtomicHostCommit] joined a host SQLite
@@ -1480,6 +1554,13 @@ public fun interface SnapshotMutationObserver {
      */
     public suspend fun afterAtomicHostRollback(previous: AppSnapshot, next: AppSnapshot): Unit = Unit
 }
+
+/**
+ * What the ids in a replacement stand for. An [EDIT] keeps them (a row with an id is the row it was); a [WHOLE_REPLACEMENT]
+ * (a restored backup, an import, a reset) does not: id 7 may be another category now. Every entry that replaces or commits a
+ * snapshot says which, with no default, so none can lose it on the way to the observer.
+ */
+public enum class SnapshotChange { EDIT, WHOLE_REPLACEMENT }
 
 /** Identifies the only replacement paths that may cross the v2 synchronization boundary. */
 public enum class SnapshotReplacementOrigin {
@@ -1529,6 +1610,8 @@ private class SnapshotPersistenceWorker(
     private val current: () -> AppSnapshot,
     /** Where snapshots are encoded and written. */
     private val dispatcher: CoroutineDispatcher,
+    /** Told when the background writer got a snapshot onto disk (after a failure, a retry that succeeds). */
+    private val durable: suspend (AppSnapshot) -> Unit = {},
 ) {
     private val scopeJob: Job = SupervisorJob()
     private val scope = CoroutineScope(scopeJob + dispatcher)
@@ -1638,17 +1721,35 @@ private class SnapshotPersistenceWorker(
 
     private suspend fun persistIfNewer(snapshot: AppSnapshot, wholeSnapshot: Boolean) = withContext(dispatcher) {
         writeMutex.withLock {
-            if (alreadyWritten(snapshot, wholeSnapshot)) return@withLock
-            val split = storage.keepsHotApart
-            val cold = jsonCold
-            val writeJson = !split || wholeSnapshot || cold == null || coldChanged(cold, snapshot) || storage.jsonRefreshDue()
-            // Written even when only the revision moved: it is recorded with the rows, so a restart
-            // never hands out a revision again.
-            write(snapshot, writeJson, if (split) hotRowsFor(snapshot) else HotRows.Unchanged)
-            writtenRevision = snapshot.revision
-            mutableFailure.value = null
-            if (split && jsonRevision < snapshot.revision) scheduleCheckpoint(atOpen = false)
+            writeIfNewer(snapshot, wholeSnapshot)
+            // Every writer comes through here (the immediate flush, the background writer, an explicit flush, the checkpoint, the close),
+            // and one that finds the snapshot written already is as good: it is on disk when this returns, whoever put it there.
+            announceDurable(snapshot)
         }
+    }
+
+    /** Told to the observer; one that fails keeps what it holds for the next write (it is not a failure of the file). */
+    private suspend fun announceDurable(snapshot: AppSnapshot) {
+        try {
+            durable(snapshot)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The observer reports its own failure and tries again at the next durable snapshot.
+        }
+    }
+
+    private fun writeIfNewer(snapshot: AppSnapshot, wholeSnapshot: Boolean) {
+        if (alreadyWritten(snapshot, wholeSnapshot)) return
+        val split = storage.keepsHotApart
+        val cold = jsonCold
+        val writeJson = !split || wholeSnapshot || cold == null || coldChanged(cold, snapshot) || storage.jsonRefreshDue()
+        // Written even when only the revision moved: it is recorded with the rows, so a restart
+        // never hands out a revision again.
+        write(snapshot, writeJson, if (split) hotRowsFor(snapshot) else HotRows.Unchanged)
+        writtenRevision = snapshot.revision
+        mutableFailure.value = null
+        if (split && jsonRevision < snapshot.revision) scheduleCheckpoint(atOpen = false)
     }
 
     /**

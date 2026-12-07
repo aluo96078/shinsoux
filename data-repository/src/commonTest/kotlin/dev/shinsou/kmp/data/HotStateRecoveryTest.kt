@@ -36,7 +36,7 @@ class HotStateRecoveryTest {
             val repository = ShinsouRepository(opened.snapshot, opened.storage, StandardTestDispatcher(testScheduler))
             val before = file.json
 
-            val committed = repository.commitSnapshotMutationAtomically(restored, SnapshotReplacementOrigin.DIRECT) { _, _, commitSyncJournal ->
+            val committed = repository.commitSnapshotMutationAtomically(restored, SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, commitSyncJournal ->
                 store.hostTransaction { commitSyncJournal() }
             }.snapshot
             assertEquals(before, file.json, case)
@@ -62,7 +62,7 @@ class HotStateRecoveryTest {
         val opened = open(file, store)
         val repository = ShinsouRepository(opened.snapshot, opened.storage, StandardTestDispatcher(testScheduler))
         val failed = runCatching {
-            repository.commitSnapshotMutationAtomically(disjointRestore(), SnapshotReplacementOrigin.DIRECT) { _, _, commitSyncJournal ->
+            repository.commitSnapshotMutationAtomically(disjointRestore(), SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, commitSyncJournal ->
                 store.hostTransaction {
                     commitSyncJournal()
                     error("the content transaction failed half-way")
@@ -73,7 +73,7 @@ class HotStateRecoveryTest {
         assertNull(store.journal, "rolled back with the host")
         assertEquals(HotStateOpening.SQL_CURRENT, open(file, store).opening)
 
-        val committed = repository.commitSnapshotMutationAtomically(disjointRestore(), SnapshotReplacementOrigin.DIRECT) { _, _, commitSyncJournal ->
+        val committed = repository.commitSnapshotMutationAtomically(disjointRestore(), SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, commitSyncJournal ->
             store.hostTransaction { commitSyncJournal() }
         }.snapshot
         repository.markChapterProgress(201, lastPageRead = 2, read = false, readAt = 9_000L)

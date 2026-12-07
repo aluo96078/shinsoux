@@ -16,6 +16,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -36,6 +37,10 @@ import dev.shinsou.kmp.plugin.network.PluginNetworkClient
 import dev.shinsou.kmp.plugin.repository.ExtensionRepositoryClient
 import dev.shinsou.kmp.plugin.repository.ExtensionRepositoryException
 import dev.shinsou.kmp.plugin.repository.KeyValueExtensionRepositoryStore
+import dev.shinsou.kmp.plugin.repository.RepositoryIndex
+import dev.shinsou.kmp.plugin.repository.RepositoryIndexAdmission
+import dev.shinsou.kmp.plugin.storage.PluginJson
+import kotlinx.serialization.json.encodeToJsonElement
 import dev.shinsou.kmp.plugin.runtime.ExtensionArtifactNotReviewedException
 import dev.shinsou.kmp.plugin.runtime.NoopScriptPluginRuntimeFactory
 import dev.shinsou.kmp.plugin.runtime.ScriptPluginEnvironment
@@ -88,6 +93,8 @@ class PluginManagerExecutionTierTest {
         val packages: PluginPackageStore = InMemoryPluginPackageStore(),
         withSandbox: Boolean = true,
         trustPolicy: RepositoryTrustPolicy = RepositoryTrustPolicies.UNSIGNED_DEVELOPER_COMPATIBILITY,
+        /** Serve a signed `index.json` over the pinned-repository transport, as production does. */
+        signed: Boolean = false,
     ) {
         val sandbox = Engine()
         val state = KeyValueRepositorySecurityStateStore(keyValues)
@@ -99,12 +106,44 @@ class PluginManagerExecutionTierTest {
         val developer = PluginDeveloperModeStore(keyValues)
         val admission = KeyValuePluginEventGrantAdmission(keyValues, MutablePluginSystemEventAuthorizer())
         var script = SCRIPT
-        val client = ExtensionRepositoryClient(
-            HttpClient(MockEngine { respond(script) }),
-            cacheToken = { 1L },
-            repositoryTrustPolicy = trustPolicy,
-            developerRepository = developer::admitsRepository,
-        )
+
+        /** The publisher key [trustPublisher] pinned; it signs every index this host serves (signed mode). */
+        var signingKey: dev.shinsou.kmp.crypto.SodiumKeyPair? = null
+        var publishedEntries: List<PluginIndexEntry> = emptyList()
+        private var indexSequence = 0L
+        private val signedTransport = object : PluginHttpTransport {
+            override suspend fun execute(request: PluginHttpRequest): PluginHttpResponse = error("pinned repository must use resolved transport")
+            override suspend fun executeResolved(request: PluginHttpRequest, resolution: PluginHostResolution): PluginHttpResponse {
+                val path = request.url.substringBefore('?')
+                return if (path.endsWith("/index.json")) {
+                    val envelope = signedPublisherEnvelope(
+                        requireNotNull(signingKey), REPOSITORY.baseUrl, RepositorySignedDocumentType.INDEX, "index.json",
+                        ++indexSequence, PluginJson.encodeToJsonElement(publishedEntries),
+                    )
+                    PluginHttpResponse(200, envelope.toString().encodeToByteArray())
+                } else {
+                    PluginHttpResponse(200, script.encodeToByteArray())
+                }
+            }
+        }
+        val client = if (signed) {
+            ExtensionRepositoryClient(
+                HttpClient(MockEngine { error("the pinned transport serves every request") }),
+                cacheToken = { 1L },
+                repositoryTrustPolicy = PublisherRepositoryTrustPolicy(publishers, blocklist, RepositoryTrustPolicies.REQUIRE_CONFIGURED_PIN),
+                repositorySecurityState = state,
+                repositoryHostResolver = PluginHostResolver { listOf("93.184.216.34") },
+                repositoryTransport = signedTransport,
+                developerRepository = developer::admitsRepository,
+            )
+        } else {
+            ExtensionRepositoryClient(
+                HttpClient(MockEngine { respond(script) }),
+                cacheToken = { 1L },
+                repositoryTrustPolicy = trustPolicy,
+                developerRepository = developer::admitsRepository,
+            )
+        }
         val manager = PluginManager(
             repositoryClient = client,
             packageStore = packages,
@@ -142,6 +181,7 @@ class PluginManagerExecutionTierTest {
     /** Trusts a fresh publisher for [REPOSITORY], with the current (empty) revocation list installs require. */
     private suspend fun Host.trustPublisher(repository: ExtensionRepository = REPOSITORY): String {
         val key = SodiumPrimitives.generateEd25519KeyPair().also { keys += it }
+        signingKey = key
         val publisher = publishers.trustRepository(repository.baseUrl, publisherRoot(key)).publisherId
         revocations.applyRevocations(repository.baseUrl, signedRevocations(key, repository.baseUrl, publisher, expiresAt = 10_000))
         return publisher
@@ -512,6 +552,89 @@ class PluginManagerExecutionTierTest {
         assertNotNull(host.manager.source(host.sourceId()), "a cancel after the commit must not unload the new runtime")
     }
 
+    /** Publishes [scriptText] as a signed index (digest and size named) and returns the row and capability a screen would install with. */
+    private suspend fun Host.publishSigned(
+        version: String,
+        versionCode: Int,
+        scriptText: String,
+    ): Pair<PluginIndexEntry, RepositoryIndexAdmission> {
+        script = scriptText
+        val bytes = scriptText.encodeToByteArray()
+        publishedEntries = listOf(entry(version, versionCode).copy(sha256 = Sha256.hex(bytes), byteSize = bytes.size))
+        val snapshot = client.fetchIndexSnapshot(REPOSITORY.baseUrl)
+        val fetched = assertIs<RepositoryIndex.Plugins>(snapshot.index).entries.single()
+        return fetched to assertNotNull(snapshot.admission, "a signed index hands out an install capability")
+    }
+
+    /** The publisher-scoped artifact watermark of [PLUGIN_ID]: refuses anything older than what was committed. */
+    private suspend fun Host.assertWatermark(committedVersionCode: Int, committedSha256: String, olderSha256: String) {
+        val scope = assertNotNull(publishers.publisherForRepository(REPOSITORY.baseUrl)).stateScope
+        assertFailsWith<RepositoryTrustException.Downgrade> {
+            state.requireArtifactNotDowngraded(scope, PLUGIN_ID, committedVersionCode - 1, olderSha256)
+        }
+        assertFailsWith<RepositoryTrustException.Equivocation> {
+            state.requireArtifactNotDowngraded(scope, PLUGIN_ID, committedVersionCode, "e".repeat(64))
+        }
+        state.requireArtifactNotDowngraded(scope, PLUGIN_ID, committedVersionCode, committedSha256)
+    }
+
+    @Test
+    fun aSignedUpdateCancelledAfterItsCommitRecordsItsWatermarkAndKeepsTheNewRuntime() = runTest {
+        val keyValues = CancellationPointKeyValueStore()
+        val packages = CancelAfterPutPackageStore()
+        val host = Host(keyValues, packages, signed = true)
+        host.trustPublisher()
+        val (first, firstAdmission) = host.publishSigned("1.0.0", 1, SCRIPT)
+        host.manager.install(REPOSITORY, first, firstAdmission)
+        host.manager.approveCurrentEventGrantReview(host.key(), emptySet())
+        assertNotNull(host.manager.source(host.sourceId()))
+        val createdBefore = host.sandbox.created.size
+
+        val updateScript = "var source = { version: 2 };"
+        val (second, secondAdmission) = host.publishSigned("1.1.0", 2, updateScript)
+        keyValues.yieldOnRead = true
+        lateinit var update: kotlinx.coroutines.Job
+        packages.afterNextPut = { update.cancel() }
+        update = launch { host.manager.install(REPOSITORY, second, secondAdmission) }
+        update.join()
+
+        assertTrue(update.isCancelled)
+        assertEquals("1.1.0", host.manager.installedPlugins().single().manifest.version)
+        assertTrue(host.sandbox.created.size > createdBefore, "the new runtime was built")
+        assertNotNull(host.manager.source(host.sourceId()), "a cancel after the commit must not unload the new runtime")
+        // The signed index's anti-rollback ledger advanced in the same non-cancellable commit.
+        host.assertWatermark(2, Sha256.hex(updateScript.encodeToByteArray()), Sha256.hex(SCRIPT.encodeToByteArray()))
+    }
+
+    @Test
+    fun aStorageErrorWhileHydratingACommittedSignedUpdateTakesTheRuntimeDown() = runTest {
+        val keyValues = AdmissionOutageKeyValueStore()
+        val packages = CancelAfterPutPackageStore()
+        val host = Host(keyValues, packages, signed = true)
+        host.trustPublisher()
+        val (first, firstAdmission) = host.publishSigned("1.0.0", 1, SCRIPT)
+        host.manager.install(REPOSITORY, first, firstAdmission)
+        host.manager.approveCurrentEventGrantReview(host.key(), emptySet())
+        assertNotNull(host.manager.source(host.sourceId()))
+
+        val updateScript = "var source = { version: 2 };"
+        val (second, secondAdmission) = host.publishSigned("1.1.0", 2, updateScript)
+        // The disk fails for the admission records right after the package is committed: hydration cannot
+        // tell whether the new artifact is still granted (not a cancellation).
+        packages.afterNextPut = { keyValues.failAdmissionReads = true }
+        assertFailsWith<AdmissionOutage> { host.manager.install(REPOSITORY, second, secondAdmission) }
+
+        // Fail closed: the committed package stays manageable but nothing of it runs.
+        assertEquals("1.1.0", host.manager.installedPlugins().single().manifest.version)
+        assertNull(host.manager.source(host.sourceId()), "an unreadable admission record must not leave a live runtime")
+        // The commit itself was complete, including the anti-rollback ledger.
+        host.assertWatermark(2, Sha256.hex(updateScript.encodeToByteArray()), Sha256.hex(SCRIPT.encodeToByteArray()))
+        // Once the disk recovers the same grant is honoured again at the next load.
+        keyValues.failAdmissionReads = false
+        host.manager.loadInstalled()
+        assertNotNull(host.manager.source(host.sourceId()))
+    }
+
     @Test
     fun noRepositorySpellingTurnsAnUncheckedInstallIntoARunningPackage() = runTest {
         val key = SodiumPrimitives.generateEd25519KeyPair().also { keys += it }
@@ -613,6 +736,18 @@ class PluginManagerExecutionTierTest {
         runCatching { adapter.trustAndAddRepository(restored, null) }
         assertEquals(publisherRoot(second).fingerprint, host.publishers.publisherForRepository(stale)!!.currentFingerprint)
         assertNotNull(host.publishers.publisher(publisherRoot(first).fingerprint))
+
+        // A repository stored under a restored spelling is still the configured one: another key
+        // there is a key substitution, never a stale mapping that is released and rebound.
+        val respelled = "https://signed.example/respelled"
+        host.publishers.trustRepository(respelled, publisherRoot(first))
+        KeyValueExtensionRepositoryStore(host.keyValues).put(
+            dev.shinsou.kmp.plugin.model.ExtensionRepository("HTTPS://signed.example/respelled/", "Respelled"),
+        )
+        presenting = second
+        val respelledOther = assertNotNull(adapter.inspectRepositoryTrust(respelled))
+        assertFailsWith<RepositoryTrustException.KeySubstitution> { adapter.trustAndAddRepository(respelledOther, null) }
+        assertEquals(publisherRoot(first).fingerprint, host.publishers.publisherForRepository(respelled)!!.currentFingerprint)
 
         // A link's fingerprint is enforced even when the dialog sends none or another one.
         val other = "https://signed.example/other"
@@ -922,4 +1057,17 @@ private class CancelAfterPutPackageStore(private val delegate: PluginPackageStor
             hook()
         }
     }
+}
+
+private class AdmissionOutage : Exception("admission records unreadable")
+
+/** Reads of the event-grant admission records fail once armed, as a failing disk would. */
+private class AdmissionOutageKeyValueStore(private val delegate: KeyValueStore = InMemoryPluginKeyValueStore()) : KeyValueStore {
+    var failAdmissionReads = false
+    override suspend fun getString(key: String): String? {
+        if (failAdmissionReads && key.startsWith("plugin.events.")) throw AdmissionOutage()
+        return delegate.getString(key)
+    }
+    override suspend fun putString(key: String, value: String) = delegate.putString(key, value)
+    override suspend fun remove(key: String) = delegate.remove(key)
 }

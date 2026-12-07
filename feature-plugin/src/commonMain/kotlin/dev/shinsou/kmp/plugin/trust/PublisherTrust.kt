@@ -243,6 +243,11 @@ internal class PublisherTrustStore(
         readString(urlKey(normalizedBaseUrl))?.let { readRecord(it) }
     }
 
+    /** Which of the normalized repository URLs [keys] are pinned to a publisher, all read under one lock: one snapshot of the pins. */
+    public suspend fun pinnedRepositories(keys: Collection<String>): Set<String> = mutex.withLock {
+        keys.filterTo(HashSet()) { key -> readString(urlKey(key))?.let { readRecord(it) } != null }
+    }
+
     public suspend fun publishers(): List<PublisherTrustRecord> = mutex.withLock { readIndex().mapNotNull { readRecord(it) } }
 
     /**
@@ -1267,12 +1272,17 @@ internal class ExecutionTierResolver(
      * Gate for a new install or update: everything [resolve] requires except the grant, and stricter
      * on trust — a publisher pending its fingerprint match installs nothing new, and neither does one
      * without a current signed revocation list. Freshness must be proven, not assumed: a repository
-     * withholding the list (a freeze attack) would otherwise never let it expire (§8.4). Installed
-     * packages are not affected (D8).
+     * withholding the list (a freeze attack) would otherwise never let it expire (§8.4). Nor does a
+     * publisher with a journaled, not yet applied key rotation: the index the artifact was chosen
+     * from may be its old key's, already in other hands — unknown until the rotation is applied, so
+     * [TrustStateUnavailableException]. Installed packages are not affected (D8).
      */
     public suspend fun requireInstallable(packageId: String, publisherId: String, artifactSha256: String) {
         blocklist.blocking(packageId, publisherId, artifactSha256)?.let { throw PublisherTrustException.Blocked(it) }
         val record = publishers.publisher(publisherId) ?: throw PublisherTrustException.NotTrusted(publisherId)
+        if (publishers.hasPendingRotation(publisherId)) {
+            throw TrustStateUnavailableException("A key rotation of this publisher is pending")
+        }
         when (record.status(publishers.globalMode())) {
             PublisherTrustStatus.TRUSTED -> Unit
             PublisherTrustStatus.PENDING_FINGERPRINT_MATCH -> throw PublisherTrustException.NotInstallable("the publisher's fingerprint has not been matched")
@@ -1320,7 +1330,10 @@ public interface PluginExecutionTierGate {
      * anything is stored. [commit] must not call back into anything that applies such a write (nor
      * into the plugin manager's re-evaluation), and runs with the caller's package lock held: lock
      * order is the manager's package lock, then this one, then the trust stores' and the client's
-     * artifact lock.
+     * artifact lock. The lock taken here must be the very one the install's
+     * `ExtensionRepositoryClient` uses for its `RepositoryTrustCommitGuard`: an install with no
+     * publisher bound commits under the client's guard alone, and the two paths must exclude each
+     * other and every trust write.
      */
     public suspend fun <T> withInstallableCommit(
         normalizedBaseUrl: String,
@@ -1462,12 +1475,19 @@ internal class PluginPackageSecurity(
      * failed — the outcome on disk is unknown), or a comparison whose read failed. Such a publisher
      * stays marked as pending re-evaluation, in memory, until an [onChanged] completes without
      * throwing, so a later sync that sees nothing new still re-evaluates it. True when it ran.
+     *
+     * [baseUrl] is keyed as the client keys trust ([ExtensionRepositoryClient.canonicalBaseUrl]): a
+     * stored spelling with a trailing slash or an upper-case scheme still finds its publisher. One
+     * that is not a valid repository URL fails ([ExtensionRepositoryException.InvalidUrl], or an
+     * [IllegalArgumentException] for a malformed path) rather than reading as "no publisher, nothing
+     * to sync".
      */
     public suspend fun syncPublisherDocuments(
-        normalizedBaseUrl: String,
+        baseUrl: String,
         documentTimeoutMillis: Long? = null,
         onChanged: suspend () -> Unit = {},
     ): Boolean {
+        val normalizedBaseUrl = client.canonicalBaseUrl(baseUrl)
         val publisherId = publishers.publisherForRepository(normalizedBaseUrl)?.publisherId ?: return false
         return publisherLock(publisherId).withLock {
             syncPublisherDocumentsLocked(normalizedBaseUrl, publisherId, documentTimeoutMillis, onChanged)

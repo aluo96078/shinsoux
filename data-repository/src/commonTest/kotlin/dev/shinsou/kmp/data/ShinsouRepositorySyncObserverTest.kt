@@ -12,7 +12,7 @@ class ShinsouRepositorySyncObserverTest {
     fun observerCommitsBeforeProjectionIsPublished() = runTest {
         val repository = ShinsouRepository()
         var visibleRevisionDuringCommit = -1L
-        repository.setMutationObserver { _, next ->
+        repository.setMutationObserver { _, next, _ ->
             visibleRevisionDuringCommit = repository.currentSnapshot.revision
             assertEquals(1L, next.revision)
         }
@@ -26,7 +26,7 @@ class ShinsouRepositorySyncObserverTest {
     @Test
     fun failedDurableCommitDoesNotPublishDomainMutation() = runTest {
         val repository = ShinsouRepository()
-        repository.setMutationObserver { _, _ -> error("sync store unavailable") }
+        repository.setMutationObserver { _, _, _ -> error("sync store unavailable") }
 
         assertFailsWith<IllegalStateException> {
             repository.upsertManga(Manga(source = 7, url = "/title", title = "Title"))
@@ -40,7 +40,7 @@ class ShinsouRepositorySyncObserverTest {
     fun remoteProjectionBypassesOutboxObserver() = runTest {
         val repository = ShinsouRepository()
         var observed = 0
-        repository.setMutationObserver { _, _ -> observed++ }
+        repository.setMutationObserver { _, _, _ -> observed++ }
 
         repository.replaceSnapshotFromSync(
             AppSnapshot(mangas = listOf(Manga(id = 1, source = 7, url = "/remote", title = "Remote"))),
@@ -56,7 +56,7 @@ class ShinsouRepositorySyncObserverTest {
         var observed = 0
         var guardedOrigin: SnapshotReplacementOrigin? = null
         repository.configureSyncMutationBoundary(
-            observer = SnapshotMutationObserver { _, _ -> observed++ },
+            observer = SnapshotMutationObserver { _, _, _ -> observed++ },
             guard = SnapshotReplacementGuard { origin, _, _ -> guardedOrigin = origin },
         )
         val requested = AppSnapshot(
@@ -80,7 +80,7 @@ class ShinsouRepositorySyncObserverTest {
             val repository = ShinsouRepository()
             val durableJournalKeys = linkedSetOf<String>()
             var failOutbox = failurePoint == AtomicRestoreFailure.OUTBOX
-            repository.setMutationObserver { _, next ->
+            repository.setMutationObserver { _, next, _ ->
                 if (failOutbox) {
                     failOutbox = false
                     error("outbox unavailable")
@@ -96,6 +96,7 @@ class ShinsouRepositorySyncObserverTest {
                 repository.commitSnapshotMutationAtomically(
                     requested = requested,
                     origin = SnapshotReplacementOrigin.DIRECT,
+                    change = SnapshotChange.EDIT,
                 ) { _, _, commitSyncJournal ->
                     if (failurePoint == AtomicRestoreFailure.ANNOTATION && failParticipant) {
                         failParticipant = false

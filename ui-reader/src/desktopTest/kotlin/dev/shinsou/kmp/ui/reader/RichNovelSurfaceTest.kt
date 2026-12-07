@@ -117,8 +117,8 @@ class RichNovelSurfaceTest {
             requestSerial = 1L
         }
         // The page holding the plate is the one reported, and its picture is read once and decoded into the cache.
-        rule.waitUntil(20_000) { lastReported == chapter.plateOffset || lastReported == chapter.plateOffset + 1 }
-        rule.waitUntil(20_000) { RichImageCaches.shared.count > 0 }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported == chapter.plateOffset || lastReported == chapter.plateOffset + 1 }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { RichImageCaches.shared.count > 0 }
         assertEquals(listOf(0), loaded.distinct())
         // One decoded picture, kept for the size the page shows it at (the plate fills the page: 712 px high here).
         assertEquals(1, RichImageCaches.shared.count)
@@ -142,7 +142,7 @@ class RichNovelSurfaceTest {
             requestedOffset = chapter.plateOffset
             requestSerial = 1L
         }
-        rule.waitUntil(20_000) { lastReported != null }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported != null }
         rule.waitForIdle()
         assertEquals(0, RichImageCaches.shared.count)
         assertTrue(loaded.isEmpty())

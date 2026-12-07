@@ -56,6 +56,7 @@ import dev.shinsou.kmp.plugin.network.sanitizePluginContentHeaders
 import dev.shinsou.kmp.plugin.storage.PluginCookie
 import dev.shinsou.kmp.plugin.storage.PluginStorage
 import dev.shinsou.kmp.plugin.trust.PluginBlockEntry
+import dev.shinsou.kmp.plugin.repository.ExtensionRepositoryException
 import dev.shinsou.kmp.plugin.trust.RepositoryTrustException
 
 /** Startup/refresh discovery must never leave the browse surface behind a dead network host. */
@@ -92,6 +93,7 @@ internal class PluginBrowseCore(
 ) {
     private val manager = deps.manager
     private val developerMode = deps.developerMode
+    private val repositoryClient = deps.repositoryClient
     private val repositoryStore = deps.repositoryStore
     private val keyValueStore = deps.keyValueStore
     private val migrationProvider = deps.migrationProvider
@@ -365,6 +367,18 @@ internal class PluginBrowseCore(
                             }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
+                        } catch (unsyncable: ExtensionRepositoryException.InvalidUrl) {
+                            // A plain http:// URL this client refuses (a local repository left in the settings
+                            // while developer mode is off) has no publisher to sync: say so at debug level,
+                            // not as a warning on every refresh. Any other invalid URL, and any other
+                            // failure, is still logged as a warning below.
+                            if (isCanonicalUrlRefusal(repository.baseUrl)) {
+                                Log.debug("Plugin", unsyncable) { "Skipping publisher document sync: not an admitted repository URL" }
+                            } else {
+                                Log.warn("Plugin", unsyncable) {
+                                    "Publisher document sync failed for a repository that is not being refreshed"
+                                }
+                            }
                         } catch (logged: Throwable) {
                             Log.warn("Plugin", logged) {
                                 "Publisher document sync failed for a repository that is not being refreshed"
@@ -375,6 +389,11 @@ internal class PluginBrowseCore(
             }.awaitAll()
         }
     }
+
+    /** True only for a plain-HTTP URL the client refuses: any other invalid URL stays a warning. */
+    private fun isCanonicalUrlRefusal(baseUrl: String): Boolean =
+        baseUrl.trim().startsWith("http://", ignoreCase = true) &&
+            runCatching { repositoryClient.canonicalBaseUrl(baseUrl) }.exceptionOrNull() is ExtensionRepositoryException.InvalidUrl
 
     internal suspend fun ensureInstalledLoaded(): Unit = installedLoadMutex.withLock {
         if (!loadedInstalled) {
@@ -445,7 +464,10 @@ internal class PluginBrowseCore(
         val liveV2SourceKeys = extensionDescriptorsV2.flatMap { it.sources }
             .mapTo(linkedSetOf()) { it.sourceKey }
         shared.pruneV2SourceMappings(liveV2SourceKeys)
-        val sourceDescriptors = shared.descriptors.values.flatMap { descriptor ->
+        // Installed packages whose repository was removed are no longer in shared.descriptors but
+        // still carry their NSFW flag and icon; the source descriptors come from the full set.
+        val knownDescriptors = manager.installedExtensionDescriptors().associateBy { it.id } + shared.descriptors
+        val sourceDescriptors = knownDescriptors.values.flatMap { descriptor ->
             descriptor.sources.map { source -> source.id to descriptor }
         }.toMap()
         val rebuiltSourceProjections = linkedMapOf<Long, BrowseSourceProjection>()
@@ -623,7 +645,6 @@ internal class PluginBrowseCore(
         val preinstalledIds = repositoryConfig.packageList(PREINSTALLED_KEY)
         // Installed packages are listed from the local store too, so a cold start whose
         // repositories failed (or have not answered yet) still shows them for disable/remove.
-        val knownDescriptors = manager.installedExtensionDescriptors().associateBy { it.id } + shared.descriptors
         val extensions = knownDescriptors.values.map { descriptor ->
             val local = installed[descriptor.id]
             // A verified digest is integrity state, not permission to execute sensitive host

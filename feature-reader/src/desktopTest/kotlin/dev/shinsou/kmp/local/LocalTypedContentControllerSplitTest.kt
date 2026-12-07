@@ -16,6 +16,7 @@ import dev.shinsou.kmp.content.transaction.ContentSyncMode
 import dev.shinsou.kmp.content.transaction.LegacyOutboxDraft
 import dev.shinsou.kmp.contract.ImportedDocument
 import dev.shinsou.kmp.data.ShinsouRepository
+import dev.shinsou.kmp.data.SnapshotChange
 import dev.shinsou.kmp.data.SnapshotReplacementOrigin
 import dev.shinsou.kmp.domain.model.AcquisitionAvailability
 import dev.shinsou.kmp.domain.model.Publication
@@ -320,6 +321,7 @@ class LocalTypedContentControllerSplitTest {
         repository.commitSnapshotMutationAtomically(
             repository.currentSnapshot,
             SnapshotReplacementOrigin.DIRECT,
+            SnapshotChange.EDIT,
         ) { _, _, commitSyncJournal ->
             commitSyncJournal()
             transactions.commit(

@@ -96,6 +96,7 @@ import dev.shinsou.kmp.ui.components.ChoiceSetting
 import dev.shinsou.kmp.ui.components.SettingDescription
 import dev.shinsou.kmp.ui.components.SettingsList
 import dev.shinsou.kmp.ui.components.CategoryNameDialog
+import dev.shinsou.kmp.ui.components.CategoryNameDraft
 
 private enum class SettingsSection(val icon: ImageVector) {
     General(Icons.Outlined.Settings),
@@ -118,8 +119,8 @@ public fun SettingsScreen(
     wideLayout: Boolean,
     onBack: () -> Unit,
     onChange: (SettingsEdit<AppSettings>) -> Unit,
-    onCreateCategory: (String) -> Unit,
-    onRenameCategory: (Category, String) -> Unit,
+    onCreateCategory: suspend (String) -> Boolean,
+    onRenameCategory: suspend (Category, String) -> Boolean,
     onDeleteCategory: (Long) -> Unit,
     onReorderCategories: (List<Long>) -> Unit,
     authenticate: suspend (String) -> Boolean,
@@ -259,8 +260,8 @@ private fun SettingsDetail(
     securityCapabilities: PlatformSecurityCapabilities,
     onBack: (() -> Unit)?,
     onChange: (SettingsEdit<AppSettings>) -> Unit,
-    onCreateCategory: (String) -> Unit,
-    onRenameCategory: (Category, String) -> Unit,
+    onCreateCategory: suspend (String) -> Boolean,
+    onRenameCategory: suspend (Category, String) -> Boolean,
     onDeleteCategory: (Long) -> Unit,
     onReorderCategories: (List<Long>) -> Unit,
     authenticate: suspend (String) -> Boolean,
@@ -508,8 +509,8 @@ private fun LibrarySettingsPane(
     settings: AppSettings,
     categories: List<Category>,
     onChange: (SettingsEdit<AppSettings>) -> Unit,
-    onCreateCategory: (String) -> Unit,
-    onRenameCategory: (Category, String) -> Unit,
+    onCreateCategory: suspend (String) -> Boolean,
+    onRenameCategory: suspend (Category, String) -> Boolean,
     onDeleteCategory: (Long) -> Unit,
     onReorderCategories: (List<Long>) -> Unit,
 ) {
@@ -883,8 +884,8 @@ private fun CategoryManageRow(
 @Composable
 private fun CategoryManagementSetting(
     categories: List<Category>,
-    onCreate: (String) -> Unit,
-    onRename: (Category, String) -> Unit,
+    onCreate: suspend (String) -> Boolean,
+    onRename: suspend (Category, String) -> Boolean,
     onDelete: (Long) -> Unit,
     onReorder: (List<Long>) -> Unit,
 ) {
@@ -892,7 +893,8 @@ private fun CategoryManagementSetting(
     var creating by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Category?>(null) }
     var deleting by remember { mutableStateOf<Category?>(null) }
-    var name by remember { mutableStateOf("") }
+    val draft = remember { CategoryNameDraft() }
+    val scope = rememberCoroutineScope()
 
     fun move(categoryId: Long, delta: Int) {
         val ids = categories.map { it.id }.toMutableList()
@@ -922,7 +924,7 @@ private fun CategoryManagementSetting(
                 }
                 IconButton(
                     onClick = {
-                        name = ""
+                        draft.start("")
                         creating = true
                     },
                 ) { Icon(Icons.Outlined.Add, strings.text(StringKey.ADD_CATEGORY)) }
@@ -943,7 +945,7 @@ private fun CategoryManagementSetting(
                         canMoveDown = index < categories.lastIndex,
                         onMove = { delta -> move(category.id, delta) },
                         onRename = {
-                            name = category.name
+                            draft.start(category.name)
                             editing = category
                         },
                         onDelete = { deleting = category },
@@ -956,25 +958,24 @@ private fun CategoryManagementSetting(
     if (creating) {
         CategoryNameDialog(
             title = strings.text(StringKey.NEW_CATEGORY),
-            value = name,
-            onValueChange = { name = it },
+            value = draft.name,
+            onValueChange = draft::edit,
             onDismiss = { creating = false },
-            onConfirm = {
-                onCreate(name.trim())
-                creating = false
-            },
+            // Closed only once the commit went through: a refused one keeps what was typed (section 9.25).
+            onConfirm = { scope.launch { if (draft.submit { onCreate(it) }) creating = false } },
+            failed = draft.failed,
+            busy = draft.committing,
         )
     }
     editing?.let { category ->
         CategoryNameDialog(
             title = strings.text(StringKey.RENAME_CATEGORY),
-            value = name,
-            onValueChange = { name = it },
+            value = draft.name,
+            onValueChange = draft::edit,
             onDismiss = { editing = null },
-            onConfirm = {
-                onRename(category, name.trim())
-                editing = null
-            },
+            onConfirm = { scope.launch { if (draft.submit { onRename(category, it) }) editing = null } },
+            failed = draft.failed,
+            busy = draft.committing,
         )
     }
     deleting?.let { category ->

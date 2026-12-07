@@ -67,7 +67,7 @@ internal class SyncStatePublisher(private val context: SyncV3Context) {
             emptyList()
         } else {
             store.liveRecords(SyncKinds.REPOSITORY).mapNotNull { record ->
-                if (!isPortableRepositoryUrl(record.key)) return@mapNotNull null
+                if (!isSyncableRepositoryUrl(record.key)) return@mapNotNull null
                 val name = (record.state.fields["name"]?.value as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 val fingerprint = (record.state.fields["trustedPublishers"]?.value as? JsonArray)
                     ?.firstOrNull()?.let { (it as? JsonPrimitive)?.contentOrNull }?.trim().orEmpty()
@@ -120,7 +120,7 @@ internal class SyncStatePublisher(private val context: SyncV3Context) {
                 deviceName = store.meta(META_DEVICE_NAME),
                 syncing = syncing,
                 lastSyncAt = store.meta(META_LAST_SYNC)?.toLongOrNull(),
-                pendingCount = if (signedIn) store.dirtyRefCount(off) + store.dirtyRecordCount(off) else 0,
+                pendingCount = if (signedIn) context.pendingLocalCount() else 0,
                 pendingRemoteCount = if (signedIn) store.pendingRemoteCount(off) else 0,
                 missingSources = if (signedIn) missingSources() else emptyList(),
                 unsyncableCount = unsyncable,

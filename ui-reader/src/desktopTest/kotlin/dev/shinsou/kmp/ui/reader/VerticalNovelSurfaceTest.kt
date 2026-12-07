@@ -48,7 +48,7 @@ class VerticalNovelSurfaceTest {
                 canonicalText = text,
                 navigation = navigation,
                 initialLocator = navigation.locatorForOffset(start),
-                settings = ReaderSettings(readingMode = mode, novelWritingMode = preference),
+                settings = ReaderSettings(readingMode = mode, novelWritingMode = preference, novelMaxWidthDp = narrowestHorizontalWidthDp),
                 initialVisualPageIndex = null,
                 initialVisualPageCount = null,
                 requestedPageIndex = null,
@@ -64,6 +64,11 @@ class VerticalNovelSurfaceTest {
         }
     }
 
+    // Horizontal text is no wider than this (the smallest reading width there is) while vertical pages take the whole 900 dp: the two
+    // paginations of one text then differ by a margin no font's metrics can close (equal-sized glyphs fill equal areas, so with the
+    // same width the counts would depend on the platform's CJK font).
+    private val narrowestHorizontalWidthDp = 480f
+
     private fun reset() {
         requestedOffset = null
         requestSerial = 0L
@@ -75,19 +80,19 @@ class VerticalNovelSurfaceTest {
     private fun jumpIsReported(text: String, mode: ReadingMode, heading: String) {
         reset()
         show(text, mode)
-        if (text.length > NOVEL_SECTIONED_TEXT_THRESHOLD) rule.waitUntil(20_000) { lastReported != null } else rule.waitForIdle()
+        if (text.length > NOVEL_SECTIONED_TEXT_THRESHOLD) rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported != null } else rule.waitForIdle()
         val target = text.indexOf("\n$heading") + 1
         assertTrue(target > 0)
         rule.runOnIdle {
             requestedOffset = target
             requestSerial = 1L
         }
-        rule.waitUntil(20_000) { lastReported?.let { it in (target - PAGE_SLACK)..target } == true }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported?.let { it in (target - PAGE_SLACK)..target } == true }
         rule.runOnIdle {
             requestedOffset = 0
             requestSerial = 2L
         }
-        rule.waitUntil(20_000) { lastReported == 0 }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported == 0 }
     }
 
     @Test
@@ -104,17 +109,17 @@ class VerticalNovelSurfaceTest {
 
     @Test
     fun theBooksOwnDirectionIsFollowedAndTheSettingOverridesIt() {
-        // "Follow the book" on a book that is vertical makes vertical pages: many more columns than a horizontal page has lines.
+        // "Follow the book" on a book that is vertical makes vertical pages, which are wider than the horizontal text and so fewer.
         reset()
         preference = NovelWritingModePreference.FOLLOW_BOOK
-        val text = book(3)
+        val text = book(8)
         show(text, ReadingMode.PAGER_LTR, bookVertical = true)
-        rule.waitUntil(20_000) { reportedCount > 0 }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { reportedCount > 0 }
         val verticalCount = reportedCount
         // Set horizontally, the same text has a different number of pages.
         rule.runOnIdle { preference = NovelWritingModePreference.HORIZONTAL }
-        rule.waitUntil(20_000) { reportedCount != verticalCount }
-        assertTrue(reportedCount != verticalCount)
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { reportedCount != verticalCount }
+        assertTrue(reportedCount > verticalCount, "horizontal text of 480 dp has more pages than vertical text of 900 dp ($reportedCount > $verticalCount)")
     }
 
     @Test
@@ -124,7 +129,7 @@ class VerticalNovelSurfaceTest {
         val text = book(4)
         val start = text.indexOf("\n第3章") + 1
         show(text, ReadingMode.PAGER_LTR, start = start)
-        rule.waitUntil(20_000) { lastReported != null }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported != null }
         val horizontalPosition = lastReported!!
         assertTrue(horizontalPosition in (start - PAGE_SLACK)..start, "opened at $horizontalPosition for $start")
         // To vertical and back: the reader is on the page that holds the place it was at.
@@ -132,14 +137,14 @@ class VerticalNovelSurfaceTest {
             lastReported = null
             preference = NovelWritingModePreference.VERTICAL
         }
-        rule.waitUntil(20_000) { lastReported != null }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported != null }
         val verticalPosition = lastReported!!
         assertTrue(verticalPosition in (start - PAGE_SLACK)..start, "vertical at $verticalPosition for $start")
         rule.runOnIdle {
             lastReported = null
             preference = NovelWritingModePreference.HORIZONTAL
         }
-        rule.waitUntil(20_000) { lastReported != null }
+        rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported != null }
         assertTrue(lastReported!! in (start - 2 * PAGE_SLACK)..start, "back at $lastReported for $start")
     }
 

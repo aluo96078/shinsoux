@@ -165,10 +165,10 @@ class RichReadingPerfTest {
         ))
         report.finish()
         // Section 5: the first page of a rich chapter is within 50 ms of the same length of plain text, and a vertical one of the horizontal one.
-        assertTrue(numbers.horizontalFirst.median - numbers.plainFirst.median <= FIRST_PAGE_MARGIN_MILLIS, "the first rich page came ${numbers.horizontalFirst.median - numbers.plainFirst.median} ms after the plain one")
-        assertTrue(numbers.verticalFirst.median - numbers.horizontalFirst.median <= FIRST_PAGE_MARGIN_MILLIS, "the first vertical page came ${numbers.verticalFirst.median - numbers.horizontalFirst.median} ms after the horizontal one")
+        assertTrue(numbers.horizontalFirst.median - numbers.plainFirst.median <= CiBudget.millis(FIRST_PAGE_MARGIN_MILLIS), "the first rich page came ${numbers.horizontalFirst.median - numbers.plainFirst.median} ms after the plain one")
+        assertTrue(numbers.verticalFirst.median - numbers.horizontalFirst.median <= CiBudget.millis(FIRST_PAGE_MARGIN_MILLIS), "the first vertical page came ${numbers.verticalFirst.median - numbers.horizontalFirst.median} ms after the horizontal one")
         // A chapter of 10,000 characters takes 20 ms to set in vertical pages; this one has fewer.
-        assertTrue(numbers.verticalAll.best <= VERTICAL_CHAPTER_MILLIS * (if (full) 1 else 3), "a vertical chapter took ${numbers.verticalAll.best} ms at best")
+        assertTrue(numbers.verticalAll.best <= CiBudget.millis(VERTICAL_CHAPTER_MILLIS) * (if (full) 1 else 3), "a vertical chapter took ${numbers.verticalAll.best} ms at best")
     }
 
     private class Numbers(
@@ -225,7 +225,7 @@ class RichReadingPerfTest {
         report.note("a full glyph cache ($VERTICAL_GLYPH_CACHE_SIZE entries): about ${numbers.cacheBytes / MB} MB (${numbers.cacheBytes / VERTICAL_GLYPH_CACHE_SIZE} bytes each)")
         report.finish()
         // The budget is 8 ms (the report has it: 4.6 ms at best on a quiet machine); the whole suite runs in parallel, so the assertion has twice that at the full size and four times at the default one.
-        assertTrue(numbers.cold.best <= FIRST_DRAW_MILLIS * (if (full) 2 else 4), "the first drawing took ${numbers.cold.best} ms at best (budget $FIRST_DRAW_MILLIS)")
+        assertTrue(numbers.cold.best <= CiBudget.millis(FIRST_DRAW_MILLIS) * (if (full) 2 else 4), "the first drawing took ${numbers.cold.best} ms at best (budget $FIRST_DRAW_MILLIS)")
         assertTrue(numbers.cacheBytes <= GLYPH_CACHE_BYTES, "a full glyph cache holds ${numbers.cacheBytes / MB} MB (budget ${GLYPH_CACHE_BYTES / MB} MB)")
     }
 

@@ -18,7 +18,7 @@ jobs:
   build:
     name: Test and compile (Windows x64)
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 75
 
     steps:
       # Plugin fixtures are verified byte-for-byte; keep LF line endings on checkout.

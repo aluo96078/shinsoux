@@ -162,8 +162,8 @@ class EpubRichScalePerfTest {
     ) {
         fun assertBudgets(pictureBlobs: Int) {
             // Nothing at either size takes more than this, however busy the machine.
-            assertTrue(importMillis <= CEILING_MILLIS, "the import took $importMillis ms")
-            assertTrue(extractMillis <= EXTRACT_BUDGET_MILLIS, "probe and extraction took $extractMillis ms (budget $EXTRACT_BUDGET_MILLIS)")
+            assertTrue(importMillis <= CiBudget.millis(CEILING_MILLIS), "the import took $importMillis ms")
+            assertTrue(extractMillis <= CiBudget.millis(EXTRACT_BUDGET_MILLIS), "probe and extraction took $extractMillis ms (budget $EXTRACT_BUDGET_MILLIS)")
             // The ratio to plain text is a measure of a book big enough for the blobs to be what an import costs; the small default
             // size runs in milliseconds, where a loaded machine or a cold JIT moves either side by more than the ratio.
             if (compared && full) {

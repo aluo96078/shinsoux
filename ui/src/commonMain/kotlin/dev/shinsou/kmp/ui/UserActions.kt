@@ -61,3 +61,13 @@ internal class ShellUserActions(private val environment: HolderEnvironment) : Us
         environment.scope.launch { environment.messages.showWithAction(key, actionKey, onAction) }
     }
 }
+
+/**
+ * Runs [block] in the stores like [UserActions.inStores] and says whether it went through: a refusal (the sync could not record the
+ * change, so the repository did not publish it) is shown in the snackbar and is `false`, so a dialog that took the user's typing can
+ * stay open with it (docs/architecture/0017 section 9.25).
+ */
+internal suspend fun UserActions.committed(block: suspend () -> Unit): Boolean =
+    runCatchingCancellable { stores(block) }
+        .onFailure { showMessage(StringKey.THE_OPERATION_COULD_NOT_BE_COMPLETED) }
+        .isSuccess

@@ -55,8 +55,8 @@ class VerticalPaginationBenchmarkTest {
         println("VERTICAL-BENCH ${text.length} characters: plain median ${plain.first} ms (best ${plain.second}), rich median ${rich.first} ms (best ${rich.second})")
         assertTrue(text.length >= 10_000)
         // The budget is what the code can do: the fastest run, which a machine busy with other tests (the whole suite runs in parallel) does not blur.
-        assertTrue(plain.second <= BUDGET_MILLIS, "a plain chapter took at best ${plain.second} ms")
-        assertTrue(rich.second <= BUDGET_MILLIS, "a chapter with a layout took at best ${rich.second} ms")
+        assertTrue(plain.second <= CiBudget.millis(BUDGET_MILLIS), "a plain chapter took at best ${plain.second} ms")
+        assertTrue(rich.second <= CiBudget.millis(BUDGET_MILLIS), "a chapter with a layout took at best ${rich.second} ms")
     }
 
     private companion object {

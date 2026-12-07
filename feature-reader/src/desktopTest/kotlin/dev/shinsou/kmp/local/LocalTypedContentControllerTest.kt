@@ -19,6 +19,7 @@ import dev.shinsou.kmp.content.blob.ManifestAttachment
 import dev.shinsou.kmp.domain.model.RightsGrantRef
 import dev.shinsou.kmp.content.transaction.ContentSyncMode
 import dev.shinsou.kmp.content.transaction.LegacyOutboxDraft
+import dev.shinsou.kmp.data.SnapshotChange
 import dev.shinsou.kmp.data.SnapshotReplacementOrigin
 import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.domain.model.Category
@@ -532,7 +533,7 @@ class LocalTypedContentControllerTest {
             val unit = acquisition.units.single()
             val manifest = assertNotNull(unit.latestManifest)
             val owner = ContentManifestOwner(publication.key, acquisition.id, unit.key)
-            repository.commitSnapshotMutationAtomically(repository.currentSnapshot, SnapshotReplacementOrigin.DIRECT) { _, _, journal ->
+            repository.commitSnapshotMutationAtomically(repository.currentSnapshot, SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, journal ->
                 journal()
                 foundation.transactions.commit(
                     ContentCommitBatch<LegacyOutboxDraft>(
@@ -1251,6 +1252,7 @@ class LocalTypedContentControllerTest {
         repository.commitSnapshotMutationAtomically(
             repository.currentSnapshot,
             SnapshotReplacementOrigin.DIRECT,
+            SnapshotChange.EDIT,
         ) { _, _, commitSyncJournal ->
             commitSyncJournal()
             transactions.commit(
@@ -1281,7 +1283,7 @@ class LocalTypedContentControllerTest {
         snapshot: AppSnapshot = repository.currentSnapshot,
     ) {
         // As the restore coordinator does: the publication graph and the snapshot in one step.
-        repository.commitSnapshotMutationAtomically(snapshot, SnapshotReplacementOrigin.DIRECT) { _, _, commitSyncJournal ->
+        repository.commitSnapshotMutationAtomically(snapshot, SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, commitSyncJournal ->
             commitSyncJournal()
             transactions.commit(
                 ContentCommitBatch<LegacyOutboxDraft>(

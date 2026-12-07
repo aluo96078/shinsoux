@@ -234,7 +234,7 @@ class HotStateSecondReviewTest {
 
     /** A content-backup v2 restore, committed with its host transaction. */
     private suspend fun restore(repository: ShinsouRepository, store: FakeHotStateStore): AppSnapshot =
-        repository.commitSnapshotMutationAtomically(disjointRestore(), SnapshotReplacementOrigin.DIRECT) { _, _, commitSyncJournal ->
+        repository.commitSnapshotMutationAtomically(disjointRestore(), SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, commitSyncJournal ->
             store.hostTransaction { commitSyncJournal() }
         }.snapshot
 

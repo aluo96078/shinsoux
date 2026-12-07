@@ -50,7 +50,27 @@ public data class AppSnapshot(
     val contentAuthorityProjectionMarkers: Set<String> = emptySet(),
     /** Stable portable-category to legacy numeric-id bindings owned by the ShuYue projection. */
     val shuyueCategoryProjectionBindings: Map<String, Long> = emptyMap(),
+    /**
+     * The highest category id ever given out. A category id is never given out twice: a sync binding, journal or
+     * removal that still names an id would otherwise find a different category under it. Snapshots written before this
+     * field existed read as 0 and are raised to their highest category id when they are loaded.
+     */
+    val categoryIdHighWater: Long = 0,
 ) {
+    /** The id for the next custom category: above every id used now and every id ever given out. */
+    public fun nextCategoryId(): Long {
+        val top = maxOf(categoryIdHighWater, categories.maxOfOrNull { it.id } ?: 0L, 0L)
+        if (top < MAX_CATEGORY_ID_TO_COUNT_FROM) return top + 1L
+        // The ids ran to the end of the range (a hand-made or corrupt file): count from 1 and take the first one nobody has.
+        // An id may then be given out a second time; that is the one case where it can, and it never overflows or turns negative.
+        val used = categories.mapTo(HashSet()) { it.id }
+        return generateSequence(1L) { it + 1L }.first { it !in used }
+    }
+
+    /** This snapshot with a high-water mark that is not below [other]'s: a replacement must not let it go back. */
+    internal fun keepingHighWaterOf(other: AppSnapshot): AppSnapshot =
+        if (categoryIdHighWater >= other.categoryIdHighWater) this else copy(categoryIdHighWater = other.categoryIdHighWater)
+
     public fun validate(): AppSnapshot {
         if (schemaVersion !in 1..APP_SNAPSHOT_SCHEMA_VERSION) {
             throw SnapshotValidationException("Unsupported snapshot schema version: $schemaVersion")
@@ -149,12 +169,15 @@ public data class AppSnapshot(
         return this
     }
 
-    internal fun withRequiredDefaults(): AppSnapshot = if (categories.any { it.id == Category.Default.id }) {
-        this
-    } else {
-        copy(categories = listOf(Category.Default) + categories)
+    internal fun withRequiredDefaults(): AppSnapshot {
+        val withDefault = if (categories.any { it.id == Category.Default.id }) this else copy(categories = listOf(Category.Default) + categories)
+        val highest = withDefault.categories.maxOfOrNull { it.id } ?: 0L
+        return if (withDefault.categoryIdHighWater >= highest) withDefault else withDefault.copy(categoryIdHighWater = highest)
     }
 }
+
+/** Above this the next category id is not counted up from the highest one: one more would overflow. */
+private const val MAX_CATEGORY_ID_TO_COUNT_FROM: Long = Long.MAX_VALUE - 1L
 
 private const val MAX_CONTENT_PROJECTION_MARKERS: Int = 10_000
 private const val MAX_CONTENT_PROJECTION_MARKER_LENGTH: Int = 256
