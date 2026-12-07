@@ -110,6 +110,15 @@ class NovelReaderOffsetRequestTest {
         assertTrue(lastReported!! in (target - PAGE_SLACK)..target, "reported $lastReported for $target")
     }
 
+    /** Waits for a report [accepted] takes; a timeout says what was reported, so a failure on a runner can be read. */
+    private fun waitForReport(target: Int, accepted: (Int) -> Boolean) {
+        try {
+            rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported?.let(accepted) == true }
+        } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+            throw AssertionError("reported $lastReported for $target", timeout)
+        }
+    }
+
     private fun jumpIsReported(text: String, mode: ReadingMode, heading: String, early: Boolean = false) {
         requestedOffset = null
         requestSerial = 0L
@@ -140,7 +149,7 @@ class NovelReaderOffsetRequestTest {
                 requestedOffset = early
                 requestSerial = 1L
             }
-            rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported?.let { it in (early - PAGE_SLACK)..early } == true }
+            waitForReport(early) { it in (early - PAGE_SLACK)..early }
             return
         }
         if (text.length > NOVEL_SECTIONED_TEXT_THRESHOLD) rule.waitUntil(CiBudget.millis(20_000.0).toLong()) { lastReported != null } else rule.waitForIdle()

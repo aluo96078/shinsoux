@@ -34,9 +34,18 @@ import kotlinx.coroutines.test.runTest
  * the canonical text). The limit the routing guards is lowered so that small synthetic files reach the large path.
  */
 class LocalLargeTextImportTest {
+    private companion object {
+        /**
+         * Chapters of the text. Each import publishes a chapter at a time through synchronous=FULL SQLite and a flushed blob file, which on a
+         * Windows runner is some 10 s per hundred chapters (the 900 this once had made one import minutes, and a test of fifteen of them
+         * overran any timeout, inferred from CI timings); the routing and the equality these tests assert do not depend on how many chapters there are.
+         */
+        const val CHAPTERS = 90
+    }
+
     private val han = "的一是不了人我在有他这中大来上国个到说们为子和你地出道也时年得就那要下以生会自着去之过家学对可她里后小么心多天而能好都然没日于起还发成事只作当想看文无开手十用主行方又如前所本见经头面公同三已老从动两长知民样现分将外但身些与高意进把法此实回二理美点月明其种声全工己话儿者向情部正名定女问力机给等几很业最间新什打便位因重被走电四第门相次东政海口使教西再平真听世气信北少关并内加化由却代军产入先山五太水万市"
     private val lines = buildString {
-        repeat(900) { line ->
+        repeat(CHAPTERS) { line ->
             append("第").append(line + 1).append("章 ")
             repeat(20 + line % 17) { index -> append(han[(line * 31 + index * 7) % han.length]) }
             append(if (line % 3 == 0) "\r\n" else "\n")
@@ -66,6 +75,7 @@ class LocalLargeTextImportTest {
 
     private suspend fun <T> withManager(legacyLimit: Long?, block: suspend (Env) -> T): T {
         val directory = Files.createTempDirectory("shinsou-large-text")
+        val watch = CiBudget.watch("large text import, limit $legacyLimit", afterMillis = 45_000L)
         val driver = JdbcSqliteDriver("jdbc:sqlite:${directory.resolve("db.sqlite").toAbsolutePath()}")
         try {
             val blobs = directory.resolve("blobs").also(Files::createDirectories)
@@ -80,6 +90,7 @@ class LocalLargeTextImportTest {
             )
             return block(Env(manager, foundation, blobs))
         } finally {
+            watch.close()
             driver.close()
             directory.toFile().deleteRecursively()
         }

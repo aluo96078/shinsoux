@@ -92,9 +92,11 @@ class LocalEpubExternalMetadataTest {
     private suspend fun <T> withEnv(block: suspend (Env) -> T): T {
         val directory = Files.createTempDirectory("shinsou-epub-external")
         val env = Env(directory, JdbcSqliteDriver("jdbc:sqlite:${directory.resolve("content.sqlite").toAbsolutePath()}"))
+        val watch = CiBudget.watch("external metadata epub test")
         try {
             return block(env)
         } finally {
+            watch.close()
             env.driver.close()
             directory.toFile().deleteRecursively()
         }
@@ -106,7 +108,7 @@ class LocalEpubExternalMetadataTest {
     }
 
     @Test
-    fun aBookOverItsRowsIsStoredWithMetadataBlobsAndEveryChapterOpensAgainAfterARestart() = runTest {
+    fun aBookOverItsRowsIsStoredWithMetadataBlobsAndEveryChapterOpensAgainAfterARestart() = runTest(timeout = CiBudget.testTimeout) {
         withEnv { env ->
             assertEquals(5, env.schemaFormat(), "a new database is of the format every app reads")
             val imported = env.manager(small).importLocalDocuments(listOf(env.add("many", book())), chooseTextSplit = keepLayout).single()
@@ -131,7 +133,7 @@ class LocalEpubExternalMetadataTest {
     }
 
     @Test
-    fun aBookTheRowsHoldIsStoredAsBeforeAndLeavesTheDatabaseInItsFormat() = runTest {
+    fun aBookTheRowsHoldIsStoredAsBeforeAndLeavesTheDatabaseInItsFormat() = runTest(timeout = CiBudget.testTimeout) {
         withEnv { env ->
             env.manager(EpubSplitBudget()).importLocalDocuments(listOf(env.add("few", book())), chooseTextSplit = keepLayout)
             assertTrue(env.publication().acquisitions.single().units.none { it.latestManifest!!.hasExternalMetadata })
@@ -140,7 +142,7 @@ class LocalEpubExternalMetadataTest {
     }
 
     @Test
-    fun removingTheBodiesOfTheBookFreesEveryBlobItsMetadataBlobsToo() = runTest {
+    fun removingTheBodiesOfTheBookFreesEveryBlobItsMetadataBlobsToo() = runTest(timeout = CiBudget.testTimeout) {
         withEnv { env ->
             env.manager(small).importLocalDocuments(listOf(env.add("many", book())), chooseTextSplit = keepLayout)
             val publication = env.publication()
@@ -157,7 +159,7 @@ class LocalEpubExternalMetadataTest {
     }
 
     @Test
-    fun aCommitThatFailsHalfwayLeavesNothingAndNoMarkAndTheSameFileImportsAfter() = runTest {
+    fun aCommitThatFailsHalfwayLeavesNothingAndNoMarkAndTheSameFileImportsAfter() = runTest(timeout = CiBudget.testTimeout) {
         withEnv { env ->
             listOf(
                 ContentTransactionFailurePoint.AFTER_EACH_BLOB_ATTACHMENT_WRITE,
@@ -181,7 +183,7 @@ class LocalEpubExternalMetadataTest {
     }
 
     @Test
-    fun anImportCancelledAfterItsBlobsAreWrittenGoesOnWithTheSameMetadataBlobs() = runTest {
+    fun anImportCancelledAfterItsBlobsAreWrittenGoesOnWithTheSameMetadataBlobs() = runTest(timeout = CiBudget.testTimeout) {
         withEnv { env ->
             env.manager(small).importLocalDocuments(listOf(env.add("many", book())), chooseTextSplit = keepLayout)
             val first = env.publication().acquisitions.single().units.map { it.latestManifest }
