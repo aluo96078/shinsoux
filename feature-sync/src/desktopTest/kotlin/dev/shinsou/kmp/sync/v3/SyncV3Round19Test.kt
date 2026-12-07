@@ -155,7 +155,12 @@ class SyncV3Round19Test {
             a.failingDisk()
             assertFailsWith<java.io.IOException> { a.repository.replaceSnapshot(a.repository.currentSnapshot.withCategories()) }
             var failed = false // only the write of the journal: the error note that follows it must go through
-            a.driver.failWrite = { sql -> !failed && sql.contains("sync3_meta", ignoreCase = true) && sql.contains("INSERT", ignoreCase = true) && true.also { failed = true } }
+            // Only a write of this edit's own thread: a write of the earlier failure's follow-up, on another thread, must not take the one failure.
+            val editor = Thread.currentThread()
+            a.driver.failWrite = { sql ->
+                !failed && Thread.currentThread() === editor && sql.contains("sync3_meta", ignoreCase = true) && sql.contains("INSERT", ignoreCase = true) &&
+                    true.also { failed = true }
+            }
             val before = a.repository.currentSnapshot
             assertFailsWith<java.io.IOException> { a.repository.createCategory("Other") }
             a.driver.failWrite = null
