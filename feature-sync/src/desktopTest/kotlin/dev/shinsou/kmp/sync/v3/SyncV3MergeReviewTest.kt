@@ -164,6 +164,33 @@ class SyncV3MergeReviewTest {
     }
 
     @Test
+    fun aBlindedRemovalOfARepositoryTheGateNoLongerAllowsCarriesNoIdent() = runBlocking<Unit> {
+        SodiumPrimitives.initialize()
+        val server = fakeServer()
+        val pinned = hashSetOf(repoUrl)
+        val a = pinnedDevice(server, pinned)
+        try {
+            a.service.e2ee.enable(E2eeMode.Blinded)
+            assertTrue(a.sync())
+            assertEquals(1, repositoriesOnTheAccount(server).size, "synced while it was pinned")
+            // Not pinned any more; the user still asks to remove it from the account (docs/architecture/0017 I2).
+            pinned.clear()
+            a.service.forgetRepository(repoUrl)
+            val before = server.pushAttempts.size
+
+            assertTrue(a.sync())
+
+            val sent = server.pushAttempts.drop(before).flatMap { it.request.records }.filter { it.kind == SyncKinds.REPOSITORY }
+            assertTrue(sent.isNotEmpty(), "the removal went up")
+            assertTrue(sent.all { it.deleted?.value == true && it.fields.isNullOrEmpty() && it.clocks.isNullOrEmpty() }, "a bare removal: no sealed ident, no field")
+            assertEquals(emptyList(), repositoriesOnTheAccount(server), "the account no longer holds it")
+            assertEquals(emptyList(), server.repositoryViolations.toList())
+        } finally {
+            a.close()
+        }
+    }
+
+    @Test
     fun aStagedUploadAsksTheGateAgainRightBeforeItGoesOut() = runBlocking<Unit> {
         SodiumPrimitives.initialize()
         val server = fakeServer()
