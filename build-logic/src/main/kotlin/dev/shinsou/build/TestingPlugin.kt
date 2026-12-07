@@ -24,11 +24,6 @@ public class TestingPlugin : Plugin<Project> {
                 "shinsou.pluginContractFixtures",
                 rootProject.layout.projectDirectory.dir("fixtures/plugin-contract/v1").asFile.absolutePath,
             )
-            // Shared CI runners (Windows above all) are several times slower than a workstation: runTest's default
-            // one-minute limit is a hang detector, not a budget, so CI gives every runTest more room.
-            if (providers.environmentVariable("CI").orNull == "true") {
-                systemProperty("kotlinx.coroutines.test.default_timeout", "4m")
-            }
             systemProperty(
                 "shinsou.writePluginContractVectors",
                 providers.gradleProperty("writePluginContractVectors").orElse("false").get(),

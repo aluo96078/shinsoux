@@ -1,6 +1,7 @@
 package dev.shinsou.kmp.local
 
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -11,10 +12,13 @@ import kotlin.time.Duration.Companion.seconds
 internal object CiBudget {
     private const val CI_FACTOR = 4
 
+    /** The heaviest imports take some 20 s on a workstation and well over four minutes on a Windows runner. */
+    private const val CI_TEST_TIMEOUT_MINUTES = 10
+
     val onCi: Boolean = System.getenv("CI") == "true"
 
     fun millis(budget: Long): Long = if (onCi) budget * CI_FACTOR else budget
 
     /** The timeout of a `runTest` whose body does real work: the default is 60 s, which a slow runner can overrun. */
-    val testTimeout: Duration = if (onCi) (60 * CI_FACTOR).seconds else 60.seconds
+    val testTimeout: Duration = if (onCi) CI_TEST_TIMEOUT_MINUTES.minutes else 60.seconds
 }
