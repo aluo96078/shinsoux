@@ -43,7 +43,7 @@ class LocalChapterSplitLibraryTest {
     private val naming = LocalChapterNaming(beginning = { "開頭" }, part = { "第${it}部分" })
 
     @Test
-    fun anImportedChapterTextIsOneTitleWithAChapterPerUnit() = runTest {
+    fun anImportedChapterTextIsOneTitleWithAChapterPerUnit() = runTest(timeout = CiBudget.testTimeout) {
         withManager(naming) { manager, repository, foundation ->
             val imported = manager.importLocalDocuments(listOf(txt("story.txt", book(4)))).single()
 
@@ -78,7 +78,7 @@ class LocalChapterSplitLibraryTest {
     }
 
     @Test
-    fun theReaderOpensEachChapterAndWalksFromOneToTheNext() = runTest {
+    fun theReaderOpensEachChapterAndWalksFromOneToTheNext() = runTest(timeout = CiBudget.testTimeout) {
         withManager(naming) { manager, repository, _ ->
             val imported = manager.importLocalDocuments(listOf(txt("story.txt", book(3)))).single()
             val manga = assertNotNull(repository.manga(imported.mangaId))
@@ -108,7 +108,7 @@ class LocalChapterSplitLibraryTest {
     }
 
     @Test
-    fun reimportingASplitTextIsIdempotentAndKeepsEachChaptersState() = runTest {
+    fun reimportingASplitTextIsIdempotentAndKeepsEachChaptersState() = runTest(timeout = CiBudget.testTimeout) {
         withManager(naming) { manager, repository, foundation ->
             val document = txt("story.txt", book(3))
             val imported = manager.importLocalDocuments(listOf(document)).single()
@@ -130,7 +130,7 @@ class LocalChapterSplitLibraryTest {
     }
 
     @Test
-    fun aTextAnEarlierVersionImportedAsOneUnitStaysOneUnitWhenImportedAgain() = runTest {
+    fun aTextAnEarlierVersionImportedAsOneUnitStaysOneUnitWhenImportedAgain() = runTest(timeout = CiBudget.testTimeout) {
         withManager(naming) { manager, repository, foundation ->
             val text = book(3)
             val old = importAsEarlierVersionDid(foundation, repository, txt("story.txt", text))
@@ -154,7 +154,7 @@ class LocalChapterSplitLibraryTest {
     }
 
     @Test
-    fun aPlanTooBigForTheStoreImportsTheTextAsOneUnitAndSaysSo() = runTest {
+    fun aPlanTooBigForTheStoreImportsTheTextAsOneUnitAndSaysSo() = runTest(timeout = CiBudget.testTimeout) {
         withFoundation { foundation ->
             val bigPlanText = buildString { repeat(MAX_TEXT_SPLIT_CHAPTERS) { append("c").append(it).append('\n') } }
             var offset = 0
@@ -187,7 +187,7 @@ class LocalChapterSplitLibraryTest {
     }
 
     @Test
-    fun startupRepairBringsBackEveryChapterOfASplitTextAndNothingElse() = runTest {
+    fun startupRepairBringsBackEveryChapterOfASplitTextAndNothingElse() = runTest(timeout = CiBudget.testTimeout) {
         withManager(naming) { manager, repository, _ ->
             val imported = manager.importLocalDocuments(listOf(txt("story.txt", book(4)))).single()
             val chapters = repository.currentSnapshot.chapters.filter { it.mangaId == imported.mangaId }.sortedBy { it.chapterNumber }
@@ -217,7 +217,7 @@ class LocalChapterSplitLibraryTest {
     }
 
     @Test
-    fun startupRepairRewritesTheOldTitleUrlKeepingItsIdAndEverythingOnIt() = runTest {
+    fun startupRepairRewritesTheOldTitleUrlKeepingItsIdAndEverythingOnIt() = runTest(timeout = CiBudget.testTimeout) {
         withManager(naming) { manager, repository, foundation ->
             val old = importAsEarlierVersionDid(foundation, repository, txt("story.txt", book(3)))
             val shelf = repository.upsertCategory(Category(name = "Shelf"))
@@ -243,7 +243,7 @@ class LocalChapterSplitLibraryTest {
     }
 
     @Test
-    fun aSplitReadingReplacesAnotherReadingOfTheSameFileAndTheOtherWayAround() = runTest {
+    fun aSplitReadingReplacesAnotherReadingOfTheSameFileAndTheOtherWayAround() = runTest(timeout = CiBudget.testTimeout) {
         withManager(naming) { manager, repository, foundation ->
             val bytes = book(3).toByteArray(charset("Big5"))
             val big5 = manager.importLocalDocuments(
@@ -281,7 +281,7 @@ class LocalChapterSplitLibraryTest {
     }
 
     @Test
-    fun aSplitTextReplacesAnUnsplitReadingAndTheOtherWayAround() = runTest {
+    fun aSplitTextReplacesAnUnsplitReadingAndTheOtherWayAround() = runTest(timeout = CiBudget.testTimeout) {
         withManager(naming) { manager, repository, foundation ->
             val bytes = book(3).toByteArray(charset("Big5"))
             // An earlier version imported the file, read the wrong way, as one unit.
@@ -322,7 +322,7 @@ class LocalChapterSplitLibraryTest {
     }
 
     @Test
-    fun aTextOfTwoThousandChaptersIsImportedAndRestoredInReasonableTime() = runTest {
+    fun aTextOfTwoThousandChaptersIsImportedAndRestoredInReasonableTime() = runTest(timeout = CiBudget.testTimeout) {
         withManager(naming) { manager, repository, _ ->
             val started = System.nanoTime()
             val imported = manager.importLocalDocuments(listOf(txt("long.txt", book(2_000, bodyLines = 2)))).single()
@@ -335,8 +335,8 @@ class LocalChapterSplitLibraryTest {
             val repairStarted = System.nanoTime()
             assertEquals(LocalTypedProjectionRepairResult(1, 2_001, 0), manager.repairTypedContentLegacyProjection())
             val repairMillis = (System.nanoTime() - repairStarted) / 1_000_000
-            assertTrue(importMillis < 60_000, "importing took $importMillis ms")
-            assertTrue(repairMillis < 10_000, "repairing took $repairMillis ms")
+            assertTrue(importMillis < CiBudget.millis(60_000), "importing took $importMillis ms")
+            assertTrue(repairMillis < CiBudget.millis(10_000), "repairing took $repairMillis ms")
         }
     }
 

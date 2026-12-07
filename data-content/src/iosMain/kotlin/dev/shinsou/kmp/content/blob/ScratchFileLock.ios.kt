@@ -30,3 +30,6 @@ internal actual fun tryLockScratchFile(path: String, create: Boolean): ScratchFi
     if (descriptor >= 0 && !locked) close(descriptor)
     return if (locked) ScratchFileLock(descriptor) else null
 }
+
+// okio's canonicalize is realpath(3) here, which resolves symlinks already.
+internal actual fun realPathOrNull(path: String): String? = null

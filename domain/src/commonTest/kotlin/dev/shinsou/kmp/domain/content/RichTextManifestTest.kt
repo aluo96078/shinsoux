@@ -18,7 +18,7 @@ class RichTextManifestTest {
     }
 
     private fun blob(id: Int, size: Long, type: String) = BlobRef(
-        blobId = "00000000-0000-4000-8000-%012d".format(id),
+        blobId = "00000000-0000-4000-8000-" + id.toString().padStart(12, '0'),
         schemaVersion = 1,
         digestAlgorithm = "SHA-256",
         plaintextDigest = id.toString(16).padStart(64, '0'),

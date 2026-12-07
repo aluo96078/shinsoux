@@ -100,7 +100,7 @@ class LocalLargeTextImportTest {
     }
 
     @Test
-    fun aTextThatImportsTodayTakesTheInMemoryPathAndMakesTheSameBook() = runTest {
+    fun aTextThatImportsTodayTakesTheInMemoryPathAndMakesTheSameBook() = runTest(timeout = CiBudget.testTimeout) {
         // The same bytes under the real limit and under a limit that is only just enough: the same publication.
         val real = withManager(null) { env ->
             env.manager.importLocalDocuments(listOf(ImportedDocument("story.txt", chinese)))
@@ -115,7 +115,7 @@ class LocalLargeTextImportTest {
     }
 
     @Test
-    fun aLegacyEncodedTextWhoseReadingFitsIsImportedInMemoryEvenWhenItsCanonicalTextIsLonger() = runTest {
+    fun aLegacyEncodedTextWhoseReadingFitsIsImportedInMemoryEvenWhenItsCanonicalTextIsLonger() = runTest(timeout = CiBudget.testTimeout) {
         // The file is under the limit and so is its canonical text: in memory, whatever the encoding.
         val limit = gb18030.size * 2L
         withManager(limit) { env ->
@@ -127,7 +127,7 @@ class LocalLargeTextImportTest {
     }
 
     @Test
-    fun aTextWhoseCanonicalSizeExceedsTheLimitIsLargeThoughItsFileFits() = runTest {
+    fun aTextWhoseCanonicalSizeExceedsTheLimitIsLargeThoughItsFileFits() = runTest(timeout = CiBudget.testTimeout) {
         // Two bytes per Han character become three: the canonical text is longer than the file, between the limits.
         val canonicalBytes = lines.replace("\r\n", "\n").encodeToByteArray().size
         assertTrue(canonicalBytes > gb18030.size, "the canonical text is longer than the file ($canonicalBytes > ${gb18030.size})")
@@ -143,7 +143,7 @@ class LocalLargeTextImportTest {
     }
 
     @Test
-    fun aTextTakesTheInMemoryPathExactlyWhenTheInMemoryImportWouldHaveTakenItAndOtherwiseIsPublishedAsChapters() = runTest {
+    fun aTextTakesTheInMemoryPathExactlyWhenTheInMemoryImportWouldHaveTakenItAndOtherwiseIsPublishedAsChapters() = runTest(timeout = CiBudget.testTimeout) {
         // For each limit: the text imports in memory, as the same book, when its bytes and its canonical text both fit
         // the limit, and as a large text, a book of chapters, when either does not.
         val ascii = lines.replace(Regex("[^\\x00-\\x7f]"), "x").encodeToByteArray()
@@ -173,7 +173,7 @@ class LocalLargeTextImportTest {
     }
 
     @Test
-    fun aTextOverTheLimitIsReadDecodedCutIntoChaptersAndPublishedWithoutLeavingFiles() = runTest {
+    fun aTextOverTheLimitIsReadDecodedCutIntoChaptersAndPublishedWithoutLeavingFiles() = runTest(timeout = CiBudget.testTimeout) {
         withManager(chinese.size / 2L) { env ->
             env.manager.importLocalDocuments(listOf(ImportedDocument("story.txt", chinese)))
             assertEquals(1, env.foundation.publications.all().size)
@@ -183,7 +183,7 @@ class LocalLargeTextImportTest {
     }
 
     @Test
-    fun aLargeTextWithNoValidReadingFailsLikeAnyText() = runTest {
+    fun aLargeTextWithNoValidReadingFailsLikeAnyText() = runTest(timeout = CiBudget.testTimeout) {
         val garbage = ByteArray(5000) { if (it % 3 == 0) 0xff.toByte() else 0x80.toByte() }
         val reasons = listOf(null, 1000L).map { limit ->
             withManager(limit) { env ->
@@ -196,7 +196,7 @@ class LocalLargeTextImportTest {
     }
 
     @Test
-    fun theEncodingQuestionIsTheSameWhicheverPathReadsTheFile() = runTest {
+    fun theEncodingQuestionIsTheSameWhicheverPathReadsTheFile() = runTest(timeout = CiBudget.testTimeout) {
         val files = listOf(
             "gb18030" to gb18030,
             "gbk that is also utf-8" to gbkAlsoUtf8,
@@ -227,7 +227,7 @@ class LocalLargeTextImportTest {
     }
 
     @Test
-    fun aChosenEncodingOfALargeTextIsUsedForIt() = runTest {
+    fun aChosenEncodingOfALargeTextIsUsedForIt() = runTest(timeout = CiBudget.testTimeout) {
         withManager(40L) { env ->
             env.manager.importLocalDocuments(
                 documents = listOf(ImportedDocument("story.txt", gb18030)),
@@ -243,7 +243,7 @@ class LocalLargeTextImportTest {
     }
 
     @Test
-    fun theSplitQuestionOfALargeTextHasTheChaptersOfTheSameTextInMemoryAndTheLargeRulesVersion() = runTest {
+    fun theSplitQuestionOfALargeTextHasTheChaptersOfTheSameTextInMemoryAndTheLargeRulesVersion() = runTest(timeout = CiBudget.testTimeout) {
         val questions = listOf(null, 40L).map { limit ->
             var question: LocalTextSplitQuestion? = null
             withManager(limit) { env ->
@@ -269,7 +269,7 @@ class LocalLargeTextImportTest {
     }
 
     @Test
-    fun theAnswerToTheSplitQuestionOfALargeTextIsCheckedThenTheTextIsPublishedByIt() = runTest {
+    fun theAnswerToTheSplitQuestionOfALargeTextIsCheckedThenTheTextIsPublishedByIt() = runTest(timeout = CiBudget.testTimeout) {
         withManager(40L) { env ->
             var asked = 0
             var detectedChapters = 0

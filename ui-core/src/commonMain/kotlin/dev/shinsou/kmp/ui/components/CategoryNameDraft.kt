@@ -55,8 +55,8 @@ public class CategoryNameDraft {
         } finally {
             if (mine == opening) committing = false
         }
-        if (mine != opening) return false
-        failed = !done
-        return done
+        val stillMine = mine == opening
+        if (stillMine) failed = !done
+        return stillMine && done
     }
 }

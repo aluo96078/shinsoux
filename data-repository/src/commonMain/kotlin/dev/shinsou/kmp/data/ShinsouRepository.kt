@@ -1367,6 +1367,7 @@ public class ShinsouRepository(
      * library" atomic with the write, including for URL formats the row equality below cannot see.
      * Lock order for callers: coordinator mutex, then operation mutex, then this repository's mutex.
      */
+    @Suppress("LongParameterList", "CyclomaticComplexMethod") // One atomic commit: the plan, the snapshot it was made from, every check.
     public suspend fun rebindLibraryTitle(
         mangaId: Long,
         expectedUrl: String,
@@ -1395,10 +1396,10 @@ public class ShinsouRepository(
             validateChapter(chapter)
         }
         val updated = transform(current).copy(id = current.id)
-        if (state.mangas.any {
-                it.id != mangaId && it.source == updated.source && (it.url == updated.url || isTargetDuplicate(it))
-            }
-        ) {
+        val takenByAnother = { other: Manga ->
+            other.id != mangaId && other.source == updated.source && (other.url == updated.url || isTargetDuplicate(other))
+        }
+        if (state.mangas.any(takenByAnother)) {
             throw RepositoryConstraintException("The migration target is already in the library")
         }
         val rebound = replaceMangaAt(state, index, updated)
