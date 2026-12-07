@@ -304,8 +304,12 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
         baseUrl, HttpMethod.Get, "/api/v1/me/e2ee/handoffs/${id.encodeURLPathPart()}", token, null, null, WireHandoffPoll.serializer(),
     )
 
+    /**
+     * A disclosure never carries the work's repository address: it is optional on the wire, and the local descriptor may hold one the repository
+     * gate no longer lets leave the device (docs/architecture/0017 I9). Leaving it out here covers every caller and every retry.
+     */
     suspend fun discloseWork(baseUrl: String, token: String, work: WireWork): String = call(
-        baseUrl, HttpMethod.Post, "/api/v1/works/disclose", token, WireDisclosureRequest(work),
+        baseUrl, HttpMethod.Post, "/api/v1/works/disclose", token, WireDisclosureRequest(work.copy(repositoryUrl = null)),
         WireDisclosureRequest.serializer(), WireDisclosedHash.serializer(),
     ).hash
 
@@ -486,6 +490,7 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
                 if (call.upload) {
                     timeout {
                         requestTimeoutMillis = UPLOAD_TIMEOUT_MILLIS
+                        connectTimeoutMillis = UPLOAD_CONNECT_TIMEOUT_MILLIS
                         socketTimeoutMillis = UPLOAD_TIMEOUT_MILLIS
                     }
                 }
@@ -564,6 +569,7 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
         const val PAGE_SIZE: Int = 500
         private const val PING_INTERVAL_MILLIS: Long = 25_000L
         private const val UPLOAD_TIMEOUT_MILLIS: Long = 45_000L
+        private const val UPLOAD_CONNECT_TIMEOUT_MILLIS: Long = 20_000L
     }
 }
 

@@ -35,6 +35,19 @@ class SyncApiUploadTransportTest {
         assertEquals(emptyList(), ordinary)
     }
 
+    @Test
+    fun aDisclosureNeverCarriesTheRepositoryAddress() = runBlocking {
+        var sent = ""
+        val api = SyncApi(HttpClient(MockEngine { request ->
+            sent = (request.body as io.ktor.http.content.TextContent).text
+            respond("""{"hash":"h1"}""", HttpStatusCode.OK, io.ktor.http.headersOf("Content-Type", "application/json"))
+        }))
+        val work = WireWork(packageId = "p", sourceId = "s", remoteId = "r", hash = "h1", title = "t", repositoryUrl = "http://192.168.1.2/repo")
+        assertEquals("h1", api.discloseWork("http://sync.test", "token", work))
+        assertEquals(false, "192.168.1.2" in sent, sent)
+        assertEquals(true, "\"h1\"" in sent, sent)
+    }
+
     private companion object {
         // Only the transport chosen is under test; whether this body decodes does not matter.
         const val RESPONSE = "{}"
