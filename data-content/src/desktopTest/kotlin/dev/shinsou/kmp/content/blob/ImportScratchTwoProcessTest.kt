@@ -40,7 +40,13 @@ class ImportScratchTwoProcessTest {
         assertTrue(dead.waitFor(30, TimeUnit.SECONDS))
         assertTrue(deadFile.exists(), "a kill leaves the file")
 
-        val removed = ImportScratchDirectory(root.toString()).sweepStale()
+        // Windows gives up a killed process's file lock a moment after the process is gone; until then the session still looks held.
+        var removed = 0
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        do {
+            removed += ImportScratchDirectory(root.toString()).sweepStale()
+            if (deadFile.exists()) Thread.sleep(100)
+        } while (deadFile.exists() && System.nanoTime() < deadline)
 
         assertTrue(liveFile.exists(), "the live owner's file must survive the sweep of another process")
         assertFalse(deadFile.exists(), "the file of a dead process is swept")
