@@ -17,7 +17,7 @@ class SyncApiEmptyResponseTest {
     @Test
     fun aBodyEndpointAnsweringNoContentFailsAsAClassifiedSyncError() = runBlocking {
         val error = assertFailsWith<SyncApiException> {
-            api(HttpStatusCode.NoContent).changes("http://sync.test", "token", since = 0)
+            api(HttpStatusCode.NoContent).changes("http://sync.test", "token", since = 0, epochState = "none:0")
         }
         assertEquals(204, error.status)
         assertEquals("empty_response", error.code)

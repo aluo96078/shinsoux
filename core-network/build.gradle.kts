@@ -35,7 +35,10 @@ kotlin {
             }
         }
         val desktopTest by getting {
+            // The OkHttp settings of the Android refresh transport are plain JVM code: they are compiled here too, so a test can drive a real OkHttp client with them.
+            kotlin.srcDir("src/androidMain/kotlin/dev/shinsou/kmp/network/okhttp")
             dependencies {
+                implementation(libs.ktor.client.okhttp)
                 // The host's Skia runtime (what compose.desktop.currentOs brings the app).
                 implementation("org.jetbrains.compose.desktop:desktop-jvm-${HostPlatform.composeDesktop}:${libs.versions.compose.get()}")
             }

@@ -37,6 +37,106 @@ CREATE TABLE IF NOT EXISTS sync3_work_identity(
   manga_id INTEGER NOT NULL PRIMARY KEY, record_key TEXT NOT NULL, work_hash TEXT
 );
 
+-- E2EE (format 2): the standard record key a blinded wire key stands for, and the work descriptor
+-- the `ident` field last sent for it (empty text: no work; NULL: never sent).
+CREATE TABLE IF NOT EXISTS sync3_remote_key(
+  kind TEXT NOT NULL, key TEXT NOT NULL, remote_key TEXT NOT NULL, ident_work TEXT,
+  PRIMARY KEY(kind, key)
+) WITHOUT ROWID;
+
+CREATE UNIQUE INDEX IF NOT EXISTS sync3_remote_key_remote ON sync3_remote_key(kind, remote_key);
+
+-- Format 3 (ADR-0015 §11.13.2): the journal of the staged transition this device started, the user's consents and the omission
+-- ledger, the records kept only on this device, and the prune that is in progress. Same DDL as SyncV3Schema.addTransitionJournal.
+CREATE TABLE IF NOT EXISTS sync3_e2ee_transition(
+  id TEXT NOT NULL PRIMARY KEY,
+  server_url TEXT NOT NULL, user_id TEXT NOT NULL, device_id TEXT NOT NULL,
+  from_mode TEXT NOT NULL, to_mode TEXT NOT NULL,
+  from_epoch INTEGER NOT NULL, to_epoch INTEGER NOT NULL,
+  keyring_json TEXT,
+  pending_key INTEGER NOT NULL,
+  stage TEXT NOT NULL,
+  abort_requested INTEGER NOT NULL DEFAULT 0,
+  full_pass INTEGER NOT NULL DEFAULT 0,
+  result_json TEXT,
+  outcome TEXT,
+  summary_json TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+  legacy_ledger TEXT,
+  rounds_spent INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE UNIQUE INDEX IF NOT EXISTS sync3_e2ee_transition_open
+  ON sync3_e2ee_transition(server_url, user_id) WHERE stage <> 'done';
+
+CREATE TABLE IF NOT EXISTS sync3_e2ee_consent(
+  transition_id TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, source_seq INTEGER NOT NULL,
+  scope TEXT NOT NULL,
+  fields_json TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  local_key TEXT, decided_at INTEGER NOT NULL,
+  PRIMARY KEY(transition_id, kind, key, source_seq)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sync3_e2ee_omission(
+  transition_id TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, source_seq INTEGER NOT NULL,
+  scope TEXT NOT NULL,
+  fields_json TEXT NOT NULL,
+  auto INTEGER NOT NULL DEFAULT 0,
+  local_key TEXT,
+  status TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(transition_id, kind, key)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sync3_local_only(
+  kind TEXT NOT NULL, key TEXT NOT NULL,
+  transition_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+  reason TEXT NOT NULL, since INTEGER NOT NULL,
+  PRIMARY KEY(kind, key)
+) WITHOUT ROWID;
+
+-- Format 5 (ADR-0015 §11.16.4): records a deferred reconciliation could not confirm. Valid for one round; recomputed each time.
+CREATE TABLE IF NOT EXISTS sync3_unconfirmed(
+  kind TEXT NOT NULL, key TEXT NOT NULL,
+  target INTEGER NOT NULL, marked_at INTEGER NOT NULL,
+  PRIMARY KEY(kind, key)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sync3_prune(
+  run_id TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
+  original_json TEXT NOT NULL,
+  tomb_clock TEXT NOT NULL,
+  PRIMARY KEY(kind, key)
+) WITHOUT ROWID;
+
+-- Format 4 (ADR-0015 §11.14.9). Same DDL as DurabilityJournalsMigration.apply.
+CREATE TABLE IF NOT EXISTS sync3_apply_intent(
+  pass_id TEXT NOT NULL, chunk INTEGER NOT NULL,
+  outcomes_json TEXT NOT NULL, bindings_json TEXT NOT NULL DEFAULT '{}', works_json TEXT NOT NULL DEFAULT '[]',
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(pass_id, chunk)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sync3_e2ee_rejection(
+  transition_id TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, source_seq INTEGER NOT NULL,
+  scope TEXT NOT NULL, fields_json TEXT NOT NULL DEFAULT '[]',
+  reason TEXT NOT NULL, detail TEXT, local_key TEXT, located_at INTEGER NOT NULL,
+  PRIMARY KEY(transition_id, kind, key)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sync3_e2ee_deferred(
+  transition_id TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, source_seq INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+  PRIMARY KEY(transition_id, kind, key)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sync3_push_deferred(
+  kind TEXT NOT NULL, key TEXT NOT NULL, seq INTEGER NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0, since INTEGER NOT NULL,
+  PRIMARY KEY(kind, key)
+) WITHOUT ROWID;
+
 -- ---- meta -----------------------------------------------------------------------------------
 
 meta:
@@ -121,6 +221,9 @@ SELECT work_json FROM sync3_record WHERE kind = ? AND unapplied = 1 AND pending_
 recordKeys:
 SELECT key FROM sync3_record WHERE kind = ?;
 
+dirtyFieldValues:
+SELECT value FROM sync3_field WHERE kind = ? AND field = ? AND dirty = 1;
+
 -- ---- category uuid map ----------------------------------------------------------------------
 
 categoryUuid:
@@ -168,3 +271,228 @@ DELETE FROM sync3_work_identity;
 
 clearMeta:
 DELETE FROM sync3_meta;
+
+-- ---- E2EE remote keys -----------------------------------------------------------------------
+
+remoteKeyOf:
+SELECT remote_key, ident_work FROM sync3_remote_key WHERE kind = ? AND key = ?;
+
+standardKeyOf:
+SELECT key FROM sync3_remote_key WHERE kind = ? AND remote_key = ?;
+
+putRemoteKey:
+INSERT OR REPLACE INTO sync3_remote_key(kind, key, remote_key, ident_work) VALUES (?, ?, ?, ?);
+
+clearRemoteKeys:
+DELETE FROM sync3_remote_key;
+
+-- A new epoch starts from nothing on the server: every field and removal register is sent again.
+markAllFieldsDirty:
+UPDATE sync3_field SET dirty = 1;
+
+markAllRecordsDirty:
+UPDATE sync3_record SET
+  del_dirty = CASE WHEN del_clock IS NULL THEN 0 ELSE 1 END,
+  reject_reason = NULL,
+  reject_at = NULL,
+  has_dirty = CASE
+    WHEN del_clock IS NOT NULL OR EXISTS (
+      SELECT 1 FROM sync3_field WHERE sync3_field.kind = sync3_record.kind AND sync3_field.key = sync3_record.key
+    ) THEN 1 ELSE 0 END;
+
+-- ---- E2EE transition journal (format 3) -----------------------------------------------------
+
+transitionById:
+SELECT * FROM sync3_e2ee_transition WHERE id = ?;
+
+openTransition:
+SELECT * FROM sync3_e2ee_transition WHERE server_url = ? AND user_id = ? AND stage <> 'done';
+
+latestTransition:
+SELECT * FROM sync3_e2ee_transition WHERE server_url = ? AND user_id = ? ORDER BY created_at DESC, id LIMIT 1;
+
+anyTransitions:
+SELECT id, stage FROM sync3_e2ee_transition;
+
+putTransition:
+INSERT OR REPLACE INTO sync3_e2ee_transition(id, server_url, user_id, device_id, from_mode, to_mode, from_epoch, to_epoch, keyring_json,
+  pending_key, stage, abort_requested, full_pass, result_json, outcome, summary_json, created_at, updated_at, legacy_ledger, rounds_spent)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+deleteTransition:
+DELETE FROM sync3_e2ee_transition WHERE id = ?;
+
+consentsOf:
+SELECT * FROM sync3_e2ee_consent WHERE transition_id = ?;
+
+putConsent:
+INSERT OR REPLACE INTO sync3_e2ee_consent(transition_id, kind, key, source_seq, scope, fields_json, reason, local_key, decided_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+deleteConsents:
+DELETE FROM sync3_e2ee_consent WHERE transition_id = ?;
+
+-- ---- rejections located so far, and what the split has not located (format 4, §11.14.9) ----
+
+rejectionsOf:
+SELECT * FROM sync3_e2ee_rejection WHERE transition_id = ?;
+
+putRejection:
+INSERT OR REPLACE INTO sync3_e2ee_rejection(transition_id, kind, key, source_seq, scope, fields_json, reason, detail, local_key, located_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+deleteRejection:
+DELETE FROM sync3_e2ee_rejection WHERE transition_id = ? AND kind = ? AND key = ?;
+
+deleteRejections:
+DELETE FROM sync3_e2ee_rejection WHERE transition_id = ?;
+
+deferredOf:
+SELECT * FROM sync3_e2ee_deferred WHERE transition_id = ?;
+
+putDeferred:
+INSERT OR REPLACE INTO sync3_e2ee_deferred(transition_id, kind, key, source_seq, attempts, updated_at) VALUES (?, ?, ?, ?, ?, ?);
+
+deleteDeferred:
+DELETE FROM sync3_e2ee_deferred WHERE transition_id = ? AND kind = ? AND key = ?;
+
+deleteDeferreds:
+DELETE FROM sync3_e2ee_deferred WHERE transition_id = ?;
+
+clearRejections:
+DELETE FROM sync3_e2ee_rejection;
+
+clearDeferreds:
+DELETE FROM sync3_e2ee_deferred;
+
+-- ---- ordinary push: candidates the split has not located (format 4) ----
+
+pushDeferredOf:
+SELECT kind, key, seq, attempts, since FROM sync3_push_deferred;
+
+putPushDeferred:
+INSERT OR REPLACE INTO sync3_push_deferred(kind, key, seq, attempts, since) VALUES (?, ?, ?, ?, ?);
+
+deletePushDeferred:
+DELETE FROM sync3_push_deferred WHERE kind = ? AND key = ?;
+
+clearPushDeferred:
+DELETE FROM sync3_push_deferred;
+
+-- ---- projection in progress (format 4, §11.14.4) ----
+
+applyIntents:
+SELECT pass_id, chunk, outcomes_json, bindings_json, works_json FROM sync3_apply_intent ORDER BY pass_id, chunk;
+
+putApplyIntent:
+INSERT OR REPLACE INTO sync3_apply_intent(pass_id, chunk, outcomes_json, bindings_json, works_json, created_at) VALUES (?, ?, ?, ?, ?, ?);
+
+deleteApplyIntentsUpTo:
+DELETE FROM sync3_apply_intent WHERE pass_id = ? AND chunk <= ?;
+
+deleteApplyIntent:
+DELETE FROM sync3_apply_intent WHERE pass_id = ? AND chunk = ?;
+
+clearApplyIntents:
+DELETE FROM sync3_apply_intent;
+
+omissionsOf:
+SELECT * FROM sync3_e2ee_omission WHERE transition_id = ?;
+
+omissionOf:
+SELECT * FROM sync3_e2ee_omission WHERE transition_id = ? AND kind = ? AND key = ?;
+
+putOmission:
+INSERT OR REPLACE INTO sync3_e2ee_omission(transition_id, kind, key, source_seq, scope, fields_json, auto, local_key, status, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+deleteOmission:
+DELETE FROM sync3_e2ee_omission WHERE transition_id = ? AND kind = ? AND key = ?;
+
+deleteOmissions:
+DELETE FROM sync3_e2ee_omission WHERE transition_id = ?;
+
+-- Local keys the account's unfinished transitions may still have left out of the server (§11.14.2(c)): a prune never drops them.
+protectedLocalKeys:
+SELECT o.kind, o.local_key FROM sync3_e2ee_omission o
+JOIN sync3_e2ee_transition t ON t.id = o.transition_id
+WHERE t.server_url = ? AND t.user_id = ? AND t.stage <> 'done'
+  AND o.status = 'confirmed' AND o.scope = 'whole' AND o.auto = 0 AND o.local_key IS NOT NULL;
+
+-- ---- records kept only on this device (format 3) --------------------------------------------
+
+localOnlyKeys:
+SELECT kind, key FROM sync3_local_only;
+
+isLocalOnly:
+SELECT 1 FROM sync3_local_only WHERE kind = ? AND key = ? LIMIT 1;
+
+putLocalOnly:
+INSERT OR REPLACE INTO sync3_local_only(kind, key, transition_id, epoch, reason, since) VALUES (?, ?, ?, ?, ?, ?);
+
+releaseLocalOnly:
+DELETE FROM sync3_local_only WHERE kind = ? AND key = ?;
+
+clearLocalOnly:
+DELETE FROM sync3_local_only;
+
+-- ---- unconfirmed by a deferred reconciliation (format 5) -------------------------------------
+
+putUnconfirmed:
+INSERT OR REPLACE INTO sync3_unconfirmed(kind, key, target, marked_at) VALUES (?, ?, ?, ?);
+
+isUnconfirmed:
+SELECT 1 FROM sync3_unconfirmed WHERE kind = ? AND key = ? LIMIT 1;
+
+releaseUnconfirmed:
+DELETE FROM sync3_unconfirmed WHERE kind = ? AND key = ?;
+
+clearUnconfirmed:
+DELETE FROM sync3_unconfirmed;
+
+unconfirmedCount:
+SELECT COUNT(*) FROM sync3_unconfirmed;
+
+unconfirmedKeys:
+SELECT kind, key FROM sync3_unconfirmed;
+
+-- ---- prune in progress (format 3) -----------------------------------------------------------
+
+pruneRowsOf:
+SELECT kind, key, original_json, tomb_clock FROM sync3_prune WHERE run_id = ?;
+
+isPruneTarget:
+SELECT 1 FROM sync3_prune WHERE kind = ? AND key = ? LIMIT 1;
+
+putPrune:
+INSERT OR REPLACE INTO sync3_prune(run_id, kind, key, original_json, tomb_clock) VALUES (?, ?, ?, ?, ?);
+
+deletePruneRows:
+DELETE FROM sync3_prune WHERE run_id = ?;
+
+clearPrune:
+DELETE FROM sync3_prune;
+
+clearTransitions:
+DELETE FROM sync3_e2ee_transition;
+
+clearConsents:
+DELETE FROM sync3_e2ee_consent;
+
+clearOmissions:
+DELETE FROM sync3_e2ee_omission;
+
+-- One record's whole state goes out again: every field and its removal register (a record kept only on this device was edited).
+markFieldsDirtyOf:
+UPDATE sync3_field SET dirty = 1 WHERE kind = ? AND key = ?;
+
+markRecordDirtyOf:
+UPDATE sync3_record SET
+  del_dirty = CASE WHEN del_clock IS NULL THEN 0 ELSE 1 END,
+  reject_reason = NULL,
+  reject_at = NULL,
+  has_dirty = CASE
+    WHEN del_clock IS NOT NULL OR EXISTS (
+      SELECT 1 FROM sync3_field WHERE sync3_field.kind = sync3_record.kind AND sync3_field.key = sync3_record.key
+    ) THEN 1 ELSE 0 END
+WHERE kind = ? AND key = ?;

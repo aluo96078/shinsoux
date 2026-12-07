@@ -334,17 +334,19 @@ class SyncV3ServiceTest {
             server.expireAccessTokens()
             assertTrue(a.sync())
             assertTrue(server.requests.any { it.endsWith("/auth/refresh") })
-            val refreshToken = a.keyValues.getString(SyncV3Service.KEY_REFRESH_TOKEN)
+            val refreshToken = a.storedRefreshToken()
             assertNotNull(refreshToken)
             assertTrue(refreshToken.startsWith("refresh-"), "the rotated token is persisted")
 
             // A stolen/old refresh token comes back: the whole session is dead.
-            a.keyValues.putString(SyncV3Service.KEY_REFRESH_TOKEN, "refresh-1-0")
+            // Past the server's grace period (here: switched off) an old generation coming back revokes the device.
+            server.refreshGraceMillis = 0
+            a.forgeRefreshToken("refresh-1-0")
             server.expireAccessTokens()
             assertFalse(a.sync())
             assertFalse(a.service.state.value.signedIn)
             assertTrue(a.service.state.value.sessionExpired)
-            assertNull(a.keyValues.getString(SyncV3Service.KEY_REFRESH_TOKEN))
+            assertNull(a.storedRefreshToken())
         } finally {
             a.close()
         }
@@ -388,7 +390,9 @@ class SyncV3ServiceTest {
             assertEquals(1, a.service.listDevices().getOrThrow().size)
             a.service.logout()
             assertFalse(a.service.state.value.signedIn)
-            assertNull(a.keyValues.getString(SyncV3Service.KEY_REFRESH_TOKEN))
+            assertNull(a.storedRefreshToken())
+            assertNull(a.keyValues.getString(SessionSlots.slotKey("a")))
+            assertNull(a.keyValues.getString(SessionSlots.slotKey("b")))
             // Logging out stops tracking: edits are no longer marked.
             a.addTitle("book-10", "Ten", listOf("u1"))
             assertEquals(0, a.store.dirtyRefCount())
@@ -576,7 +580,9 @@ class SyncV3ServiceTest {
             assertTrue(a.sync())
             server.expireAccessTokens()
             assertTrue(a.sync()) // rotates the refresh token once, so "refresh-1-0" is now used up
-            a.keyValues.putString(SyncV3Service.KEY_REFRESH_TOKEN, "refresh-1-0")
+            // Past the server's grace period (here: switched off) an old generation coming back revokes the device.
+            server.refreshGraceMillis = 0
+            a.forgeRefreshToken("refresh-1-0")
             server.expireAccessTokens()
             assertFalse(a.sync())
             assertTrue(a.service.state.value.sessionExpired)
@@ -681,7 +687,9 @@ class SyncV3ServiceTest {
             // A dead refresh token needs the user: retrying in the background cannot help.
             server.expireAccessTokens()
             assertEquals(SyncBackgroundResult.Completed, a.service.runBackgroundSync())
-            a.keyValues.putString(SyncV3Service.KEY_REFRESH_TOKEN, "refresh-1-0")
+            // Past the server's grace period (here: switched off) an old generation coming back revokes the device.
+            server.refreshGraceMillis = 0
+            a.forgeRefreshToken("refresh-1-0")
             server.expireAccessTokens()
             assertEquals(SyncBackgroundResult.Failed, a.service.runBackgroundSync())
             assertTrue(a.service.state.value.sessionExpired)

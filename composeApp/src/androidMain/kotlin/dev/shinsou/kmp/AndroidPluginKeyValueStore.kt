@@ -8,7 +8,13 @@ import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.files.KeyValueStore
 import dev.shinsou.kmp.plugin.storage.isSensitivePluginKey
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import dev.shinsou.kmp.sync.v3.SecureRead
+import dev.shinsou.kmp.sync.v3.SecureStorageUnavailableException
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
+import javax.crypto.AEADBadTagException
+import javax.crypto.BadPaddingException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -23,6 +29,33 @@ internal class AndroidPluginKeyValueStore(context: Context) : KeyValueStore {
     private val migrationLock = Any()
     @Volatile
     private var migrationChecked = false
+
+    /** A read that tells missing, corrupt and unavailable apart; it never makes a new Keystore key (a missing one is [SecureRead.Corrupt]). */
+    fun readSecret(key: String): SecureRead = runCatching {
+        ensureSensitiveValuesMigrated()
+        val stored = preferences.getString(key, null)
+        when {
+            stored == null -> SecureRead.Missing
+            !isSensitivePluginKey(key) -> SecureRead.Present(stored)
+            stored.startsWith(ENCRYPTED_PREFIX) -> SecureRead.Present(decrypt(stored.removePrefix(ENCRYPTED_PREFIX), createKey = false))
+            else -> {
+                // A plain value of a sensitive key (an older build): protected now, best effort.
+                runCatching { preferences.edit().putString(key, ENCRYPTED_PREFIX + encrypt(stored)).commit() }
+                SecureRead.Present(stored)
+            }
+        }
+    }.getOrElse(::classifyReadFailure)
+
+    fun writeSecret(key: String, value: String) = secretChange { check(preferences.edit().putString(key, ENCRYPTED_PREFIX + encrypt(value)).commit()) { "commit failed" } }
+
+    fun removeSecret(key: String) = secretChange { check(preferences.edit().remove(key).commit()) { "commit failed" } }
+
+    private fun secretChange(block: () -> Unit) {
+        runCatching {
+            ensureSensitiveValuesMigrated()
+            block()
+        }.onFailure { throw SecureStorageUnavailableException("The Android credential store could not be changed", it) }
+    }
 
     override suspend fun getString(key: String): String? {
         ensureSensitiveValuesMigrated()
@@ -83,20 +116,24 @@ internal class AndroidPluginKeyValueStore(context: Context) : KeyValueStore {
         return Base64.encodeToString(payload, Base64.NO_WRAP)
     }
 
-    private fun decrypt(encoded: String): String {
+    private fun decrypt(encoded: String, createKey: Boolean = true): String {
         val payload = Base64.decode(encoded, Base64.NO_WRAP)
+        // An empty payload (nothing after the prefix) is corrupt, checked before the first byte is read.
+        require(payload.isNotEmpty()) { "The stored value is empty" }
         val ivSize = payload[0].toInt() and 0xff
         require(ivSize in 12..32 && payload.size > 1 + ivSize)
         val iv = payload.copyOfRange(1, 1 + ivSize)
         val encrypted = payload.copyOfRange(1 + ivSize, payload.size)
         val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, iv))
+        cipher.init(Cipher.DECRYPT_MODE, secretKey(createKey), GCMParameterSpec(128, iv))
         return cipher.doFinal(encrypted).decodeToString()
     }
 
-    private fun secretKey(): SecretKey {
+    private fun secretKey(create: Boolean = true): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        // Ciphertext without its key is gone for good: reading never makes a new key (only a write does).
+        if (!create) throw MissingKeystoreKeyException()
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
             init(
                 KeyGenParameterSpec.Builder(
@@ -111,8 +148,18 @@ internal class AndroidPluginKeyValueStore(context: Context) : KeyValueStore {
         }
     }
 
-    private companion object {
-        const val KEY_ALIAS = "dev.aluo.shinsoux.plugin-secrets"
+    private class MissingKeystoreKeyException : IllegalStateException("The Keystore key of the stored values is gone")
+
+    companion object {
+        /** What a failure while reading a credential means (ADR-0015 §11.15.1): a value that can never be read again is corrupt, anything else may pass. */
+        fun classifyReadFailure(failure: Throwable): SecureRead = when (failure) {
+            is MissingKeystoreKeyException, is KeyPermanentlyInvalidatedException, is AEADBadTagException, is BadPaddingException,
+            is UnrecoverableKeyException, is IllegalArgumentException, is IndexOutOfBoundsException,
+            -> SecureRead.Corrupt("The stored value cannot be decrypted or decoded", failure)
+            else -> SecureRead.Unavailable("The Android credential store could not be read", failure)
+        }
+
+        private const val KEY_ALIAS = "dev.aluo.shinsoux.plugin-secrets"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
         const val ENCRYPTED_PREFIX = "enc:v1:"
         const val MIGRATION_MARKER = "plugin.secrets.migration.v1"

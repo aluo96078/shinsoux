@@ -1,5 +1,6 @@
 package dev.shinsou.kmp.app
 
+import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.backup.AutoBackupService
 import dev.shinsou.kmp.backup.BackupV2AttachmentCandidate
 import dev.shinsou.kmp.backup.BackupV2CreatePolicy
@@ -95,6 +96,18 @@ public class ShinsouComposition(
     platformBrowserUserAgentProvider: PluginUserAgentProvider =
         dev.shinsou.kmp.plugin.network.StickyPluginUserAgentProvider(),
     private val syncDeviceInfo: SyncDeviceInfo = SyncDeviceInfo("This device", "desktop", ""),
+    /** Whether this platform keeps credentials in a secure store; E2EE keys are refused where it does not (ADR-0015 §4.1). */
+    syncSecureStorage: dev.shinsou.kmp.sync.v3.e2ee.SecureStorageCapability = dev.shinsou.kmp.sync.v3.e2ee.SecureStorageCapability.Supported,
+    /** Opens the system browser for the passkey hand-off (ADR-0015 §6.6); null hides every passkey button. */
+    syncPasskeyAuthenticator: dev.shinsou.kmp.sync.v3.passkey.PasskeyAuthenticator? = null,
+    /** This installation's stable id, sent with every sign-in (ADR-0015 §11.14.6); where a platform cannot keep one, none is sent. */
+    syncInstallationIds: dev.shinsou.kmp.sync.v3.SyncInstallationIdStore = dev.shinsou.kmp.sync.v3.SyncInstallationIdStore.None,
+    /** Where the sync credentials (session tokens, the encryption key, the installation record) are kept, with three-state reads (ADR-0015 §11.15.1); defaults to the plugin store. */
+    syncSecrets: dev.shinsou.kmp.sync.v3.SyncSecretStore? = null,
+    /** The transport of the sync refresh request (no automatic retry, no redirects: [dev.shinsou.kmp.network.createRefreshHttpClient]). */
+    syncRefreshHttpClient: HttpClient? = null,
+    /** A monotonic clock that counts the time the device sleeps (Android `elapsedRealtime`, iOS `CLOCK_MONOTONIC`); null on the desktop (the JVM's `nanoTime`, which does not count sleep on every system). */
+    syncMonotonicMillis: (() -> Long)? = null,
     /** The platform's offline translation engine and model directory (ADR-0004); null disables translation. */
     private val offlineTranslation: OfflineTranslationPlatform? = null,
     /** The operating system's own translation, where the platform has one. */
@@ -227,7 +240,7 @@ public class ShinsouComposition(
         SyncV3Service.create(
             repository = repository,
             driver = infrastructure.contentDriver(),
-            keyValues = pluginKeyValueStore,
+            secrets = syncSecrets ?: dev.shinsou.kmp.sync.v3.KeyValueSyncSecretStore(pluginKeyValueStore),
             http = httpClient,
             scope = trackingScope,
             device = syncDeviceInfo,
@@ -235,6 +248,11 @@ public class ShinsouComposition(
             resolveLegacySource = { id -> plugins.exactSourceKeyForLegacyId(id) },
             resolveCreatableSource = { packageId, sourceId -> plugins.creatableSourceKey(packageId, sourceId) },
             sourceInfo = { plugins.describeSources(SyncSourceInfo.WHOLE_PACKAGE, ::SyncSourceInfo) },
+            secureStorage = syncSecureStorage,
+            passkeyAuthenticator = syncPasskeyAuthenticator,
+            installationIds = syncInstallationIds,
+            refreshHttp = syncRefreshHttpClient,
+            monotonicMillis = syncMonotonicMillis,
         )
     }
     /** Staged ShuYue migration. */
@@ -541,22 +559,41 @@ public class ShinsouComposition(
         startupHydrationJob?.join()
     }
 
+    /** The number of the newest foreground or background edge. */
+    private val lifecycle = LifecycleSequence()
+
+    private fun nextLifecycleToken(foreground: Boolean): Long = lifecycle.note(foreground)
+
+    private fun currentLifecycleToken(): Long = lifecycle.current()
+
+    /**
+     * Numbers a platform lifecycle edge **at the moment the platform calls** (before any hop to a coroutine) and records the foreground flag with it, in one step:
+     * the number and the flag cannot disagree, and two edges that are launched out of order are still judged by the order they happened in. Pass the result to
+     * [onForeground] or [onBackground].
+     */
+    public fun noteLifecycle(foreground: Boolean): Long = nextLifecycleToken(foreground)
+
+    /** Whether the newest numbered lifecycle edge was a foreground one (read in the same step as the number). */
+    public val lifecycleInForeground: Boolean get() = lifecycle.inForeground
+
     /** Resumes paused work and cancels background-only slices after a platform foreground edge. */
-    public suspend fun onForeground() {
+    public suspend fun onForeground(sequence: Long? = null) {
+        val mine = sequence ?: nextLifecycleToken(foreground = true)
         // Returning to the app resumes what the system paused. During startup the queues are not
         // restored yet, so the resume waits for it; a system stop after this moment still wins.
+        // Every side effect is preceded by a look at the sequence (and looked at again after a suspension): an older edge that runs late does nothing.
         val startup = startupHydrationJob
         if (startup == null || startup.isCompleted) {
-            backgroundDownloads.resumeAfterSystem()
+            ifCurrent(mine) { backgroundDownloads.resumeAfterSystem() }
         } else {
             val stopsNow = backgroundDownloads.stopCount()
             trackingScope.launch {
                 startup.join()
-                backgroundDownloads.resumeAfterSystem(unlessStoppedSince = stopsNow)
+                ifCurrent(mine) { backgroundDownloads.resumeAfterSystem(unlessStoppedSince = stopsNow) }
             }
         }
         try {
-            browse.resumeExtensionDownloadsAfterFailuresV2()
+            ifCurrent(mine) { browse.resumeExtensionDownloadsAfterFailuresV2() }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (logged: Throwable) {
@@ -565,10 +602,11 @@ public class ShinsouComposition(
         }
         // No full-library derived-state work may compete with an interactive frame: wait until
         // the background slices have observed cancellation and released their resources.
-        contentBackgroundWork?.stopBackgroundSlices()
-        scheduleContentOutboxDiscard()
+        ifCurrent(mine) { contentBackgroundWork?.stopBackgroundSlices() }
+        ifCurrent(mine) { scheduleContentOutboxDiscard() }
         try {
-            sync?.onForeground()
+            // Checked before the call: a background edge that came after this one makes it stale.
+            ifCurrent(mine) { sync?.onForeground(mine) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (logged: Throwable) {
@@ -582,21 +620,36 @@ public class ShinsouComposition(
      * JSON, hot fields included (C3): the copy an older version, or a backup of the app's files,
      * would read is then the state the app was left in.
      */
-    public suspend fun onBackground() {
-        repository.flushPersistence(wholeSnapshot = true)
+    public suspend fun onBackground(sequence: Long? = null) {
+        // Every lifecycle edge takes a number: the work that follows the snapshot write is only for the background event that is still the newest.
+        val mine = sequence ?: nextLifecycleToken(foreground = false)
+        // First, bounded and cancellation-proof: the credentials held only in memory are saved and the stream is closed, so a snapshot write that stalls or is
+        // cancelled cannot keep them from it.
+        runCatchingCancellable { ifCurrent(mine) { sync?.prepareBackground(mine) } }.onFailure { Log.warn("Startup", it) { "Preparing sync for the background failed" } }
+        // The credentials below do not depend on this write: they are flushed (and the stream closed) whatever happened here; the failure is rethrown after.
+        val snapshotFailure = runCatchingCancellable { ifCurrent(mine) { repository.flushPersistence(wholeSnapshot = true) } }.exceptionOrNull()
         try {
-            // Pushes what is pending and closes the realtime stream.
-            sync?.onBackground()
+            // Flushes the tokens held only in memory, pushes what is pending and closes the realtime stream.
+            ifCurrent(mine) { sync?.onBackground(mine) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (logged: Throwable) {
             Log.warn("Startup", logged) { "Sync failed on going to the background" }
             // Retried by the next foreground sync or the periodic background worker.
         }
-        scheduleContentOutboxDiscard()
-        contentBackgroundWork?.scheduleBlobRecovery()
-        contentBackgroundWork?.startDerivedDataReconciler()
-        scheduleSearchIndexReconciliation()
+        if (snapshotFailure != null) throw snapshotFailure
+        // The app went to the foreground while the snapshot was written: this background event is stale, its maintenance is not scheduled.
+        ifCurrent(mine) {
+            scheduleContentOutboxDiscard()
+            contentBackgroundWork?.scheduleBlobRecovery()
+            contentBackgroundWork?.startDerivedDataReconciler()
+            scheduleSearchIndexReconciliation()
+        }
+    }
+
+    /** Runs [block] only while [mine] is still the newest lifecycle edge (a side effect of an older edge never happens). */
+    private inline fun ifCurrent(mine: Long, block: () -> Unit) {
+        if (currentLifecycleToken() == mine) block()
     }
 
     /** Requests an outbox discard pass; buffered until the startup pass starts the consumer. */

@@ -12,11 +12,13 @@ import dev.shinsou.kmp.content.schema.SchemaMigrator
 import dev.shinsou.kmp.content.schema.tableExists
 import dev.shinsou.kmp.content.sql.ContentCursorRow
 import dev.shinsou.kmp.content.sql.ContentRow
+import dev.shinsou.kmp.content.sql.executeUncached
 import dev.shinsou.kmp.content.sql.queryStatement
 import dev.shinsou.kmp.content.sql.queryUncached
 import dev.shinsou.kmp.sync.v3.sql.Sync3_record
 import dev.shinsou.kmp.sync.v3.sql.SyncV3Database
 import dev.shinsou.kmp.sync.v3.sql.SyncV3Queries
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 
 /**
@@ -49,6 +51,12 @@ internal data class DirtyEntry(
  */
 internal const val REJECT_UNSUPPORTED_KIND = "unsupported_kind"
 
+/** A record kept only on this device (ADR-0015 §11.13.4): the transition that left it out, the epoch and why. */
+internal data class LocalOnlyEntry(val kind: String, val key: String, val transitionId: String, val epoch: Long, val reason: String, val since: Long)
+
+/** What [SyncV3Store.remoteKey] knows about a record's blinded wire key. */
+internal data class RemoteKeyRow(val remoteKey: String, val identWork: String?)
+
 /** A record as persisted on this device: the merged server view plus unpushed local edits. */
 internal data class StoredRecord(
     val kind: String,
@@ -75,6 +83,9 @@ internal class SyncV3Store(private val driver: SqlDriver) {
 
     /** The fixed statements (SyncV3.sq); those whose text depends on the call are written below. */
     private val queries = SyncV3Queries(driver)
+
+    /** The statements of the transition journal, the prune log and the local-only table (their owners are in the e2ee package). */
+    internal val journalQueries: SyncV3Queries get() = queries
 
     init {
         SyncV3Schema.create(driver).value
@@ -141,6 +152,16 @@ internal class SyncV3Store(private val driver: SqlDriver) {
         setMeta(META_ACK_FLOOR_COMPLETE, "1")
     }
 
+    /**
+     * True when a record came whose clocks could not be read at all (a clock that does not parse, a field without one): the floor cannot be trusted to
+     * cover the account until a later full pull reads every clock (ADR-0015 §11.17.2). Cleared when such a pull starts; set again if it meets one.
+     */
+    fun acknowledgedFloorUntrusted(): Boolean = meta(META_ACK_FLOOR_UNTRUSTED) == "1"
+
+    fun markAcknowledgedFloorUntrusted() = setMeta(META_ACK_FLOOR_UNTRUSTED, "1")
+
+    fun clearAcknowledgedFloorUntrusted() = setMeta(META_ACK_FLOOR_UNTRUSTED, null)
+
     /** Records whose removal register or removal floor satisfies [matches] (clock strings do not sort in SQL). */
     fun recordsWithRemovalClocks(matches: (deleted: String?, cleared: String?) -> Boolean): List<StoredRecord> =
         queries.removalClocks { kind, key, deleted, cleared -> Triple(kind, key, deleted to cleared) }
@@ -206,6 +227,8 @@ internal class SyncV3Store(private val driver: SqlDriver) {
     fun saveRecord(record: StoredRecord) {
         transaction {
             val hasDirty = record.state.hasDirty()
+            // A local edit confirms nothing but it un-holds the row: it becomes an ordinary dirty record and only the changed fields are pushed (D25 (a)).
+            if (hasDirty) queries.releaseUnconfirmed(record.kind, record.key).value
             queries.putRecord(
                 kind = record.kind,
                 key = record.key,
@@ -373,6 +396,12 @@ internal class SyncV3Store(private val driver: SqlDriver) {
     /** Keys of every non-deleted record of [kind]; used by 410 recovery. */
     fun recordKeys(kind: String): List<String> = queries.recordKeys(kind).executeAsList()
 
+    /** The values of the fields [field] of [kind] that were edited here and not pushed yet. */
+    fun dirtyFieldValues(kind: String, field: String): List<String> = queries.dirtyFieldValues(kind, field).executeAsList()
+
+    /** The `categoryIds` of library records that have an unpushed edit (ADR-0015 §11.14, item 8). */
+    fun dirtyCategoryIdsFields(): List<String> = dirtyFieldValues(SyncKinds.LIBRARY, "categoryIds")
+
     /** Every record of [kind] that is not a tombstone. */
     fun liveRecords(kind: String): List<StoredRecord> =
         recordKeys(kind).mapNotNull { loadRecord(kind, it) }.filter { it.state.isLive }
@@ -408,6 +437,159 @@ internal class SyncV3Store(private val driver: SqlDriver) {
     fun rememberedWork(mangaId: Long): Pair<String, String?>? =
         queries.rememberedWork(mangaId) { recordKey, workHash -> recordKey to workHash }.executeAsList().firstOrNull()
 
+    // ---- E2EE remote keys -------------------------------------------------------------------
+
+    /** The blinded wire key kept for a standard key, and the work the `ident` field last carried for it. */
+    fun remoteKey(kind: String, key: String): RemoteKeyRow? =
+        queries.remoteKeyOf(kind, key) { remoteKey, identWork -> RemoteKeyRow(remoteKey, identWork) }.executeAsList().firstOrNull()
+
+    /** The standard key a blinded wire key stands for, as far as this device has seen it. */
+    fun standardKey(kind: String, remoteKey: String): String? =
+        queries.standardKeyOf(kind, remoteKey).executeAsList().firstOrNull()
+
+    /**
+     * Remembers `key <-> remoteKey`. [identWork] is what the `ident` field carried when this
+     * device sent it (empty text for no work); null keeps what was recorded, or "never sent".
+     */
+    fun rememberRemoteKey(kind: String, key: String, remoteKey: String, identWork: String? = null) {
+        val previous = remoteKey(kind, key)
+        val work = identWork ?: previous?.identWork?.takeIf { previous.remoteKey == remoteKey }
+        if (previous != null && previous.remoteKey == remoteKey && previous.identWork == work) return
+        queries.putRemoteKey(kind, key, remoteKey, work).value
+    }
+
+    fun clearRemoteKeys() {
+        queries.clearRemoteKeys().value
+    }
+
+    /**
+     * Marks every field and removal register of every stored record unpushed (a new epoch starts empty). The records kept only on this
+     * device are sent with the rest, so their table is emptied in the same transaction (ADR-0015 §11.13.4).
+     */
+    fun markAllRecordsDirty() {
+        transaction {
+            queries.markAllFieldsDirty().value
+            queries.markAllRecordsDirty().value
+            queries.clearLocalOnly().value
+        }
+    }
+
+    /** One record's whole state goes out with the next push (a record kept only on this device that was edited, ADR-0015 §11.13.4). */
+    fun markRecordDirty(kind: String, key: String) {
+        transaction {
+            queries.markFieldsDirtyOf(kind, key).value
+            queries.markRecordDirtyOf(kind, key).value
+        }
+    }
+
+    // ---- records kept only on this device (ADR-0015 §11.13.4) ----------------------------------
+
+    fun localOnlyKeys(): Set<Pair<String, String>> = queries.localOnlyKeys { kind, key -> kind to key }.executeAsList().toSet()
+
+    fun isLocalOnly(kind: String, key: String): Boolean = queries.isLocalOnly(kind, key).executeAsList().isNotEmpty()
+
+    fun addLocalOnly(entry: LocalOnlyEntry) {
+        queries.putLocalOnly(entry.kind, entry.key, entry.transitionId, entry.epoch, entry.reason, entry.since).value
+    }
+
+    // ---- unconfirmed by a deferred reconciliation (format 5, ADR-0015 §11.16.4) -------------------
+
+    /** The record is a candidate of the prune that is under way (its provisional tombstone is what the projection is to apply). */
+    fun isPruneTarget(kind: String, key: String): Boolean = queries.isPruneTarget(kind, key).executeAsList().isNotEmpty()
+
+    fun isUnconfirmed(kind: String, key: String): Boolean = queries.isUnconfirmed(kind, key).executeAsList().isNotEmpty()
+
+    // ---- unverified keys (ADR-0015 §11.20) ----------------------------------------------------
+
+    /** The keys whose latest server version has a clock that cannot be read: not applied, not projected, not pruned, not pushed until a readable version comes. */
+    fun clockUnverified(): List<UnverifiedKey> =
+        meta(META_UNVERIFIED_KEYS)?.let { runCatching { SyncWireJson.decodeFromString(ListSerializer(UnverifiedKey.serializer()), it) }.getOrNull() }.orEmpty()
+
+    fun clockUnverifiedKeys(): Set<Pair<String, String>> = clockUnverified().mapTo(HashSet()) { it.kind to it.key }
+
+    fun clockUnverifiedCount(): Int = clockUnverified().size
+
+    /** The scan this device is in (a full pull from nothing starts a new one): what a key was last met in. */
+    fun scanId(): Long = meta(META_SCAN_ID)?.toLongOrNull() ?: 0L
+
+    fun startScan(): Long = (scanId() + 1).also { setMeta(META_SCAN_ID, it.toString()) }
+
+    /** [flagged] enter the set (in the current scan); [readable] leave it. One write. */
+    fun updateUnverified(flagged: Collection<Pair<String, String>>, readable: Collection<Pair<String, String>>) {
+        if (flagged.isEmpty() && readable.isEmpty()) return
+        val scan = scanId()
+        val gone = readable.toHashSet()
+        val kept = clockUnverified().filter { (it.kind to it.key) !in gone && (it.kind to it.key) !in flagged }
+        val next = (kept + flagged.map { UnverifiedKey(it.first, it.second, scan) }).takeLast(MAX_UNVERIFIED)
+        saveUnverified(next)
+    }
+
+    /** A complete scan ended: what no readable version and no new unreadable one touched in it is no longer known to exist. */
+    fun dropUnverifiedBefore(scan: Long) {
+        val all = clockUnverified()
+        val kept = all.filter { it.scan >= scan }
+        if (kept.size != all.size) saveUnverified(kept)
+    }
+
+    private fun saveUnverified(entries: List<UnverifiedKey>) {
+        setMeta(META_UNVERIFIED_KEYS, if (entries.isEmpty()) null else SyncWireJson.encodeToString(ListSerializer(UnverifiedKey.serializer()), entries))
+    }
+
+    fun unconfirmedCount(): Int = queries.unconfirmedCount().executeAsOne().toInt()
+
+    fun releaseUnconfirmed(kind: String, key: String) {
+        queries.releaseUnconfirmed(kind, key).value
+    }
+
+    fun clearUnconfirmed() {
+        queries.clearUnconfirmed().value
+    }
+
+    /** The whole table is replaced (one transaction): this round's rows are computed again every time. */
+    fun replaceUnconfirmed(rows: List<Pair<String, String>>, target: Long, markedAt: Long) {
+        transaction {
+            queries.clearUnconfirmed().value
+            rows.forEach { (kind, key) -> queries.putUnconfirmed(kind, key, target, markedAt).value }
+        }
+    }
+
+    fun clearLocalOnly() {
+        queries.clearLocalOnly().value
+    }
+
+    fun releaseLocalOnly(kind: String, key: String) {
+        queries.releaseLocalOnly(kind, key).value
+    }
+
+    // ---- ordinary push: candidates a refused batch has not located (format 4, ADR-0015 §11.14.9) --------
+
+    /** The candidates of a refused batch that bisecting has not located yet, by `(kind, key)`; the value is how many cycles tried. */
+    fun pushDeferred(): Map<Pair<String, String>, Int> =
+        queries.pushDeferredOf { kind, key, _, attempts, _ -> (kind to key) to attempts.toInt() }.executeAsList().toMap()
+
+    fun putPushDeferred(kind: String, key: String, seq: Long, attempts: Int, since: Long) {
+        queries.putPushDeferred(kind, key, seq, attempts.toLong(), since).value
+    }
+
+    fun deletePushDeferred(kind: String, key: String) {
+        queries.deletePushDeferred(kind, key).value
+    }
+
+    // ---- epoch evidence still owed (ADR-0015 §11.13.9) -----------------------------------------
+
+    fun unverified(): UnverifiedRange? =
+        meta(META_UNVERIFIED)?.let { runCatching { SyncWireJson.decodeFromString(UnverifiedRange.serializer(), it) }.getOrNull() }
+
+    fun setUnverified(range: UnverifiedRange?) {
+        setMeta(META_UNVERIFIED, range?.let { SyncWireJson.encodeToString(UnverifiedRange.serializer(), it) })
+    }
+
+    /** Adds [delta] to a counter kept in the meta table. */
+    fun addToMetaCounter(key: String, delta: Int) {
+        if (delta == 0) return
+        setMeta(key, ((meta(key)?.toIntOrNull() ?: 0) + delta).toString())
+    }
+
     // ---- lifecycle --------------------------------------------------------------------------
 
     /** Drops every sync table row (logout, or signing in to a different account). */
@@ -418,6 +600,17 @@ internal class SyncV3Store(private val driver: SqlDriver) {
             queries.clearRecords().value
             queries.clearCategories().value
             queries.clearWorkIdentities().value
+            queries.clearRemoteKeys().value
+            queries.clearTransitions().value
+            queries.clearConsents().value
+            queries.clearOmissions().value
+            queries.clearLocalOnly().value
+            queries.clearUnconfirmed().value
+            queries.clearPrune().value
+            queries.clearRejections().value
+            queries.clearDeferreds().value
+            queries.clearPushDeferred().value
+            queries.clearApplyIntents().value
             queries.clearMeta().value
         }
     }
@@ -527,7 +720,12 @@ internal class SyncV3Store(private val driver: SqlDriver) {
 
     private companion object {
         const val META_ACK_FLOOR = "ack_floor"
+        const val META_UNVERIFIED = "e2ee.unverified"
         const val META_ACK_FLOOR_COMPLETE = "ack_floor_complete"
+        const val META_ACK_FLOOR_UNTRUSTED = "ack_floor_untrusted"
+        const val META_UNVERIFIED_KEYS = "sync.unverified"
+        const val META_SCAN_ID = "pull.scan.id"
+        const val MAX_UNVERIFIED = 5_000
         const val RECORD_PROJECTION =
             "kind, key, work_hash, unit_remote_id, work_json, del_value, del_clock, del_dirty, cleared, seq, " +
                 "unapplied, pending_reason, reject_reason, reject_at"
@@ -537,15 +735,41 @@ internal class SyncV3Store(private val driver: SqlDriver) {
 
 /** Schema for the sync v3 tables, versioned on its own ([SchemaMigrator]). */
 public object SyncV3Schema : SqlSchema<QueryResult.Value<Unit>> {
-    override val version: Long = 1
+    override val version: Long = 5
 
     public val component: SchemaComponent = SchemaComponent(
         name = "sync_v3",
         version = version,
         // The generated DDL (SyncV3.sq); its own Schema version is not used.
         create = { driver -> SyncV3Database.Schema.create(driver).value },
-        unrecordedVersion = { driver -> if (tableExists(driver, "sync3_meta")) 1 else null },
+        // Format 2 (E2EE) only added sync3_remote_key; format 3 (ADR-0015 §11.13) the transition journal and its companions; format 4
+        // (§11.14.9) the projection intents, located rejections and deferred candidates. The same DDL as SyncV3.sq, safe to repeat.
+        steps = mapOf(
+            2L to ::addRemoteKeys, 3L to TransitionJournalMigration::apply, 4L to DurabilityJournalsMigration::apply, 5L to UnconfirmedMigration::apply,
+        ),
+        unrecordedVersion = { driver ->
+            when {
+                !tableExists(driver, "sync3_meta") -> null
+                tableExists(driver, "sync3_unconfirmed") -> 5
+                tableExists(driver, "sync3_apply_intent") -> 4
+                tableExists(driver, "sync3_e2ee_transition") -> 3
+                tableExists(driver, "sync3_remote_key") -> 2
+                else -> 1
+            }
+        },
     )
+
+    private fun addRemoteKeys(driver: SqlDriver) {
+        driver.executeUncached(
+            "CREATE TABLE IF NOT EXISTS sync3_remote_key(kind TEXT NOT NULL, key TEXT NOT NULL, remote_key TEXT NOT NULL, " +
+                "ident_work TEXT, PRIMARY KEY(kind, key)) WITHOUT ROWID",
+            0,
+        ).value
+        driver.executeUncached(
+            "CREATE UNIQUE INDEX IF NOT EXISTS sync3_remote_key_remote ON sync3_remote_key(kind, remote_key)",
+            0,
+        ).value
+    }
 
     override fun create(driver: SqlDriver): QueryResult.Value<Unit> {
         SchemaMigrator.migrate(driver, component)
@@ -566,3 +790,7 @@ public object SyncV3Schema : SqlSchema<QueryResult.Value<Unit>> {
 
 /** Starts the `kind` exclusion list of [SyncV3Store.notIn]. */
 private const val NOT_IN_KINDS = " AND kind NOT IN "
+
+/** A key whose server version could not be verified (a clock that does not read), and the scan it was last met in. */
+@kotlinx.serialization.Serializable
+internal class UnverifiedKey(val kind: String, val key: String, val scan: Long)

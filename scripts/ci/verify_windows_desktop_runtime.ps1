@@ -56,6 +56,7 @@ function Invoke-ShinsouProbe {
     $env:JPACKAGE_DEBUG = "true"
     $env:SHINSOU_DESKTOP_PROBE_MARKER = $markerPath
     $env:SHINSOU_DESKTOP_PROBE_TOKEN = $token
+    $env:SHINSOU_DESKTOP_PROBE_ROOT = Join-Path $userProfile "ShinsouXData"
 
     try {
         $process = Start-Process `
@@ -125,6 +126,7 @@ function Invoke-ShinsouProbe {
         $env:JPACKAGE_DEBUG = $previousJpackageDebug
         Remove-Item Env:SHINSOU_DESKTOP_PROBE_MARKER -ErrorAction SilentlyContinue
         Remove-Item Env:SHINSOU_DESKTOP_PROBE_TOKEN -ErrorAction SilentlyContinue
+        Remove-Item Env:SHINSOU_DESKTOP_PROBE_ROOT -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $probeRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

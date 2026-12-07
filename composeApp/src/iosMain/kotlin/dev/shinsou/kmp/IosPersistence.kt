@@ -1,11 +1,18 @@
 package dev.shinsou.kmp
 
+import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.data.SnapshotFile
 import dev.shinsou.kmp.data.WHOLE_JSON_SWITCH_FILE
 import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.plugin.storage.PluginJson
+import dev.shinsou.kmp.sync.v3.SecretProtection
+import dev.shinsou.kmp.sync.v3.SecureRead
+import dev.shinsou.kmp.sync.v3.SecureStorageUnavailableException
+import dev.shinsou.kmp.sync.v3.SyncSecretStore
+import dev.shinsou.kmp.sync.v3.e2ee.SecureStorageCapability
+import dev.shinsou.kmp.sync.v3.e2ee.SecureStorageStatus
 import dev.shinsou.kmp.files.KeyValueStore
 import dev.shinsou.kmp.plugin.storage.allowsIosKeychainPlaintextFallback
 import dev.shinsou.kmp.plugin.storage.isSensitivePluginKey
@@ -29,6 +36,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlin.experimental.ExperimentalNativeApi
+import kotlin.text.CharacterCodingException
 import platform.CoreFoundation.CFDictionaryCreate
 import platform.CoreFoundation.CFTypeRefVar
 import platform.CoreFoundation.kCFAllocatorDefault
@@ -321,6 +329,112 @@ public class IosPluginKeyValueStore : KeyValueStore {
         IosPluginState.keychainUnavailable = true
         return true
     }
+}
+
+/**
+ * Whether E2EE keys may be kept here (ADR-0015 §4.1): only while the Keychain works. An unsigned
+ * simulator or debug build falls back to the plain file, which [IosPluginKeyValueStore] records in
+ * [IosPluginState.keychainUnavailable]; a key must not end up there.
+ */
+internal class IosSecureStorageCapability(private val store: KeyValueStore) : SecureStorageCapability {
+    override suspend fun status(): SecureStorageStatus {
+        // A sensitive key makes the store try the Keychain; a failure there sets the flag (or throws).
+        val probed = runCatching {
+            store.putString(PROBE_KEY, "1")
+            store.remove(PROBE_KEY)
+        }
+        return when {
+            // A probe that failed says nothing about what the Keychain can do (locked, not yet unlocked since boot): the question is asked again.
+            probed.isFailure -> SecureStorageStatus.Unavailable("The iOS Keychain could not be used just now")
+            IosPluginState.keychainUnavailable -> SecureStorageStatus.Unsupported("The iOS Keychain is not available in this build")
+            else -> SecureStorageStatus.Supported
+        }
+    }
+
+    private companion object {
+        const val PROBE_KEY = "sync.v3.e2ee.credential.probe"
+    }
+}
+
+/**
+ * The sync credentials on iOS (ADR-0015 §11.15.1): the Keychain items of [IosPluginKeyValueStore] (same service, account = key; raw UTF-8 bytes), read
+ * with three outcomes (`errSecItemNotFound` is missing, `errSecDecode` is corrupt, every other status is unavailable). Where the Keychain has no
+ * entitlement (an unsigned simulator or debug build) the plugin store's plain file is used, as it always did, and [protection] says so.
+ */
+internal class IosSyncSecretStore(
+    private val keychain: IosSyncKeychainApi = SecurityFrameworkIosSyncKeychainApi(service = PLUGIN_SERVICE),
+    private val fallback: KeyValueStore = IosPluginKeyValueStore(),
+) : SyncSecretStore {
+    override val protection: SecretProtection
+        get() = if (IosPluginState.keychainUnavailable) SecretProtection.PlainFile else SecretProtection.Protected
+
+    override suspend fun read(key: String): SecureRead {
+        if (!isSensitivePluginKey(key) || IosPluginState.keychainUnavailable) return plainRead(key)
+        return when (val result = withContext(Dispatchers.Default) { keychain.read(key) }) {
+            is IosSyncKeychainReadResult.Value -> strictUtf8(result.bytes)
+            // An older build kept it in the plain file until the first access moved it: the plugin store does that move.
+            IosSyncKeychainReadResult.Missing -> plainRead(key)
+            is IosSyncKeychainReadResult.Corrupt -> SecureRead.Corrupt("Keychain status ${result.status}")
+            is IosSyncKeychainReadResult.Unavailable ->
+                if (fallsBack(result.status)) plainRead(key) else SecureRead.Unavailable("Keychain status ${result.status}")
+        }
+    }
+
+    override suspend fun write(key: String, value: String) {
+        if (IosPluginState.keychainUnavailable) return fallbackWrite(key, value)
+        when (val result = withContext(Dispatchers.Default) { keychain.write(key, value.encodeToByteArray()) }) {
+            IosSyncKeychainMutationResult.Success -> Unit
+            is IosSyncKeychainMutationResult.Unavailable ->
+                if (fallsBack(result.status)) fallbackWrite(key, value) else throw SecureStorageUnavailableException("Keychain status ${result.status}")
+            is IosSyncKeychainMutationResult.Corrupt -> throw SecureStorageUnavailableException("Keychain status ${result.status}")
+        }
+    }
+
+    override suspend fun remove(key: String) {
+        if (!IosPluginState.keychainUnavailable) {
+            val status = when (val result = withContext(Dispatchers.Default) { keychain.delete(key) }) {
+                IosSyncKeychainMutationResult.Success -> null
+                is IosSyncKeychainMutationResult.Unavailable -> result.status.takeUnless(::fallsBack)
+                is IosSyncKeychainMutationResult.Corrupt -> result.status
+            }
+            if (status != null) throw SecureStorageUnavailableException("Keychain status $status")
+        }
+        runCatchingCancellable { fallback.remove(key) }
+            .onFailure { if (IosPluginState.keychainUnavailable) throw SecureStorageUnavailableException("The plain state could not be changed", it) }
+    }
+
+    private suspend fun plainRead(key: String): SecureRead = runCatchingCancellable { fallback.getString(key) }
+        .fold({ value -> value?.let(SecureRead::Present) ?: SecureRead.Missing }, { SecureRead.Unavailable("The plugin state could not be read", it) })
+
+    private suspend fun fallbackWrite(key: String, value: String) {
+        runCatchingCancellable { fallback.putString(key, value) }
+            .onFailure { throw SecureStorageUnavailableException("The plugin state could not be written", it) }
+    }
+
+    /** The missing entitlement of an unsigned simulator or debug build: the plain file, as the plugin store does. */
+    private fun fallsBack(status: OSStatus): Boolean = iosKeychainFallsBack(status)
+
+    internal companion object {
+        const val PLUGIN_SERVICE = "dev.aluo.shinsoux.plugin-state"
+    }
+}
+
+/** The bytes of a Keychain item as text: invalid UTF-8 is corrupt (it can never be read again), not a value with replacement characters. */
+internal fun strictUtf8(bytes: ByteArray): SecureRead = try {
+    SecureRead.Present(bytes.decodeToString(throwOnInvalidSequence = true))
+} catch (failure: CharacterCodingException) {
+    SecureRead.Corrupt("The stored value is not valid UTF-8", failure)
+}
+
+/**
+ * The one decision for "the Keychain has no entitlement here" (an unsigned simulator or debug build): then everything that would use the Keychain uses the
+ * plain file instead, and the state says so ([IosPluginState.keychainUnavailable]). Used by the credentials, the installation record and its older sources.
+ */
+@OptIn(ExperimentalNativeApi::class)
+internal fun iosKeychainFallsBack(status: OSStatus): Boolean {
+    if (status != ERR_SEC_MISSING_ENTITLEMENT || !allowsIosKeychainPlaintextFallback(isIosSimulatorBuild, Platform.isDebugBinary)) return false
+    IosPluginState.keychainUnavailable = true
+    return true
 }
 
 /** Shared by every adapter instance so reopening a composition cannot reparse the package store. */

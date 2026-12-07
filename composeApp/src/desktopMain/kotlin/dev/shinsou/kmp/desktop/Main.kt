@@ -103,6 +103,7 @@ private const val VERIFY_DESKTOP_RUNTIME_ARGUMENT = "--verify-desktop-runtime"
 private const val VERIFY_DESKTOP_STARTUP_ARGUMENT = "--verify-desktop-startup"
 private const val DESKTOP_PROBE_MARKER_ENVIRONMENT = "SHINSOU_DESKTOP_PROBE_MARKER"
 private const val DESKTOP_PROBE_TOKEN_ENVIRONMENT = "SHINSOU_DESKTOP_PROBE_TOKEN"
+private const val DESKTOP_PROBE_ROOT_ENVIRONMENT = "SHINSOU_DESKTOP_PROBE_ROOT"
 
 suspend fun main(args: Array<String>) {
     val desktopPlatform = DesktopPlatform.current
@@ -112,17 +113,19 @@ suspend fun main(args: Array<String>) {
         ?.let { Log.minimumLevel = it }
     if (VERIFY_DESKTOP_RUNTIME_ARGUMENT in args) verifyDesktopRuntimeAndExit()
     val verifyDesktopStartup = VERIFY_DESKTOP_STARTUP_ARGUMENT in args
-    if (verifyDesktopStartup) startDesktopProbeWatchdog()
+    if (verifyDesktopStartup) {
+        // An explicit, isolated root is required and validated before anything reads the data directory (so no migration of the user's data, no store, no
+        // lock happens anywhere else first).
+        System.setProperty(DesktopAppDirectories.PROBE_ROOT_PROPERTY, probeDataRootOrExit(System.getenv(DESKTOP_PROBE_ROOT_ENVIRONMENT)).toString())
+        startDesktopProbeWatchdog()
+    }
     // Packaged URL protocol handlers pass the full URI as an argv entry. Retain it in the same
     // acknowledge-after-consumption flow used by mobile cold starts.
     val initialDeepLink = args.firstNotNullOfOrNull(DeepLinkParser::parse)
-    // Windows and Linux start a new process on every launch; hand it to the running one instead
-    // (its window may be hidden while downloads continue). Startup probes run on their own.
-    val singleInstance = if (desktopPlatform != DesktopPlatform.MAC_OS && !verifyDesktopStartup) {
-        acquireSingleInstanceOrExit(args)
-    } else {
-        null
-    }
+    // One process per data directory on every platform (also macOS: `open -n` or the binary itself starts a second one, and two processes would share
+    // the database and the credential files): a second launch hands over to the running one (its window may be hidden while downloads continue).
+    // A startup probe takes the lock of its own data directory too (a probe never shares the user's), so two probes cannot open one database together.
+    val singleInstance = acquireSingleInstanceOrExit(args)
     desktopProbeStage("before http client")
     val httpClient = createPlatformHttpClient()
     installConfiguredImageLoader(httpClient) {
@@ -191,6 +194,55 @@ suspend fun main(args: Array<String>) {
  * when the lock cannot be established, a second process might already have the database open, so
  * this one must not start.
  */
+/** The probe's root from the environment: required, absolute, and not the user's own data directory; validated; the process ends with a message when it is not. */
+private fun probeDataRootOrExit(value: String?): Path {
+    val root = runCatching { requireProbeRoot(value).also(::validateProbeDataRoot) }
+    return root.getOrElse { failure ->
+        System.err.println("Startup probe: ${failure.message}")
+        exitProcess(PROBE_ROOT_EXIT_CODE)
+    }
+}
+
+private const val PROBE_ROOT_EXIT_CODE = 2
+
+/**
+ * The explicit root of a startup probe: given, absolute, normalized and resolved to its real path (links in the path are resolved before anything is judged;
+ * a part that does not exist yet is appended to the real path of the nearest existing parent). It must not be a file system root.
+ */
+internal fun requireProbeRoot(value: String?): Path {
+    require(!value.isNullOrBlank()) { "$DESKTOP_PROBE_ROOT_ENVIRONMENT must name an isolated data directory." }
+    val root = Path.of(value)
+    require(root.isAbsolute) { "$DESKTOP_PROBE_ROOT_ENVIRONMENT must be an absolute path." }
+    val normalized = root.normalize()
+    require(normalized.nameCount > 1) { "$DESKTOP_PROBE_ROOT_ENVIRONMENT must not be a file system root." }
+    var existing: Path = normalized
+    val missing = ArrayDeque<Path>()
+    while (!Files.exists(existing, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+        missing.addFirst(existing.fileName)
+        existing = existing.parent ?: break
+    }
+    return missing.fold(existing.toRealPath()) { path, name -> path.resolve(name) }
+}
+
+/**
+ * The data directory of a startup probe must be **new**: it is created here, exclusively (a directory that already exists, the production data directory above
+ * all, is refused), a real directory (not a link) that this user can write. Checked before any store, lock, migration or database is
+ * opened in it. A directory that fails is a failed probe, not a silent fallback.
+ */
+internal fun validateProbeDataRoot(root: Path) {
+    // The parent is resolved to its real path first; the final directory is then created exclusively: one that already exists (empty or not) fails here.
+    val parent = checkNotNull(root.parent) { "The probe data directory has no parent: $root" }
+    Files.createDirectories(parent)
+    val real = parent.toRealPath().resolve(root.fileName)
+    try {
+        Files.createDirectory(real)
+    } catch (exists: java.nio.file.FileAlreadyExistsException) {
+        throw IllegalStateException("The probe data directory already exists: a probe needs a new directory of its own ($root)", exists)
+    }
+    check(Files.isDirectory(real, java.nio.file.LinkOption.NOFOLLOW_LINKS)) { "The probe data directory is not a plain directory: $root" }
+    check(Files.isWritable(real)) { "The probe data directory is not writable: $root" }
+}
+
 private fun acquireSingleInstanceOrExit(args: Array<String>): DesktopSingleInstance {
     val launch = runCatching { DesktopSingleInstance.acquire(DesktopAppDirectories.dataRoot, args.toList()) }
     val warning = when (launch.getOrNull()) {
@@ -247,12 +299,20 @@ private suspend fun openDesktopApp(
             contentInfrastructure = contentInfrastructure,
             hotStateEnabled = !DesktopPersistence.wholeJsonRequested(),
         )
+        // One store for the plugins, the sync credentials and the ShuYue migration (ADR-0015 §11.15.2): one lock, one cache.
+        val pluginStore = DesktopPluginKeyValueStore.forDirectory(DesktopAppDirectories.dataRoot)
+        val syncSecrets = DesktopSyncSecrets.create(desktopPlatform, pluginStore)
         DesktopOpened.Ready(
             repository = repository,
             composition = ShinsouComposition(
                 repository = repository,
                 httpClient = httpClient,
-                pluginKeyValueStore = DesktopPluginKeyValueStore(),
+                pluginKeyValueStore = pluginStore,
+                syncSecrets = syncSecrets,
+                syncRefreshHttpClient = dev.shinsou.kmp.network.createRefreshHttpClient(),
+                syncSecureStorage = DesktopSecureStorageCapability(desktopPlatform),
+                syncPasskeyAuthenticator = DesktopPasskeyAuthenticator(),
+                syncInstallationIds = dev.shinsou.kmp.sync.v3.SyncInstallationStore(syncSecrets, DesktopLegacyInstallationSource(syncSecrets)),
                 fileSystem = DesktopAppFileSystem(),
                 // ADR-0002 §10.1: every package runs in the OS-confined
                 // shinsou-sandbox helper.
@@ -268,7 +328,7 @@ private suspend fun openDesktopApp(
                     modelDirectory = DesktopAppDirectories.dataRoot.resolve("TranslationModels").toString(),
                 ),
                 mangaPlatform = dev.shinsou.kmp.manga.DesktopMangaPlatform.create(),
-                shuYueMigrationSecretStore = DesktopShuYueMigrationSecretStore(),
+                shuYueMigrationSecretStore = DesktopShuYueMigrationSecretStore(pluginStore),
                 pluginBrowserSessionTransport = dev.shinsou.kmp.plugin.browser.DesktopPluginBrowserSessionTransport(),
                 platformBrowserUserAgentProvider = DesktopBrowserUserAgentProvider(),
                 syncDeviceInfo = dev.shinsou.kmp.sync.v3.SyncDeviceInfo(

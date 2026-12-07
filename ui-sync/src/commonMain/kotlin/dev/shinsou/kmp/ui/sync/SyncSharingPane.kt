@@ -42,6 +42,9 @@ import dev.shinsou.kmp.ui.i18n.LocalShinsouStrings
 import dev.shinsou.kmp.ui.i18n.ShinsouStrings
 import dev.shinsou.kmp.ui.i18n.StringKey
 import dev.shinsou.kmp.ui.i18n.text
+import dev.shinsou.kmp.ui.sync.e2ee.DisclosureDialog
+import dev.shinsou.kmp.ui.sync.e2ee.rememberDisclosureGate
+import dev.shinsou.kmp.ui.sync.e2ee.rememberSocialDisabled
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -59,9 +62,22 @@ internal fun SharingSection(sync: SyncSharing, copyText: (label: String, text: S
     var tab by remember { mutableStateOf(SharingTab.Received) }
     var pending by remember { mutableIntStateOf(0) }
     var pendingTick by remember { mutableIntStateOf(0) }
+    val socialDisabled = rememberSocialDisabled(sync)
 
-    LaunchedEffect(pendingTick) { sync.pendingShares().onSuccess { pending = it } }
+    LaunchedEffect(pendingTick, socialDisabled) { if (!socialDisabled) sync.pendingShares().onSuccess { pending = it } }
 
+    if (socialDisabled) {
+        // 盲化加密帳號在 social=disabled 的實例上不能用分享（ADR-0015 §5.7）。
+        SyncCard {
+            Text(strings.text(StringKey.SHARING), style = MaterialTheme.typography.titleMedium)
+            Text(
+                strings.text(StringKey.E2EE_SOCIAL_DISABLED_NOTICE),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        return
+    }
     SyncCard {
         Text(strings.text(StringKey.SHARING), style = MaterialTheme.typography.titleMedium)
         Text(
@@ -260,7 +276,8 @@ private fun ShareRow(
             if (!sent && share.status == "pending") {
                 Button(enabled = !busy, onClick = onAccept) { Text(strings.text(StringKey.ADD_TO_LIBRARY)) }
                 OutlinedButton(enabled = !busy, onClick = onDismiss) { Text(strings.text(StringKey.DISMISS)) }
-            } else if (!sent && share.status == "dismissed") {
+            } else if (!sent && retryableAdd(share)) {
+                // Dismissed, or accepted on the server while this device never wrote it (a lost answer, a closed screen): retryable.
                 OutlinedButton(enabled = !busy, onClick = onAccept) { Text(strings.text(StringKey.ADD_TO_LIBRARY)) }
             }
             if (!sent && repository != null) {
@@ -277,6 +294,9 @@ private fun ShareRow(
         }
     }
 }
+
+/** Dismissed, or accepted on the server while this device never wrote it (a lost answer, a closed screen): adding is retryable. */
+private fun retryableAdd(share: WireShare): Boolean = share.status == "dismissed" || (share.status == "accepted" && !share.inLibrary)
 
 // ---- people -------------------------------------------------------------------------------------
 
@@ -597,6 +617,8 @@ public fun ShareWithUserDialog(sync: SyncSharing, workHash: String, title: Strin
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var sentTo by remember { mutableStateOf<String?>(null) }
+    val gate = rememberDisclosureGate(sync)
+    val socialDisabled = rememberSocialDisabled(sync)
 
     // Searching is rate limited per account, so wait for a pause in typing.
     LaunchedEffect(query) {
@@ -613,6 +635,7 @@ public fun ShareWithUserDialog(sync: SyncSharing, workHash: String, title: Strin
         )
     }
 
+    if (socialDisabled) return SocialDisabledDialog(onDismiss)
     sentTo?.let { username ->
         AlertDialog(
             onDismissRequest = onDismiss,
@@ -671,7 +694,7 @@ public fun ShareWithUserDialog(sync: SyncSharing, workHash: String, title: Strin
                     busy = true
                     error = null
                     scope.launch {
-                        sync.shareWork(workHash, to.id, message).fold(
+                        gate.run(title) { confirm, stamp -> sync.shareWork(workHash, to.id, message, confirm, stamp) }.fold(
                             onSuccess = { sentTo = to.username },
                             onFailure = { error = it.userMessage(strings) },
                         )
@@ -683,6 +706,19 @@ public fun ShareWithUserDialog(sync: SyncSharing, workHash: String, title: Strin
             }
         },
         dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(strings.cancel) } },
+    )
+    DisclosureDialog(gate)
+}
+
+/** 盲化加密帳號在 `social=disabled` 的實例上不能分享（ADR-0015 §5.7）。 */
+@Composable
+private fun SocialDisabledDialog(onDismiss: () -> Unit) {
+    val strings = LocalShinsouStrings.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(strings.text(StringKey.SHARE_WITH_A_USER)) },
+        text = { Text(strings.text(StringKey.E2EE_SOCIAL_DISABLED_NOTICE)) },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(strings.close) } },
     )
 }
 

@@ -2,6 +2,9 @@ package dev.shinsou.kmp.sync.v3
 
 import dev.shinsou.kmp.domain.model.Manga
 import dev.shinsou.kmp.domain.model.SourceKey
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeManager
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeState
+import dev.shinsou.kmp.sync.v3.passkey.SyncPasskeyHost
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -11,11 +14,20 @@ import kotlinx.coroutines.flow.StateFlow
  * root holds. 0008: code depends on the narrow interfaces it is made of instead
  * (ServiceInterfaceSizeTest lists the files still naming it).
  */
-public interface SyncClient : SyncAccount, SyncWorks, SyncSharing, SyncReviews
+public interface SyncClient : SyncAccount, SyncWorks, SyncSharing, SyncReviews, SyncEncryption, SyncPasskeyHost
 
 /** The sync status the screens show: signed in or not, the server's features, the last sync. */
 public interface SyncStatus {
     public val state: StateFlow<SyncUiState>
+}
+
+/** End-to-end encryption of the account (ADR-0015): its state on this device and the operations. */
+public interface SyncEncryption {
+    /** [E2eeManager.state], for screens that only watch it. */
+    public val e2eeState: StateFlow<E2eeState>
+
+    /** Enabling, unlocking, hand-off and the rest of the lifecycle. */
+    public val e2ee: E2eeManager
 }
 
 /** The account and its devices, and asking for a sync: the sync settings. */
@@ -74,8 +86,19 @@ public interface SyncWorks : SyncStatus {
 
 /** Sharing titles with other accounts, and the people this account follows or blocks. */
 public interface SyncSharing {
-    /** Shares [workHash] with another account. Uploads pending changes first so the server knows the work. */
-    public suspend fun shareWork(workHash: String, recipientId: String, message: String): Result<WireShare>
+    /**
+     * Shares [workHash] with another account. Uploads pending changes first so the server knows the work.
+     * A blinded encrypted account must disclose the work first: without [confirmDisclosure] that fails
+     * with `DisclosureRequiredException` so the screen can ask.
+     */
+    public suspend fun shareWork(
+        workHash: String,
+        recipientId: String,
+        message: String,
+        confirmDisclosure: Boolean = false,
+        /** The sign-in the screen began under ([SyncEncryption.e2ee] `signInStamp()`): the whole action is stopped (401) when another one is current. */
+        signInStamp: Long? = null,
+    ): Result<WireShare>
 
     /** Accepting adds the work to the library on the server; a sync brings it to this device. */
     public suspend fun acceptShare(id: String): Result<WireShare>
@@ -108,8 +131,16 @@ public interface SyncSharing {
 
 /** Reviews of a work and their replies. */
 public interface SyncReviews {
-    /** Writes or edits the caller's review; pending library changes are uploaded first. */
-    public suspend fun writeReview(workHash: String, rating: Int?, body: String, spoiler: Boolean): Result<WireReview>
+    /** Writes or edits the caller's review; pending library changes are uploaded first. See [SyncSharing.shareWork] for [confirmDisclosure]. */
+    @Suppress("LongParameterList") // The UI-facing call: the review itself plus the disclosure answer and its sign-in; every extra has a default.
+    public suspend fun writeReview(
+        workHash: String,
+        rating: Int?,
+        body: String,
+        spoiler: Boolean,
+        confirmDisclosure: Boolean = false,
+        signInStamp: Long? = null,
+    ): Result<WireReview>
 
     /** The work page: average rating, review count and the caller's own review. */
     public suspend fun workPage(workHash: String): Result<WireWorkPage>

@@ -12,6 +12,7 @@
 		13D8863E0E112DE606C1560D /* JSDomLib.swift in Sources */ = {isa = PBXBuildFile; fileRef = D17CBDA2661E4213983D2F80 /* JSDomLib.swift */; };
 		150698CA073E7EEFFABC2601 /* JavaScriptCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0650544E14A6630BFBC51175 /* JavaScriptCore.framework */; };
 		1F15ECB12EA964D55DE2ADB4 /* SilentWav.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA77CBABBA2554AA45298D0D /* SilentWav.swift */; };
+		30C287C28206C2038B99B81E /* AuthenticationServices.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3E4C626F6C1757CD77160296 /* AuthenticationServices.framework */; };
 		42CA47199FADE7B26705B52B /* SilentWav.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA77CBABBA2554AA45298D0D /* SilentWav.swift */; };
 		54BCAB350F7AA94A176465BD /* UserNotifications.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2427BA1695B2CF749A686803 /* UserNotifications.framework */; };
 		62BB6A47100FE8088732EF2C /* VolumeKeyLogicTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85359D2F1D926425AEE990D5 /* VolumeKeyLogicTests.swift */; };
@@ -63,6 +64,7 @@
 		1234B93552EDFD0F4E1BEFE4 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		2427BA1695B2CF749A686803 /* UserNotifications.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UserNotifications.framework; path = System/Library/Frameworks/UserNotifications.framework; sourceTree = SDKROOT; };
 		26CCA6FB059AEE9D02D6D578 /* Shinsou.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Shinsou.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		3E4C626F6C1757CD77160296 /* AuthenticationServices.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AuthenticationServices.framework; path = System/Library/Frameworks/AuthenticationServices.framework; sourceTree = SDKROOT; };
 		4312D99006921159A0800C44 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		450FD0B4BD0875569E7DC8F8 /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		5A0CA09CF92F32CCAD13D559 /* Shinsou.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Shinsou.entitlements; sourceTree = "<group>"; };
@@ -88,6 +90,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				30C287C28206C2038B99B81E /* AuthenticationServices.framework in Frameworks */,
 				150698CA073E7EEFFABC2601 /* JavaScriptCore.framework in Frameworks */,
 				AD6B591B0949F7E69DD0F607 /* LocalAuthentication.framework in Frameworks */,
 				DD6464B1E0DFC3D650F0417A /* Security.framework in Frameworks */,
@@ -124,6 +127,7 @@
 		5FC597A45320FDC98ED90B85 /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
+				3E4C626F6C1757CD77160296 /* AuthenticationServices.framework */,
 				0650544E14A6630BFBC51175 /* JavaScriptCore.framework */,
 				450FD0B4BD0875569E7DC8F8 /* libsqlite3.tbd */,
 				7E69591E6413F571C61BF418 /* LocalAuthentication.framework */,

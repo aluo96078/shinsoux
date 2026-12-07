@@ -15,6 +15,8 @@ targets:
     sources:
       - Shinsou
     dependencies:
+      # ASWebAuthenticationSession: the passkey sign-in hand-off (ADR-0015 §6.6).
+      - sdk: AuthenticationServices.framework
       - sdk: JavaScriptCore.framework
       - sdk: LocalAuthentication.framework
       - sdk: Security.framework

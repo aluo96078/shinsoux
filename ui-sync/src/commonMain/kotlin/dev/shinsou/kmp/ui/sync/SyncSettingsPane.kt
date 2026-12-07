@@ -1,5 +1,6 @@
 package dev.shinsou.kmp.ui.sync
 
+import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.ui.core.SettingsEdit
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -42,8 +43,34 @@ import dev.shinsou.kmp.sync.v3.ManualSyncResult
 import dev.shinsou.kmp.sync.v3.SyncApiException
 import dev.shinsou.kmp.sync.v3.SyncServerAddress
 import dev.shinsou.kmp.sync.v3.SyncServerAddressException
+import dev.shinsou.kmp.sync.v3.SyncSignInIncompleteException
 import dev.shinsou.kmp.sync.v3.SyncUiState
 import dev.shinsou.kmp.sync.v3.SyncAccount
+import dev.shinsou.kmp.sync.v3.SyncEncryption
+import dev.shinsou.kmp.sync.v3.e2ee.DisclosureRequiredException
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeSyncPausedException
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeUnlockException
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeUnlockFailure
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeUnsupportedStorageException
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeStateException
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeTransitionAbortedException
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeTransitionNeedsDecisionException
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeTransitionPausedException
+import dev.shinsou.kmp.sync.v3.e2ee.StagingQuotaException
+import dev.shinsou.kmp.sync.v3.e2ee.TransitionInProgressException
+import dev.shinsou.kmp.ui.sync.e2ee.E2eeCard
+import dev.shinsou.kmp.ui.sync.e2ee.E2eePasskeyHooks
+import dev.shinsou.kmp.ui.sync.e2ee.LocalE2eePasskeyHooks
+import dev.shinsou.kmp.ui.sync.e2ee.SyncPasskeyHooks
+import dev.shinsou.kmp.sync.v3.WireFeatures
+import dev.shinsou.kmp.sync.v3.passkey.PasskeyCancelledException
+import dev.shinsou.kmp.sync.v3.passkey.PasskeyException
+import dev.shinsou.kmp.sync.v3.passkey.PasskeyFailure
+import dev.shinsou.kmp.sync.v3.passkey.SyncPasskeyHost
+import androidx.compose.runtime.CompositionLocalProvider
+import dev.shinsou.kmp.ui.sync.e2ee.abortedText
+import dev.shinsou.kmp.ui.sync.e2ee.pausedText
+import dev.shinsou.kmp.ui.sync.e2ee.undecryptableWarning
 import dev.shinsou.kmp.sync.v3.SyncSharing
 import dev.shinsou.kmp.sync.v3.WireDevice
 import dev.shinsou.kmp.sync.v3.WireInstance
@@ -72,15 +99,23 @@ public fun <S> SyncSettingsPane(
         return
     }
     val state by sync.state.collectAsState()
-    SettingsList {
-        if (state.signedIn) {
-            item { SignedInSection(sync, state, kinds, onKindsChange) }
-            if (state.sharingEnabled) item { SharingSection(sync, copyText) }
-        } else {
-            item { SignedOutSection(sync, state) }
+    // 組合根沒有另外提供時，Passkey 動作直接接到同步服務；平台沒有 Passkey 元件時 supported 為 false。
+    val provided = LocalE2eePasskeyHooks.current
+    val hooks = remember(sync, provided) { provided ?: passkeyHooksOf(sync) }
+    CompositionLocalProvider(LocalE2eePasskeyHooks provides hooks) {
+        SettingsList {
+            if (state.signedIn) {
+                item { SignedInSection(sync, state, kinds, onKindsChange, copyText) }
+                if (state.sharingEnabled) item { SharingSection(sync, copyText) }
+            } else {
+                item { SignedOutSection(sync, state) }
+            }
         }
     }
 }
+
+/** 同步服務支援 Passkey 時，端對端加密 UI 的 Passkey 接點（[SyncPasskeyHooks]）。 */
+private fun passkeyHooksOf(sync: Any): E2eePasskeyHooks? = (sync as? SyncPasskeyHost)?.let { SyncPasskeyHooks(it.passkeys) }
 
 @Composable
 internal fun SyncCard(content: @Composable () -> Unit) {
@@ -120,7 +155,7 @@ private fun SignedOutSection(sync: SyncAccount, state: SyncUiState) {
             SyncCard {
                 Text(strings.text(StringKey.SIGNED_OUT), style = MaterialTheme.typography.titleMedium)
                 Text(
-                    strings.text(StringKey.THE_SERVER_ENDED_THIS_SESSION_YOUR_LIBRARY),
+                    strings.text(if (state.sessionExpiredUnconfirmed) StringKey.SYNC_SESSION_UNCONFIRMED else StringKey.THE_SERVER_ENDED_THIS_SESSION_YOUR_LIBRARY),
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
@@ -176,6 +211,7 @@ private fun SignedOutSection(sync: SyncAccount, state: SyncUiState) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 if (address.insecureLan) InsecureLanWarning()
+                if (state.credentialsUnprotected) UnprotectedCredentialsWarning()
             }
             SyncCard {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -237,6 +273,7 @@ private fun SignedOutSection(sync: SyncAccount, state: SyncUiState) {
                     )
                 }
                 ErrorText(error)
+                PasskeyButtons(sync, address, instance, busy, onBusy = { busy = it }, onError = { error = it })
                 Button(
                     enabled = !busy && username.isNotBlank() && password.isNotEmpty(),
                     onClick = {
@@ -263,6 +300,66 @@ private fun SignedOutSection(sync: SyncAccount, state: SyncUiState) {
             }
         }
     }
+}
+
+/** 「使用 Passkey 登入」與「用 Passkey 建立帳號」：伺服器開放 Passkey 且這個裝置能做瀏覽器交接時才顯示。 */
+@Composable
+private fun PasskeyButtons(
+    sync: SyncAccount,
+    address: SyncServerAddress,
+    instance: WireInstance,
+    busy: Boolean,
+    onBusy: (Boolean) -> Unit,
+    onError: (String?) -> Unit,
+) {
+    val passkeys = (sync as? SyncPasskeyHost)?.passkeys ?: return
+    if (!passkeys.passkeySupported || !instance.offersPasskeys) return
+    val strings = LocalShinsouStrings.current
+    val scope = rememberCoroutineScope()
+    fun start(action: suspend () -> Result<Unit>) {
+        onBusy(true)
+        onError(null)
+        scope.launch {
+            // 使用者關掉瀏覽器不算錯誤，回到原畫面即可。
+            action().onFailure { if (it !is PasskeyCancelledException) onError(it.userMessage(strings)) }
+            onBusy(false)
+        }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        OutlinedButton(enabled = !busy, onClick = { start { passkeys.signInWithPasskey(address) } }) {
+            Text(strings.text(StringKey.PASSKEY_SIGN_IN))
+        }
+        if (instance.features.passwordless && instance.registration != "closed") {
+            OutlinedButton(enabled = !busy, onClick = { start { passkeys.registerWithPasskey(address) } }) {
+                Text(strings.text(StringKey.PASSKEY_CREATE_ACCOUNT))
+            }
+        }
+        Text(
+            if (busy) strings.text(StringKey.PASSKEY_WAITING_FOR_BROWSER) else strings.text(StringKey.PASSKEY_BROWSER_NOTE),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun NoticeText(key: StringKey) {
+    Text(
+        LocalShinsouStrings.current.text(key),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.error,
+    )
+}
+
+/** This device keeps the sync credentials in a plain file (0600), not in a system secure store (ADR-0015 §11.15.6). */
+@Composable
+private fun UnprotectedCredentialsWarning() {
+    val strings = LocalShinsouStrings.current
+    Text(
+        strings.text(StringKey.SYNC_CREDENTIALS_UNPROTECTED),
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.error,
+    )
 }
 
 @Composable
@@ -317,7 +414,13 @@ private fun SyncKindsCard(kinds: SyncKindSettings, onChange: (SettingsEdit<SyncK
 }
 
 @Composable
-private fun SignedInSection(sync: SyncAccount, state: SyncUiState, kinds: SyncKindSettings, onKindsChange: (SettingsEdit<SyncKindSettings>) -> Unit) {
+private fun SignedInSection(
+    sync: SyncAccount,
+    state: SyncUiState,
+    kinds: SyncKindSettings,
+    onKindsChange: (SettingsEdit<SyncKindSettings>) -> Unit,
+    copyText: (label: String, text: String) -> Boolean,
+) {
     val strings = LocalShinsouStrings.current
     val scope = rememberCoroutineScope()
     var devices by remember { mutableStateOf<List<WireDevice>?>(null) }
@@ -327,9 +430,11 @@ private fun SignedInSection(sync: SyncAccount, state: SyncUiState, kinds: SyncKi
     var confirmLogout by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableStateOf(0) }
     var syncBusy by remember { mutableStateOf(false) }
+    var retryError by remember { mutableStateOf<String?>(null) }
+    var features by remember { mutableStateOf<WireFeatures?>(null) }
 
     // The operator can turn sharing on or off at any time; ask again whenever this page opens.
-    LaunchedEffect(state.serverUrl) { sync.refreshFeatures() }
+    LaunchedEffect(state.serverUrl) { features = sync.refreshFeatures().getOrNull() }
     LaunchedEffect(refreshTick, state.signedIn) {
         sync.listDevices().fold(
             onSuccess = { devices = it; deviceError = null },
@@ -352,6 +457,40 @@ private fun SignedInSection(sync: SyncAccount, state: SyncUiState, kinds: SyncKi
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (state.insecureLan) InsecureLanWarning()
+            if (state.credentialsUnprotected) UnprotectedCredentialsWarning()
+            if (state.credentialsUnsaved) NoticeText(StringKey.SYNC_CREDENTIALS_UNSAVED)
+            if (state.unverifiedCount > 0) {
+                Text(
+                    strings.text(StringKey.SYNC_UNVERIFIED_ITEMS, state.unverifiedCount.toString()),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (state.reconcileDeferred != null) {
+                Text(
+                    strings.text(StringKey.SYNC_RECONCILE_DEFERRED, state.unconfirmedCount.toString()),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                (sync as? SyncEncryption)?.let { encryption ->
+                    TextButton(
+                        onClick = {
+                            scope.launch {
+                                retryError = null
+                                // The result reaches the screen through the state (the count); a refusal or a failure is shown.
+                                runCatchingCancellable { encryption.e2ee.retryReconcile() }.onFailure { retryError = it.userMessage(strings) }
+                            }
+                        },
+                    ) { Text(strings.text(StringKey.SYNC_RECONCILE_RETRY)) }
+                    retryError?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error) }
+                }
+            }
+        }
+        // 端對端加密：只有同步服務本身支援加密（SyncEncryption）時才有這張卡。
+        (sync as? SyncEncryption)?.let { E2eeCard(it, copyText) }
+        // Passkey：伺服器開放時才有這張卡（清單、新增、改名、刪除，以及設定或移除密碼）。
+        (sync as? SyncPasskeyHost)?.takeIf { features?.passkeys == true }?.let { host ->
+            PasskeyCard(host.passkeys, sync as? SyncEncryption, LocalE2eePasskeyHooks.current, features?.passwordless == true)
         }
         SyncCard {
             Text(strings.text(StringKey.STATUS), style = MaterialTheme.typography.titleMedium)
@@ -369,6 +508,15 @@ private fun SignedInSection(sync: SyncAccount, state: SyncUiState, kinds: SyncKi
                 )
             }
             if (state.rejectedCount > 0) StatusLine(strings.text(StringKey.REJECTED_BY_THE_SERVER), state.rejectedCount.toString())
+            undecryptableWarning(state)?.let { warning ->
+                StatusLine(strings.text(StringKey.E2EE_UNDECRYPTABLE_FIELDS), warning.fields.toString())
+                StatusLine(strings.text(StringKey.E2EE_UNDECRYPTABLE_RECORDS), warning.records.toString())
+                Text(
+                    strings.text(StringKey.E2EE_UNDECRYPTABLE_WARNING),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             StatusLine(
                 strings.text(StringKey.LIVE_UPDATES),
                 if (state.streamConnected) strings.text(StringKey.CONNECTED) else strings.text(StringKey.NOT_CONNECTED),
@@ -537,6 +685,33 @@ internal fun Throwable.userMessage(strings: ShinsouStrings): String = when (this
         SyncServerAddressException.Reason.UNSUPPORTED_SCHEME -> strings.text(StringKey.USE_AN_HTTP_OR_HTTPS_ADDRESS)
         SyncServerAddressException.Reason.INVALID -> strings.text(StringKey.THIS_SERVER_ADDRESS_IS_NOT_VALID)
     }
+    is E2eeUnlockException -> strings.text(
+        when (failure) {
+            E2eeUnlockFailure.MalformedRecoveryKey -> StringKey.E2EE_ERROR_RECOVERY_KEY_MALFORMED
+            E2eeUnlockFailure.WrongKey -> StringKey.E2EE_ERROR_WRONG_KEY
+            E2eeUnlockFailure.NoSuchWrap -> StringKey.E2EE_ERROR_NO_SUCH_WRAP
+            E2eeUnlockFailure.KeyringMissing -> StringKey.E2EE_ERROR_KEYRING_MISSING
+            E2eeUnlockFailure.InvalidHandoff -> StringKey.E2EE_ERROR_INVALID_HANDOFF
+        },
+    )
+    is E2eeUnsupportedStorageException -> strings.text(StringKey.E2EE_ERROR_UNSUPPORTED_STORAGE_X, reason)
+    is E2eeStateException -> strings.text(StringKey.E2EE_ERROR_STATE)
+    is E2eeTransitionNeedsDecisionException -> strings.text(StringKey.E2EE_ERROR_TRANSITION_NEEDS_DECISION)
+    is E2eeTransitionPausedException -> pausedText(strings, reason)
+    is E2eeTransitionAbortedException -> abortedText(strings, reason)
+    is TransitionInProgressException -> strings.text(StringKey.E2EE_ERROR_TRANSITION_IN_PROGRESS_X, transition?.deviceName.orEmpty().ifBlank { "?" })
+    is StagingQuotaException -> strings.text(StringKey.E2EE_ERROR_STAGING_QUOTA)
+    is PasskeyException -> strings.text(
+        when (failure) {
+            PasskeyFailure.Unavailable -> StringKey.PASSKEY_ERROR_UNAVAILABLE
+            PasskeyFailure.Timeout -> StringKey.PASSKEY_ERROR_TIMEOUT
+            PasskeyFailure.PrfUnavailable -> StringKey.PASSKEY_ERROR_PRF_UNAVAILABLE
+            PasskeyFailure.Cancelled, PasskeyFailure.Protocol -> StringKey.PASSKEY_ERROR_PROTOCOL
+        },
+    )
+    is SyncSignInIncompleteException -> strings.text(StringKey.SYNC_SIGN_IN_INCOMPLETE)
+    is E2eeSyncPausedException -> strings.text(StringKey.E2EE_ERROR_SYNC_PAUSED)
+    is DisclosureRequiredException -> strings.text(StringKey.E2EE_ERROR_DISCLOSURE_REQUIRED)
     is SyncApiException -> if (isVersionIncompatible) {
         strings.text(StringKey.THIS_APP_AND_THE_SERVER_ARE_NOT)
     } else when (code) {
@@ -549,13 +724,35 @@ internal fun Throwable.userMessage(strings: ShinsouStrings): String = when (this
         "rate_limited" -> strings.text(StringKey.TOO_MANY_ATTEMPTS_TRY_AGAIN_LATER)
         "network" -> strings.text(StringKey.CANNOT_REACH_THE_SERVER_X, message.orEmpty())
         "forbidden" -> strings.text(StringKey.THE_SERVER_REFUSED_THIS_REQUEST)
-        "feature_disabled" -> strings.text(StringKey.SHARING_IS_TURNED_OFF_ON_THIS_SERVER)
+        "feature_disabled" -> if (message.orEmpty().contains("passkey", ignoreCase = true)) {
+            strings.text(StringKey.PASSKEY_ERROR_FEATURE_DISABLED)
+        } else {
+            strings.text(StringKey.SHARING_IS_TURNED_OFF_ON_THIS_SERVER)
+        }
+        "last_login_method" -> strings.text(StringKey.PASSKEY_ERROR_LAST_LOGIN_METHOD)
         "email_unverified" -> strings.text(StringKey.VERIFY_YOUR_EMAIL_ADDRESS_ON_THE_SERVER_2)
         "user_blocked" -> strings.text(StringKey.UNBLOCK_THIS_PERSON_FIRST)
         "share_refused" -> strings.text(StringKey.THIS_PERSON_DOES_NOT_ACCEPT_SHARES_FROM)
         "unknown_work" -> strings.text(StringKey.THIS_TITLE_HAS_NOT_REACHED_THE_SERVER)
         "quota_exceeded" -> strings.text(StringKey.YOUR_ACCOUNT_HAS_NO_ROOM_FOR_ANOTHER)
         "not_found" -> strings.text(StringKey.THIS_NO_LONGER_EXISTS_ON_THE_SERVER)
+        // `DELETE /devices/{id}` while the target signed in again (409): the list is read again by the caller, the user asks again.
+        "conflict" -> strings.text(StringKey.SYNC_DEVICE_STATE_CHANGED)
+        "e2ee_client_required" -> strings.text(StringKey.E2EE_ERROR_CLIENT_REQUIRED)
+        "e2ee_setup_required" -> strings.text(StringKey.E2EE_ERROR_SETUP_REQUIRED)
+        "keyring_conflict" -> strings.text(StringKey.E2EE_ERROR_KEYRING_CONFLICT)
+        "epoch_conflict" -> strings.text(StringKey.E2EE_ERROR_EPOCH_CONFLICT)
+        "e2ee_policy" -> strings.text(StringKey.E2EE_ERROR_POLICY)
+        "reauth_required" -> strings.text(StringKey.E2EE_ERROR_REAUTH_REQUIRED)
+        "e2ee_social_disabled" -> strings.text(StringKey.E2EE_ERROR_SOCIAL_DISABLED)
+        "e2ee_account" -> strings.text(StringKey.E2EE_ERROR_ACCOUNT)
+        "e2ee_not_enabled" -> strings.text(StringKey.E2EE_ERROR_NOT_ENABLED)
+        "transition_closed" -> strings.text(StringKey.E2EE_ERROR_TRANSITION_CLOSED)
+        "transition_id_conflict" -> strings.text(StringKey.E2EE_ERROR_TRANSITION_ID_CONFLICT)
+        "invalid_keyring" -> strings.text(StringKey.E2EE_ERROR_INVALID_KEYRING)
+        "e2ee_not_blinded" -> strings.text(StringKey.E2EE_ERROR_NOT_BLINDED)
+        "handoff_limit" -> strings.text(StringKey.E2EE_ERROR_HANDOFF_LIMIT)
+        "handoff_delivered" -> strings.text(StringKey.E2EE_ERROR_HANDOFF_DELIVERED)
         else -> message.orEmpty().ifBlank { code }
     }
     else -> message ?: strings.text(StringKey.SOMETHING_WENT_WRONG)

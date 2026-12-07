@@ -101,6 +101,7 @@ kotlin {
             dependencies {
                 implementation(libs.androidx.activity.compose)
                 implementation(libs.androidx.biometric)
+                implementation(libs.androidx.browser)
                 implementation(libs.androidx.webkit)
                 implementation(libs.androidx.work.runtime)
                 implementation(libs.android.avif)

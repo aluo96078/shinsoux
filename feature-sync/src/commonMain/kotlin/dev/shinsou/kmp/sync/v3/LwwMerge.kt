@@ -49,7 +49,20 @@ public object LwwMerge {
     private const val MAX_FIELDS: Int = 64
     private val FIELD_NAME = Regex("^[a-z][A-Za-z0-9]{0,63}$")
 
-    public fun compare(a: String, b: String): Int = SyncClock.parse(a).compareTo(SyncClock.parse(b))
+    /**
+     * Orders two clocks. A clock that does not parse (a value stored before clocks were validated, or one a server sent wrongly) sorts below every readable
+     * one and equal to another unreadable one, so a merge or a promotion never fails on it (ADR-0015 §11.18.1).
+     */
+    public fun compare(a: String, b: String): Int {
+        val x = runCatching { SyncClock.parse(a) }.getOrNull()
+        val y = runCatching { SyncClock.parse(b) }.getOrNull()
+        return when {
+            x == null && y == null -> 0
+            x == null -> -1
+            y == null -> 1
+            else -> x.compareTo(y)
+        }
+    }
 
     public fun merge(state: RecordState?, push: PushInput, nowMillis: Long): MergeOutcome {
         validate(push, nowMillis)?.let { return MergeOutcome.Rejected(it, state) }
