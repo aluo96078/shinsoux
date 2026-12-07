@@ -365,9 +365,10 @@ INSERT OR REPLACE INTO sync3_remote_key(kind, key, remote_key, ident_work) VALUE
 clearRemoteKeys:
 DELETE FROM sync3_remote_key;
 
--- A new epoch starts from nothing on the server: every field and removal register is sent again.
+-- A new epoch starts from nothing on the server: every field and removal register is sent again. Not the repository mirror
+-- (docs/architecture/0017): it never holds edits, and what goes up of a repository is planned from the intents alone.
 markAllFieldsDirty:
-UPDATE sync3_field SET dirty = 1;
+UPDATE sync3_field SET dirty = 1 WHERE kind <> 'repository';
 
 markAllRecordsDirty:
 UPDATE sync3_record SET
@@ -377,7 +378,24 @@ UPDATE sync3_record SET
   has_dirty = CASE
     WHEN del_clock IS NOT NULL OR EXISTS (
       SELECT 1 FROM sync3_field WHERE sync3_field.kind = sync3_record.kind AND sync3_field.key = sync3_record.key
-    ) THEN 1 ELSE 0 END;
+    ) THEN 1 ELSE 0 END
+WHERE kind <> 'repository';
+
+-- The account's copy of the repositories (docs/architecture/0017) after a reset: it describes an account that is gone.
+deleteRepositoryMirrorFields:
+DELETE FROM sync3_field WHERE kind = 'repository';
+
+deleteRepositoryMirrorRecords:
+DELETE FROM sync3_record WHERE kind = 'repository';
+
+-- A record whose projection has to run again (a category it names was bound again): its local edits stay as they are.
+requeueProjection:
+UPDATE sync3_record SET unapplied = 1, pending_reason = NULL WHERE kind = ? AND key = ?;
+
+-- Library records already projected whose categories may name [uuid] (the caller checks the JSON).
+appliedLibraryNamingCategory:
+SELECT r.key, f.value FROM sync3_record r JOIN sync3_field f ON f.kind = r.kind AND f.key = r.key
+WHERE r.kind = 'library' AND r.unapplied = 0 AND f.field = 'categoryIds' AND instr(f.value, ?) > 0;
 
 -- ---- E2EE transition journal (format 3) -----------------------------------------------------
 

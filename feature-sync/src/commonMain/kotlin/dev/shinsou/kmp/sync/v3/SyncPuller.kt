@@ -61,9 +61,15 @@ internal class SyncPullHooks(
 )
 
 /** Where a test makes the app "stop" in the middle of a prune ([SyncPuller.pruneFault]). */
+/** How many times phase one of a prune is chosen again when the library moved on while its candidates were chosen. */
+private const val PRUNE_ATTEMPTS = 3
+
 internal sealed interface PrunePoint {
     /** The candidates were replaced by their temporary tombstones (phase one is committed). */
     data object AfterMark : PrunePoint
+
+    /** The candidates are chosen and phase one is about to be written (docs/architecture/0017: the remap barrier is checked in its transaction). */
+    data object CandidatesChosen : PrunePoint
 
     /** [chunk] chunks were projected onto the library (counted from 1, over the whole projection). */
     data class AfterChunk(val chunk: Int) : PrunePoint
@@ -92,6 +98,7 @@ internal sealed interface ApplyPoint {
  * projects what is unapplied onto the library. Owns the "nothing changed since" apply marker.
  */
 @OptIn(ExperimentalUuidApi::class)
+@Suppress("LargeClass") // The pull, the projection and the two-phase prune of ADR-0015 with the repository mirror and remap barrier of docs/architecture/0017 share one state.
 internal class SyncPuller(
     private val context: SyncV3Context,
     private val tokens: SyncSessionTokens,
@@ -539,23 +546,7 @@ internal class SyncPuller(
         // A key whose server version could not be verified is never a candidate (§11.20).
         val protectedKeys = protect + store.clockUnverifiedKeys()
         val enabled = context.enabledKinds()
-        val newCategoryLinks = categoriesWithNewLocalLinks()
-        val marks = ArrayList<Pair<StoredRecord, String>>()
-        val drops = ArrayList<Pair<String, String>>()
-        // Every kind is reconciled, switches or not: a kind that is off would keep records the server already forgot, and switching
-        // it on later would push those stale records back. Records of a kind that is off are not
-        // projected, so they are simply dropped here; the others go through a removal first so the library follows.
-        for (candidate in pruneCandidates(seen, protectedKeys, newCategoryLinks)) {
-            if (candidate.kind in enabled) marks += candidate to clocks.nextClock() else drops += candidate.kind to candidate.key
-        }
-        val run = PruneRun(
-            runId = Uuid.random().toString(), serverUrl = context.baseUrl, userId = store.meta(META_USER_ID).orEmpty(),
-            epoch = context.e2ee.serverEpoch, change = finish?.reason?.name.orEmpty(), startedAt = nowMillis(), reconcile = finish,
-        )
-        // A replacement of the library that waits for its remap (docs/architecture/0017) changes what the candidates were judged on: nothing is
-        // decided from that snapshot, and no run is journaled; the obligation stays for the next cycle.
-        requireNoRemapWaiting()
-        pruneLog.begin(run, marks, drops)
+        val run = beginPrune(seen, protectedKeys, enabled, finish) ?: return false
         pruneFault?.invoke(PrunePoint.AfterMark)
         projectedChunks = 0
         applyUnappliedInternal(force = true)
@@ -565,12 +556,45 @@ internal class SyncPuller(
     }
 
     /**
+     * Phase one of [prune]: the candidates are chosen from one snapshot of the library, and the barrier of a whole replacement waiting for its remap
+     * (docs/architecture/0017), the check that the library is still at that snapshot and the writes of phase one are one transaction: a remap or an
+     * edit that comes in after the candidates were chosen either sees the run journaled or stops it from being journaled. A snapshot that moved on is
+     * judged again, [PRUNE_ATTEMPTS] times at most; null when it kept moving (nothing written; the obligation stays for a later round). A remap that
+     * waits ends the cycle deferred ([RemapPendingException]), nothing written.
+     */
+    private fun beginPrune(seen: Set<String>, protectedKeys: Set<Pair<String, String>>, enabled: Set<String>, finish: ReconcileDue?): PruneRun? {
+        repeat(PRUNE_ATTEMPTS) {
+            val snapshot = repository.currentSnapshot
+            val newCategoryLinks = categoriesWithNewLocalLinks(snapshot)
+            val marks = ArrayList<Pair<StoredRecord, String>>()
+            val drops = ArrayList<Pair<String, String>>()
+            // Every kind is reconciled, switches or not: a kind that is off would keep records the server already forgot, and switching
+            // it on later would push those stale records back. Records of a kind that is off are not
+            // projected, so they are simply dropped here; the others go through a removal first so the library follows.
+            for (candidate in pruneCandidates(seen, protectedKeys, newCategoryLinks, snapshot)) {
+                if (candidate.kind in enabled) marks += candidate to clocks.nextClock() else drops += candidate.kind to candidate.key
+            }
+            val run = PruneRun(
+                runId = Uuid.random().toString(), serverUrl = context.baseUrl, userId = store.meta(META_USER_ID).orEmpty(),
+                epoch = context.e2ee.serverEpoch, change = finish?.reason?.name.orEmpty(), startedAt = nowMillis(), reconcile = finish,
+            )
+            pruneFault?.invoke(PrunePoint.CandidatesChosen)
+            val begun = pruneLog.begin(run, marks, drops) {
+                requireNoRemapWaiting()
+                repository.currentSnapshot.revision == snapshot.revision
+            }
+            if (begun) return run
+        }
+        return null
+    }
+
+    /**
      * What the server no longer has and this device may drop: records not [seen] and not [protect]ed, without an edit made since the last sync (those
      * are pushed again). A category a title was just put into on this device is not removed under that association: it goes out again with it.
      */
-    private fun pruneCandidates(seen: Set<String>, protect: Set<Pair<String, String>>, newCategoryLinks: Set<String>): List<StoredRecord> {
+    private fun pruneCandidates(seen: Set<String>, protect: Set<Pair<String, String>>, newCategoryLinks: Set<String>, snapshot: AppSnapshot): List<StoredRecord> {
         // Marks of edits that could not be promoted into records yet (docs/architecture/0017): their records are kept too.
-        val pending = pendingEdits(repository.currentSnapshot)
+        val pending = pendingEdits(snapshot)
         return APPLY_ORDER.filter { it != SyncKinds.REPOSITORY }.flatMap { kind ->
             store.recordKeys(kind)
                 .filterNot { seenKey(kind, it) in seen || (kind to it) in protect || heldByServerBlinded(kind, it, seen) }
@@ -812,7 +836,12 @@ internal class SyncPuller(
                 val published = repository.replaceSnapshotFromSyncIfRevision(snapshot.revision, result.snapshot.withSyncApplyMarker(pass.passId, n)) {
                     store.transaction {
                         requireNoRemapWaiting()
-                        result.newBindings.forEach { (uuid, localId) -> store.bindCategory(localId, uuid) }
+                        result.newBindings.forEach { (uuid, localId) ->
+                            store.bindCategory(localId, uuid)
+                            // A category the account holds again (a prune here had removed it, its links with it): the titles whose unchanged
+                            // records name it were projected without it, and nothing else would project them again.
+                            store.requeueLibraryNamingCategory(uuid)
+                        }
                     }
                 }
                 if (published == null) return@repeat // a local edit won the race: recompute against the newer snapshot

@@ -179,14 +179,23 @@ internal class TransitionRequests(
  * 無法照原樣搬過去、又還沒獲得同意的紀錄不送，收集在 [TransitionRun.rejected]。省略的意圖在每個頂層上傳之前、逐筆結果在回應之後都寫進日誌
  * （ADR §11.13.3）：被中斷的批次由 [settleIntents] 重傳那幾筆。
  */
+@Suppress("LongParameterList") // The API, the bound requests, the journal, the timings, the progress sink and the repository gate.
 internal class TransitionStager(
     private val api: SyncApi,
     private val requests: TransitionRequests,
     private val journal: TransitionJournal,
     private val timings: TransitionTimings,
     private val publish: (SyncBinding, E2eeTransitionPhase) -> Unit,
+    /**
+     * Which of the repository addresses may be in what goes up (https, pinned, a public address: docs/architecture/0017), judged on the plaintext
+     * and asked again right before every HTTP attempt of a staged upload, whatever the encryption of the target.
+     */
+    private val repositoriesMayLeave: suspend (Set<String>) -> Set<String>,
 ) {
-    /** 一筆要上傳的暫存紀錄與它的來源；[scope] 是這筆成功暫存之後帳上的省略（null：沒有省略）。 */
+    /**
+     * 一筆要上傳的暫存紀錄與它的來源；[scope] 是這筆成功暫存之後帳上的省略（null：沒有省略）；[addresses] 是它帶上去的套件庫網址
+     * （建置時閘門放行的；每次送出前再問一次）。
+     */
     private class Staged(
         val source: WireRecord,
         val record: WireStagedRecord,
@@ -194,7 +203,11 @@ internal class TransitionStager(
         val localKey: String?,
         val scope: OmissionScope? = null,
         val auto: Boolean = false,
+        val addresses: Set<String> = emptySet(),
     )
+
+    /** The gate refused, right before an attempt, an address [moved] carry: they are not sent with it. */
+    private class AddressesMoved(val moved: Set<Staged>) : Exception("A repository address may no longer leave the device")
 
     /** 一輪的結果：是否有 `stale`／`source_missing`（要再來一輪），以及走過的來源鍵。 */
     private class Pass(val again: Boolean, val visited: Set<Pair<String, String>>)
@@ -271,7 +284,14 @@ internal class TransitionStager(
     }
 
     private suspend fun stageRecords(run: TransitionRun, records: List<WireRecord>, seen: MutableSet<Pair<String, String>>): Boolean {
-        val ready = records.mapNotNull { prepare(run, it, seen) }
+        // The addresses the page would carry are judged first, all at once and outside any transaction (the gate may wait on DNS and take locks).
+        val named = records.flatMapTo(HashSet()) { run.builder.addressesOf(it) }
+        val allowed = if (named.isEmpty()) emptySet() else repositoriesMayLeave(named)
+        val ready = try {
+            records.mapNotNull { prepare(run, it, seen, allowed::contains) }
+        } finally {
+            run.builder.forgetOpened()
+        }
         // What an earlier round could not locate goes on its own (each such batch has the whole bisection budget); the rest as usual.
         val (retrying, fresh) = ready.partition { run.deferred[it.source.kind to it.source.key]?.sourceSeq == it.source.seq }
         var again = false
@@ -283,7 +303,7 @@ internal class TransitionStager(
     }
 
     /** 這一筆要上傳什麼；null＝這一筆這一輪不送（還在等使用者，或需要使用者同意）。 */
-    private fun prepare(run: TransitionRun, source: WireRecord, seen: MutableSet<Pair<String, String>>): Staged? {
+    private fun prepare(run: TransitionRun, source: WireRecord, seen: MutableSet<Pair<String, String>>, mayLeave: (String) -> Boolean): Staged? {
         val key = source.kind to source.key
         val consent = run.consents[key]?.takeIf { it.sourceSeq == source.seq }
         val waiting = run.rejected[key]?.takeIf { it.serverRejected && it.seq == source.seq }
@@ -292,16 +312,24 @@ internal class TransitionStager(
         return when {
             consent?.serverRejected == true -> Staged(source, StagedRecordBuilder.omission(source), emptyList(), consent.localKey, OmissionScope.Whole)
             waiting != null -> null.also { seen += key } // refused by the server, still waiting for the user
-            else -> build(run, source, key, consent?.scope, seen)
+            else -> build(run, source, key, consent?.scope, seen, mayLeave)
         }
     }
 
-    private fun build(run: TransitionRun, source: WireRecord, key: Pair<String, String>, consent: OmissionScope?, seen: MutableSet<Pair<String, String>>): Staged? {
+    @Suppress("LongParameterList") // The source, its key, the user's consent, the round's seen set and the repository gate.
+    private fun build(
+        run: TransitionRun,
+        source: WireRecord,
+        key: Pair<String, String>,
+        consent: OmissionScope?,
+        seen: MutableSet<Pair<String, String>>,
+        mayLeave: (String) -> Boolean,
+    ): Staged? {
         run.rejected.remove(key)
-        return when (val built = run.builder.build(source, consent)) {
-            is StagedBuild.Ready -> Staged(source, built.record, built.works, built.localKey)
+        return when (val built = run.builder.build(source, consent, mayLeave)) {
+            is StagedBuild.Ready -> Staged(source, built.record, built.works, built.localKey, addresses = built.addresses)
             is StagedBuild.ReadyOmittingFields ->
-                Staged(source, built.record, built.works, built.localKey, OmissionScope.fields(built.fields))
+                Staged(source, built.record, built.works, built.localKey, OmissionScope.fields(built.fields), addresses = built.addresses)
             is StagedBuild.Omitted -> Staged(source, built.record, emptyList(), built.localKey, OmissionScope.Whole, built.auto)
             is StagedBuild.NeedsConsent -> {
                 run.rejected[key] = Rejection(built.item, source.seq, serverRejected = false, required = built.required)
@@ -385,14 +413,26 @@ internal class TransitionStager(
         val exhausted: Boolean get() = requests >= MAX_SPLIT_REQUESTS
     }
 
+    @Suppress("ReturnCount") // Answered, refused as a whole (split), or stopped by the gate (sent without what it refused).
     private suspend fun upload(run: TransitionRun, chunk: List<Staged>, budget: SplitBudget): List<WireStageResult> {
         val works = LinkedHashMap<String, WireWork>()
         chunk.forEach { staged -> staged.works.forEach { if (it.hash !in works) works[it.hash] = it } }
         val body = WireStageRequest(works.values.toList(), chunk.map { it.record })
+        val named = chunk.flatMapTo(HashSet()) { it.addresses }
         val response = try {
-            requests.send(run) { api.stageRecords(run.url, it, run.id, body) }
+            requests.send(run) { token ->
+                // Every attempt (a retry after a 401 or a network failure, each half of a split) asks the gate again on the plaintext first.
+                if (named.isNotEmpty()) {
+                    val allowed = repositoriesMayLeave(named)
+                    val moved = chunk.filterTo(HashSet()) { !allowed.containsAll(it.addresses) }
+                    if (moved.isNotEmpty()) throw AddressesMoved(moved)
+                }
+                api.stageRecords(run.url, token, run.id, body)
+            }
         } catch (expected: SyncApiException) {
             return splitUpload(run, chunk, expected, budget)
+        } catch (gate: AddressesMoved) {
+            return withoutMoved(run, chunk, gate.moved, budget)
         }
         if (response.results.size != chunk.size) {
             throw SyncApiException(HTTP_OK, "bad_response", "The server answered a different number of staged records than sent")
@@ -400,6 +440,17 @@ internal class TransitionStager(
         run.progress = response.progress.toProgress()
         publish(run.binding, E2eeTransitionPhase.Staging(run.to, run.progress))
         return response.results
+    }
+
+    /**
+     * What the gate refused right before an attempt is not sent: those records are `deferred` (built again, and judged again, by the next round,
+     * where an address that still may not leave is taken out or asks the user), and the rest goes on its own.
+     */
+    private suspend fun withoutMoved(run: TransitionRun, chunk: List<Staged>, moved: Set<Staged>, budget: SplitBudget): List<WireStageResult> {
+        val rest = chunk.filterNot { it in moved }
+        val sent = if (rest.isEmpty()) emptyList() else upload(run, rest, budget)
+        var next = 0
+        return chunk.map { staged -> if (staged in moved) WireStageResult(staged.source.kind, staged.source.key, DEFERRED) else sent[next++] }
     }
 
     /** Writes down what a part of a bisected upload has settled: the ones that went through and the located culprits (by the source version). */

@@ -28,6 +28,9 @@ private const val HTTP_UNPROCESSABLE = 422
 private const val HTTP_TOO_LARGE = 413
 private const val HTTP_OK = 200
 
+/** How many rounds of one push the repository gate may stop by changing its answer before the push waits for the next cycle. */
+private const val MAX_GATE_MOVES = 4
+
 /**
  * The push side: sends promoted records and work descriptors, and records what the server refused.
  *
@@ -205,10 +208,16 @@ internal class SyncPusher(
         var accepted = 0
         var parked = 0
         var unlocated = 0
+
+        /** An attempt of this round found the gate's answer changed: nothing of that batch went. */
+        var gateMoved = false
         val ingestible = ArrayList<WireRecord>()
     }
 
-    /** The gate's answer changed between the first try of a request and its retry after a 401: nothing is sent, the records stay queued. */
+    /**
+     * The gate's answer changed between the build of a batch and one of its HTTP attempts (a token refresh, a split after a whole-batch refusal,
+     * the retry after a 401): nothing is sent, the records stay queued and are prepared (and judged) again.
+     */
     private class GateMoved : Exception("A repository address may no longer leave the device")
 
     @Suppress("CyclomaticComplexMethod") // The push loop of ADR-0015 (deferral, bisect) with the held packages of docs/architecture/0017.
@@ -225,6 +234,7 @@ internal class SyncPusher(
         // Packages whose repository may not leave this device for now (docs/architecture/0017): they stay queued, and this round goes on after them.
         val held = HashSet<Pair<String, String>>()
         var deferredRound = false
+        var gateMoves = 0
         while (true) {
             // A key whose server version cannot be verified keeps its pending edit but is not pushed this round (§11.20): a receipt that cannot be read must not
             // hold the cycle in a loop, and every other record goes on.
@@ -249,6 +259,9 @@ internal class SyncPusher(
             applied += round.applied
             if (round.ingestible.isNotEmpty()) puller.ingest(round.ingestible, null)
             // A round that did nothing (every candidate still unlocated) ends the cycle's push: the next one goes on from what is persisted.
+            // A batch the gate stopped (an address that may no longer leave) is prepared again by the next round, but not without end against
+            // an answer that keeps changing: past [MAX_GATE_MOVES] the next cycle goes on from what is queued.
+            if (round.gateMoved && ++gateMoves >= MAX_GATE_MOVES) break
             if (round.accepted + round.parked == 0 && fresh.isEmpty()) break
         }
         return applied
@@ -257,22 +270,23 @@ internal class SyncPusher(
     /**
      * Sends [group] as one push. A batch the server refuses as a whole (422, or 413 for its size) is bisected until the culprit is alone
      * (it is then parked: nobody else is held back by it) within [budget]; what is not located by then is deferred (persisted, §11.14.9).
-     * An accepted half is settled at once, so a later failure never loses it. The retry after a 401 asks the gate again first: an address
-     * that may no longer leave stops the request (docs/architecture/0017 I1).
+     * An accepted half is settled at once, so a later failure never loses it. Every HTTP attempt asks the gate again first, once the session
+     * it goes under is in hand (a refresh may have waited on the network), the first one of each half of a split and the retry after a 401
+     * included: an address that may no longer leave stops the request (docs/architecture/0017 I1, I9).
      */
     private suspend fun pushLocating(group: List<Prepared>, run: PushRun) {
         val request = WirePushRequest(Uuid.random().toString(), context.pushSince, group.mapNotNull { it.work }.distinctBy { it.hash }, group.map { it.wire })
         val named = group.flatMapTo(HashSet()) { it.named }
-        var tries = 0
         val response = try {
             tokens.withSessionRequest(
                 build = {
-                    if (tries++ > 0 && named.isNotEmpty() && !repositoriesMayLeave(named).allowed.containsAll(named)) throw GateMoved()
+                    if (named.isNotEmpty() && !repositoriesMayLeave(named).allowed.containsAll(named)) throw GateMoved()
                     request
                 },
                 send = { url, token, made -> api.push(url, token, made, run.gate.epochState) },
             )
         } catch (_: GateMoved) {
+            run.round.gateMoved = true
             return // nothing went: the records are prepared again (and judged again) by the next round
         } catch (refused: SyncApiException) {
             // Anything but a refusal of the whole batch (including the account's state having moved, 409) is the cycle's to deal with.

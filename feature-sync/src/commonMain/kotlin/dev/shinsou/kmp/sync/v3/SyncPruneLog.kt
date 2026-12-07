@@ -72,9 +72,11 @@ internal class PruneLog(private val store: SyncV3Store, private val finishOwn: (
     fun current(): PruneRun? =
         store.meta(META_PRUNE_RUN)?.let { runCatching { SyncWireJson.decodeFromString(PruneRun.serializer(), it) }.getOrNull() }
 
-    /** 第一階段（原子）：[marks] 是 (原始紀錄, 暫用墓碑的時鐘)；[drops] 是種類關閉而直接刪除的紀錄（不投影，不進 `sync3_prune`）。 */
-    fun begin(run: PruneRun, marks: List<Pair<StoredRecord, String>>, drops: List<Pair<String, String>>) {
+    /** 第一階段（原子）：[stillValid] 在同一個交易內先判斷候選的依據是否仍成立（否則什麼都不寫，回傳 false）；[marks] 是 (原始紀錄, 暫用墓碑的時鐘)；[drops] 是種類關閉而直接刪除的紀錄（不投影，不進 `sync3_prune`）。 */
+    fun begin(run: PruneRun, marks: List<Pair<StoredRecord, String>>, drops: List<Pair<String, String>>, stillValid: () -> Boolean = { true }): Boolean =
         store.transaction {
+            // What the candidates were judged on is checked in the transaction that writes them (docs/architecture/0017): false, nothing written.
+            if (!stillValid()) return@transaction false
             store.setMeta(META_PRUNE_RUN, SyncWireJson.encodeToString(PruneRun.serializer(), run))
             for ((record, tick) in marks) {
                 queries.putPrune(
@@ -89,8 +91,8 @@ internal class PruneLog(private val store: SyncV3Store, private val finishOwn: (
                 )
             }
             drops.forEach { (kind, key) -> store.deleteRecord(kind, key) }
+            true
         }
-    }
 
     /**
      * 第二階段（規則表，§11.14.4）。`now` 是這一列現在的同步紀錄：

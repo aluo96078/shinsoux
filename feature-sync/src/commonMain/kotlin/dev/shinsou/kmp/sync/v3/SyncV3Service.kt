@@ -180,7 +180,7 @@ public class SyncV3Service internal constructor(
     /** The times a cycle was scheduled for (a deferred reconciliation's retry); for tests. */
     @Volatile internal var scheduledForTest: List<Long> = emptyList()
 
-    private val e2eeHooks = SyncE2eeHooks(cycleLocker, puller, clocks, transitionWait, publisher) {
+    private val e2eeHooks = SyncE2eeHooks(cycleLocker, puller, clocks, transitionWait, publisher, { urls -> leaving.mayLeave(urls).allowed }) {
         if (!requestedSyncsPausedForTest) scope.launch { syncQueued() }
     }.also { hooks ->
         // A deferred reconciliation's retry time: one cycle then, for the sign-in that asked (another one is not woken by it); a later request replaces an earlier one.

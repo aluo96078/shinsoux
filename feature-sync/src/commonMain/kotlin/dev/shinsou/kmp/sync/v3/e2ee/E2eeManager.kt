@@ -70,6 +70,12 @@ internal interface E2eeHooks {
 
     /** A cycle is wanted at [atMillis] (the retry time of a deferred reconciliation), bound to the sign-in of the call; a later call replaces an earlier one. */
     fun scheduleAt(atMillis: Long) {}
+
+    /**
+     * The members of [urls] that may be in what goes up (https, pinned to a publisher, a public address: docs/architecture/0017), judged on the
+     * plaintext; the staged records of a transition ask it as the push does. A failure to ask refuses them all.
+     */
+    suspend fun repositoriesMayLeave(urls: Set<String>): Set<String>
 }
 
 /** [E2eeManager] 的選項：密語的 Argon2id 參數、轉換日誌（預設由它自己建立；要和同步週期共用時傳入）與鎖內的時限。 */

@@ -1048,6 +1048,32 @@ class SyncV3RepositoryReviewTest {
     }
 
     @Test
+    fun aRemapThatStartsWaitingAfterThePruneChoseItsCandidatesStopsItBeforeAnythingIsJournaled() = runBlocking<Unit> {
+        val server = fakeServer()
+        val (b, a, x, categoryId) = removedAndNew(server)
+        try {
+            // Between the choice of the candidates and phase one, a whole replacement of the library starts waiting for its remap.
+            b.service.pullerForTest.pruneFault = { point ->
+                if (point == PrunePoint.CandidatesChosen) {
+                    b.service.pullerForTest.pruneFault = null
+                    val entry = RemapEntry(b.repository.currentSnapshot.revision + 1, "elsewhere", listOf(categoryId), emptyList(), emptyList(), whole = true)
+                    b.store.setMeta(SyncV3Service.META_PENDING_REMAP, RemapJournal.encode(listOf(entry)))
+                }
+            }
+            assertFalse(b.sync(), "the cycle ends deferred")
+            assertFalse(b.pruneJournaled(), "no run was journaled on candidates the remap may have changed")
+            assertTrue(b.repository.currentSnapshot.mangas.single { it.id == x }.favorite, "nothing was removed")
+            assertTrue(b.resyncOwed(), "the obligation stays")
+            b.store.setMeta(SyncV3Service.META_PENDING_REMAP, null)
+            assertTrue(b.sync())
+            assertFalse(b.resyncOwed())
+            assertFalse(b.repository.currentSnapshot.mangas.single { it.id == x }.favorite, "the prune went through once nothing waits")
+        } finally {
+            a.close(); b.close()
+        }
+    }
+
+    @Test
     fun anEditMadeWhileTheSourceOfAnotherTitleIsBeingResolvedKeepsTheTitleTheAccountLost() = runBlocking<Unit> {
         val server = fakeServer()
         val (b, a, x, categoryId) = removedAndNew(server)
@@ -1322,7 +1348,13 @@ class SyncV3RepositoryReviewTest {
         val server = fakeServer()
         val (b, a, _, categoryId) = removedAndNew(server)
         try {
+            // A title of the category, its link synced (the resync of X goes with this cycle).
+            assertTrue(b.sync())
+            val y = b.repository.currentSnapshot.mangas.single { it.title == "Y" }.id
+            b.repository.setMangaCategories(y, listOf(categoryId))
+            assertTrue(b.sync())
             val key = assertNotNull(b.store.categoryUuid(categoryId))
+            assertTrue(server.accountRecords("alice").getValue(SyncKinds.LIBRARY to workHash("book-y")).fields.getValue("categoryIds").value.toString().contains(key))
             val held = assertNotNull(b.store.loadRecord(SyncKinds.CATEGORY, key)).state.fields.mapValues { it.value.value }
             server.deleteRecord("alice", SyncKinds.CATEGORY, key, "${now()}:0:other")
             server.purgeRecord("alice", SyncKinds.CATEGORY, key)
@@ -1337,6 +1369,46 @@ class SyncV3RepositoryReviewTest {
             assertTrue(b.sync())
             val back = assertNotNull(b.repository.currentSnapshot.categories.firstOrNull { it.name == "Reading" }, "the category is back")
             assertEquals(back.id, b.store.categoryLocalId(key), "bound to the one that is there")
+            assertTrue(
+                b.repository.currentSnapshot.mangaCategories.any { it.mangaId == y && it.categoryId == back.id },
+                "and the title the account holds in it is in it again",
+            )
+        } finally {
+            a.close(); b.close()
+        }
+    }
+
+    @Test
+    fun aTitleMovedHereWhileItsCategoryWasGoneStaysWhereTheUserPutItWhenTheCategoryComesBack() = runBlocking<Unit> {
+        val server = fakeServer()
+        val (b, a, _, categoryId) = removedAndNew(server)
+        try {
+            // A title of the category, its link synced (the resync of X goes with this cycle).
+            assertTrue(b.sync())
+            val y = b.repository.currentSnapshot.mangas.single { it.title == "Y" }.id
+            b.repository.setMangaCategories(y, listOf(categoryId))
+            assertTrue(b.sync())
+            val key = assertNotNull(b.store.categoryUuid(categoryId))
+            assertTrue(server.accountRecords("alice").getValue(SyncKinds.LIBRARY to workHash("book-y")).fields.getValue("categoryIds").value.toString().contains(key))
+            val held = assertNotNull(b.store.loadRecord(SyncKinds.CATEGORY, key)).state.fields.mapValues { it.value.value }
+            server.deleteRecord("alice", SyncKinds.CATEGORY, key, "${now()}:0:other")
+            server.purgeRecord("alice", SyncKinds.CATEGORY, key)
+            server.raiseFloor("alice")
+            b.service.onEntitiesRemoved = { throw java.io.IOException("the cycle stopped") }
+            assertFalse(b.sync())
+            b.service.onEntitiesRemoved = {}
+            assertTrue(b.repository.currentSnapshot.categories.none { it.id == categoryId }, "the category is gone here")
+            // Merged with ADR-0015: the prune's projection (its first phase, journaled in `prune.run`) already let the binding go with the
+            // category; the stopped run is finished forward by the next cycle. What counts is that the category comes back bound.
+            // The user moves the title to another category before the cycle that brings the category back: that move is not undone.
+            val elsewhere = b.repository.createCategory("Elsewhere")
+            b.repository.setMangaCategories(y, listOf(elsewhere.id))
+            server.putRecord("alice", SyncKinds.CATEGORY, key, held) // the account holds it again, with the same content
+            assertTrue(b.sync())
+            val back = assertNotNull(b.repository.currentSnapshot.categories.firstOrNull { it.name == "Reading" }, "the category is back")
+            assertEquals(back.id, b.store.categoryLocalId(key), "bound to the one that is there")
+            val links = b.repository.currentSnapshot.mangaCategories.filter { it.mangaId == y }.map { it.categoryId }
+            assertEquals(listOf(elsewhere.id), links, "the title stays where the user put it")
         } finally {
             a.close(); b.close()
         }
@@ -1382,7 +1454,12 @@ class SyncV3RepositoryReviewTest {
     // ---- the ninth review ---------------------------------------------------------------------------------------------
 
     /** The account lost the category B holds ("Reading"); a resync of B stops after the category is gone locally and before its record is. */
-    private suspend fun categoryGoneAndStopped(server: FakeSyncServer, storage: Boolean = false): Triple<RemovedAndNew, String, Map<String, kotlinx.serialization.json.JsonElement>> {
+    /** [stop]: where the prune is stopped instead of right after its entities were removed and flushed (a [PrunePoint] of the puller). */
+    private suspend fun categoryGoneAndStopped(
+        server: FakeSyncServer,
+        storage: Boolean = false,
+        stop: ((PrunePoint) -> Boolean)? = null,
+    ): Triple<RemovedAndNew, String, Map<String, kotlinx.serialization.json.JsonElement>> {
         val setup = removedAndNew(server, storage)
         val b = setup.b
         val key = assertNotNull(b.store.categoryUuid(setup.categoryId))
@@ -1390,9 +1467,14 @@ class SyncV3RepositoryReviewTest {
         server.deleteRecord("alice", SyncKinds.CATEGORY, key, "${now()}:0:other")
         server.purgeRecord("alice", SyncKinds.CATEGORY, key)
         server.raiseFloor("alice")
-        b.service.onEntitiesRemoved = { throw java.io.IOException("the cycle stopped") }
+        if (stop == null) {
+            b.service.onEntitiesRemoved = { throw java.io.IOException("the cycle stopped") }
+        } else {
+            b.service.pullerForTest.pruneFault = { point -> if (stop(point)) throw java.io.IOException("the cycle stopped") }
+        }
         assertFalse(b.sync())
         b.service.onEntitiesRemoved = {}
+        b.service.pullerForTest.pruneFault = null
         assertTrue(b.repository.currentSnapshot.categories.none { it.id == setup.categoryId })
         assertTrue(b.pruneJournaled(), "the journal says what was being removed")
         return Triple(setup, key, held)
@@ -1778,15 +1860,16 @@ class SyncV3RepositoryReviewTest {
     @Test
     fun aJournalThatIsSettledTwiceOrStopsHalfWayConverges() = runBlocking<Unit> {
         val server = fakeServer()
-        val (setup, oldKey, _) = categoryGoneAndStopped(server, storage = true)
+        // Merged with ADR-0015: the prune is stopped after its projection was published and before it reached the disk, so settling its
+        // journal (`prune.run`) at the start of the next cycle has to write the snapshot first.
+        val (setup, oldKey, _) = categoryGoneAndStopped(server, storage = true, stop = { it == PrunePoint.AfterChunk(1) })
         val (b, a) = setup.b to setup.a
         try {
             val fresh = b.repository.createCategory("New")
             // The snapshot cannot be written: the cycle stops before it promotes anything, the journal stays.
             b.onPersist = { throw java.io.IOException("the disk is full (injected)") }
-            b.sync()
-            // Merged with ADR-0015: the stopped prune is settled by its own journal (`prune.run`) at the start of a cycle, and whether this cycle
-            // ends as a failure depends on whether it had to write the snapshot; what matters is that nothing went up under the old uuid.
+            assertFalse(b.sync(), "the write failed: the cycle fails")
+            assertTrue(b.pruneJournaled(), "and the journal is kept")
             assertNull(server.accountRecords("alice")[SyncKinds.CATEGORY to oldKey], "and nothing was promoted under the old uuid")
             b.onPersist = null
             assertTrue(b.sync())

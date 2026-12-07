@@ -11,14 +11,18 @@ internal interface CycleLocker {
 }
 
 /** What the encryption lifecycle ([dev.shinsou.kmp.sync.v3.e2ee.E2eeManager]) needs from the sync cycle, as [SyncV3Service] provides it. */
+@Suppress("LongParameterList") // One parameter per thing the encryption lifecycle needs from the cycle, the repository gate included.
 internal class SyncE2eeHooks(
     private val locker: CycleLocker,
     private val puller: SyncPuller,
     override val clocks: SyncClockKeeper,
     private val wait: suspend (Long) -> Unit,
     private val publisher: SyncStatePublisher,
+    private val mayLeave: suspend (Set<String>) -> Set<String>,
     private val syncRequest: () -> Unit,
 ) : E2eeHooks {
+    override suspend fun repositoriesMayLeave(urls: Set<String>): Set<String> = mayLeave(urls)
+
     override suspend fun <T> withCycleLock(block: suspend () -> T): T = locker.locked(block)
 
     override fun holdsCycleLock(): Boolean = locker.isLocked()

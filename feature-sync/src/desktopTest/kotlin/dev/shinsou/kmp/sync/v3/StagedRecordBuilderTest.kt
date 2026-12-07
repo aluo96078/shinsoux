@@ -21,6 +21,9 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+/** The repository gate of these cases: every address may leave (the gate itself is covered by the transition tests). */
+private val ALL_MAY_LEAVE: (String) -> Boolean = { true }
+
 /**
  * ADR-0015 §11.13.3 (H1): the builder works out every problem of a record at once and decides by the consent the user gave for exactly
  * that version. A consent for fields is never widened to the whole record, and a whole-record problem is asked once, as a whole.
@@ -69,7 +72,7 @@ class StagedRecordBuilderTest {
     fun aWholeRecordProblemAndAnUnreadableFieldAreOneQuestionAboutTheWholeRecord() {
         val record = blindedRecord(workOf("w1", "Bad cover", cover = "http://insecure.example/c.jpg"), corrupt = true)
 
-        val asked = assertIs<StagedBuild.NeedsConsent>(leavingBlinded.build(record, null))
+        val asked = assertIs<StagedBuild.NeedsConsent>(leavingBlinded.build(record, null, ALL_MAY_LEAVE))
 
         assertEquals(OmissionScope.Whole, asked.required)
         assertTrue(asked.item.fields.isEmpty(), "the item is the whole record, not its field")
@@ -81,7 +84,7 @@ class StagedRecordBuilderTest {
     fun aConsentForFieldsNeverBecomesAWholeOmission() {
         val record = blindedRecord(workOf("w1", "Bad cover", cover = "http://insecure.example/c.jpg"), corrupt = true)
 
-        val fieldsConsent = leavingBlinded.build(record, OmissionScope.fields(listOf("addedAt")))
+        val fieldsConsent = leavingBlinded.build(record, OmissionScope.fields(listOf("addedAt")), ALL_MAY_LEAVE)
 
         val asked = assertIs<StagedBuild.NeedsConsent>(fieldsConsent, "what the user agreed to is not what is needed now: asked again")
         assertEquals(OmissionScope.Whole, asked.required)
@@ -91,7 +94,7 @@ class StagedRecordBuilderTest {
     fun aWholeConsentIsHonouredAsTheUserSawIt() {
         val record = blindedRecord(workOf("w1", "Bad cover", cover = "http://insecure.example/c.jpg"), corrupt = true)
 
-        val omitted = assertIs<StagedBuild.Omitted>(leavingBlinded.build(record, OmissionScope.Whole))
+        val omitted = assertIs<StagedBuild.Omitted>(leavingBlinded.build(record, OmissionScope.Whole, ALL_MAY_LEAVE))
 
         assertTrue(omitted.record.omit == true)
         assertEquals(false, omitted.auto)
@@ -102,27 +105,27 @@ class StagedRecordBuilderTest {
     fun onlyUnreadableFieldsAreAskedAsThoseFieldsAndTheExactConsentLeavesOnlyThem() {
         val record = blindedRecord(workOf("w2", "Fine"), corrupt = true)
 
-        val asked = assertIs<StagedBuild.NeedsConsent>(leavingBlinded.build(record, null))
+        val asked = assertIs<StagedBuild.NeedsConsent>(leavingBlinded.build(record, null, ALL_MAY_LEAVE))
         assertEquals(OmissionScope.fields(listOf("addedAt")), asked.required)
         assertEquals(listOf("addedAt"), asked.item.fields)
 
-        val ready = assertIs<StagedBuild.ReadyOmittingFields>(leavingBlinded.build(record, OmissionScope.fields(listOf("addedAt"))))
+        val ready = assertIs<StagedBuild.ReadyOmittingFields>(leavingBlinded.build(record, OmissionScope.fields(listOf("addedAt")), ALL_MAY_LEAVE))
         assertEquals(setOf("addedAt"), ready.fields)
         assertEquals(listOf("addedAt"), ready.record.omitFields)
         assertNull(ready.record.fields?.get("addedAt"), "the unreadable field is not staged")
 
         // Another set of fields than the one the user saw is not his consent.
-        assertIs<StagedBuild.NeedsConsent>(leavingBlinded.build(record, OmissionScope.fields(listOf("somethingElse"))))
+        assertIs<StagedBuild.NeedsConsent>(leavingBlinded.build(record, OmissionScope.fields(listOf("somethingElse")), ALL_MAY_LEAVE))
         // He agreed to the whole record: that is what happens, no less and no more.
-        assertIs<StagedBuild.Omitted>(leavingBlinded.build(record, OmissionScope.Whole))
+        assertIs<StagedBuild.Omitted>(leavingBlinded.build(record, OmissionScope.Whole, ALL_MAY_LEAVE))
     }
 
     @Test
     fun aRecordWithNothingWrongIsStagedWhateverConsentIsLyingAround() {
         val record = blindedRecord(workOf("w3", "Fine"), corrupt = false)
 
-        assertIs<StagedBuild.Ready>(leavingBlinded.build(record, null))
-        assertIs<StagedBuild.Ready>(leavingBlinded.build(record, OmissionScope.Whole))
+        assertIs<StagedBuild.Ready>(leavingBlinded.build(record, null, ALL_MAY_LEAVE))
+        assertIs<StagedBuild.Ready>(leavingBlinded.build(record, OmissionScope.Whole, ALL_MAY_LEAVE))
     }
 
     @Test
@@ -131,13 +134,13 @@ class StagedRecordBuilderTest {
             kind = SyncKinds.LIBRARY, key = oldBlinded.wireKey(SyncKinds.LIBRARY, "unknown"), seq = 4,
             deleted = WireDeleted(true, clock), cleared = clock,
         )
-        val auto = assertIs<StagedBuild.Omitted>(leavingBlinded.build(tombstone, null))
+        val auto = assertIs<StagedBuild.Omitted>(leavingBlinded.build(tombstone, null, ALL_MAY_LEAVE))
         assertTrue(auto.auto)
 
         val unreadable = blindedRecord(workOf("w4", "Fine"), corrupt = false).let {
             it.copy(fields = JsonObject(it.fields + (SyncCipher.IDENT_FIELD to tampered(it.fields.getValue(SyncCipher.IDENT_FIELD)))))
         }
-        val asked = assertIs<StagedBuild.NeedsConsent>(leavingBlinded.build(unreadable, null))
+        val asked = assertIs<StagedBuild.NeedsConsent>(leavingBlinded.build(unreadable, null, ALL_MAY_LEAVE))
         assertEquals(OmissionScope.Whole, asked.required)
         assertEquals(E2eeRejectionReason.Undecryptable, asked.item.reason)
     }
@@ -153,8 +156,8 @@ class StagedRecordBuilderTest {
             deleted = WireDeleted(false, clock),
         )
 
-        val asked = assertIs<StagedBuild.NeedsConsent>(toBlinded.build(record, null))
+        val asked = assertIs<StagedBuild.NeedsConsent>(toBlinded.build(record, null, ALL_MAY_LEAVE))
         assertEquals(OmissionScope.fields(listOf("addedAt")), asked.required)
-        assertIs<StagedBuild.ReadyOmittingFields>(toBlinded.build(record, asked.required))
+        assertIs<StagedBuild.ReadyOmittingFields>(toBlinded.build(record, asked.required, ALL_MAY_LEAVE))
     }
 }

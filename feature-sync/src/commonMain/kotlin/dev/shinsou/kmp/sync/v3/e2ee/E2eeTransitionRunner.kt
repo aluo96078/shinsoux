@@ -58,7 +58,7 @@ internal class E2eeTransitionRunner(
     private val api = context.api
     private val timings = links.timings
     private val requests = TransitionRequests(context, tokens, journal, hooks::pause)
-    private val stager = TransitionStager(api, requests, journal, timings, ::publishFor)
+    private val stager = TransitionStager(api, requests, journal, timings, ::publishFor) { urls -> hooks.repositoriesMayLeave(urls) }
     private val settler = TransitionSettler(
         context, tokens, keyStore, journal, hooks,
         SettlerDeps(requests, timings, SettlerEffects(::publish, links.reconcile, links.protect, links.refreshLocked)),

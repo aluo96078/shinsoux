@@ -22,7 +22,9 @@ import dev.shinsou.kmp.sync.v3.sql.SyncV3Database
 import dev.shinsou.kmp.sync.v3.sql.SyncV3Queries
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * One locally observed change that has not been turned into a pushable record yet.
@@ -341,8 +343,11 @@ internal class SyncV3Store(private val driver: SqlDriver) {
     ): PushableBatch {
         val freshAfter = cursor.fresh
         val dueAfter = cursor.due
+        // The repository mirror is never part of this queue: what goes up of a repository is planned from its intent alone, through the
+        // repository gate (docs/architecture/0017, [planRepository]); a dirty mark there (an old version, a reset) must not send it as is.
+        val kinds = excluded + SyncKinds.REPOSITORY
         val fresh = namedQuery(
-            RECORD_SELECT + " WHERE has_dirty = 1 AND reject_reason IS NULL${notIn(excluded)}${pastClause(freshAfter)} ORDER BY kind, key LIMIT ?",
+            RECORD_SELECT + " WHERE has_dirty = 1 AND reject_reason IS NULL${notIn(kinds)}${pastClause(freshAfter)} ORDER BY kind, key LIMIT ?",
             "sync3_record",
             1 + cursorParameters(freshAfter),
             { bindCursor(freshAfter); bindLong(cursorParameters(freshAfter), limit.toLong()) },
@@ -350,7 +355,7 @@ internal class SyncV3Store(private val driver: SqlDriver) {
         val due = ArrayList<StoredRecord>()
         if (fresh.size < limit) {
             namedQuery(
-                RECORD_SELECT + " WHERE has_dirty = 1 AND reject_reason IS NOT NULL${notIn(excluded)}${pastClause(dueAfter)} ORDER BY kind, key",
+                RECORD_SELECT + " WHERE has_dirty = 1 AND reject_reason IS NOT NULL${notIn(kinds)}${pastClause(dueAfter)} ORDER BY kind, key",
                 "sync3_record",
                 cursorParameters(dueAfter),
                 { bindCursor(dueAfter) },
@@ -816,7 +821,35 @@ internal class SyncV3Store(private val driver: SqlDriver) {
             queries.markAllFieldsDirty().value
             queries.markAllRecordsDirty().value
             queries.clearLocalOnly().value
+            invalidateRepositoryMirror()
         }
+    }
+
+    /**
+     * The account's copy of the repositories describes an account that is gone (a reset): it is dropped and marked as not built, so
+     * nothing of a repository goes up until a download of the whole account has built it again (I8). The intents stay as they are:
+     * what this device wants goes up again through [planRepository] and the gate, never as the old mirror said (docs/architecture/0017).
+     */
+    fun invalidateRepositoryMirror() {
+        transaction {
+            queries.deleteRepositoryMirrorFields().value
+            queries.deleteRepositoryMirrorRecords().value
+            setMeta(SyncV3Service.META_REPO_MIRROR_COMPLETE, null)
+        }
+    }
+
+    /**
+     * The category [uuid] was bound (again) to a local category: every library record already projected that names it is projected again,
+     * so its titles go back into the category. Its fields and their dirty marks are not touched: an edit not pushed yet keeps winning.
+     */
+    fun requeueLibraryNamingCategory(uuid: String) {
+        val quoted = Json.encodeToString(JsonElement.serializer(), JsonPrimitive(uuid))
+        queries.appliedLibraryNamingCategory(quoted).executeAsList()
+            .filter { row ->
+                (runCatching { Json.parseToJsonElement(row.value_) }.getOrNull() as? JsonArray)
+                    ?.any { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content == uuid } == true
+            }
+            .forEach { row -> queries.requeueProjection(SyncKinds.LIBRARY, row.key).value }
     }
 
     /** One record's whole state goes out with the next push (a record kept only on this device that was edited, ADR-0015 §11.13.4). */

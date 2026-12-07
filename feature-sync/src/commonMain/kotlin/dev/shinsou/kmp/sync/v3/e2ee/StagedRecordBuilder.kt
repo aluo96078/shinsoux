@@ -15,11 +15,20 @@ import kotlinx.serialization.json.contentOrNull
 
 /** [StagedRecordBuilder.build] 的結果。 */
 internal sealed interface StagedBuild {
-    /** 一筆可以上傳的完整暫存紀錄；[works] 是離開盲化時要一起上傳的作品描述。 */
-    class Ready(val record: WireStagedRecord, val works: List<WireWork>, val localKey: String?) : StagedBuild
+    /**
+     * 一筆可以上傳的完整暫存紀錄；[works] 是離開盲化時要一起上傳的作品描述；[addresses] 是這筆（含 [works] 與 `ident`）帶上去的套件庫網址，
+     * 每次實際送出前都要再問一次閘門（docs/architecture/0017 I9）。
+     */
+    class Ready(val record: WireStagedRecord, val works: List<WireWork>, val localKey: String?, val addresses: Set<String> = emptySet()) : StagedBuild
 
     /** 同意只省略 [fields] 這些欄位：紀錄保留，其餘照常暫存。 */
-    class ReadyOmittingFields(val record: WireStagedRecord, val works: List<WireWork>, val fields: Set<String>, val localKey: String?) : StagedBuild
+    class ReadyOmittingFields(
+        val record: WireStagedRecord,
+        val works: List<WireWork>,
+        val fields: Set<String>,
+        val localKey: String?,
+        val addresses: Set<String> = emptySet(),
+    ) : StagedBuild
 
     /** 整筆省略（[auto]：不需使用者同意的盲化墓碑）。 */
     class Omitted(val record: WireStagedRecord, val auto: Boolean, val localKey: String?) : StagedBuild
@@ -66,11 +75,41 @@ internal class StagedRecordBuilder(
      * `ident` 明文過大、離開盲化時作品描述不合法）或解不開的欄位集合，沒有問題時為 null。R 為 null 照常暫存；同意整筆就整筆省略
      * （照他看過的做）；同意的欄位集合恰好等於 R 就只省略那些欄位；其他一律要使用者決定。**同意不會被擴大**：欄位同意永遠不會變成整筆省略。
      */
-    fun build(source: WireRecord, consent: OmissionScope?): StagedBuild {
+    fun build(source: WireRecord, consent: OmissionScope?, mayLeave: (String) -> Boolean): StagedBuild {
         val ref = WireStagedSource(source.kind, source.key, source.seq)
-        val opened = open(source) ?: return unidentified(source, ref, consent)
-        val prepared = prepare(source, ref, opened)
+        val opened = openedCache.remove(cacheKey(source)) ?: open(source) ?: return unidentified(source, ref, consent)
+        val prepared = prepare(source, ref, opened, mayLeave)
         return decide(source, opened, prepared, requiredScope(opened, prepared), consent)
+    }
+
+    /** 已開啟、還沒建置的來源紀錄（[addressesOf] 開過的，[build] 取用）：同一筆不解密兩次。 */
+    private val openedCache = HashMap<Triple<String, String, Long>, Opened>()
+
+    private fun cacheKey(source: WireRecord) = Triple(source.kind, source.key, source.seq)
+
+    /**
+     * [source] 一旦照原樣搬過去會帶上去的套件庫網址（明文判斷，docs/architecture/0017）：作品描述的 `repositoryUrl`（`works` 或盲化的 `ident`）、
+     * REPOSITORY 紀錄的網址（鍵與 `url` 欄位）、`package` 紀錄的 `repositoryUrl`。開過的紀錄留給 [build] 用。
+     */
+    fun addressesOf(source: WireRecord): Set<String> {
+        val opened = open(source) ?: return emptySet()
+        openedCache[cacheKey(source)] = opened
+        return carriedAddresses(source.kind, opened) + listOfNotNull(opened.ident.work?.repositoryUrl)
+    }
+
+    /** 不再需要的開啟結果（一頁處理完）。 */
+    fun forgetOpened() {
+        openedCache.clear()
+    }
+
+    /** The repository addresses that are the record itself (a repository record) or one of its fields (a package): they cannot be left out of it. */
+    private fun carriedAddresses(kind: String, opened: Opened): Set<String> {
+        fun text(name: String) = (opened.fields[name] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        return when (kind) {
+            SyncKinds.REPOSITORY -> setOfNotNull(opened.ident.key, text(REPOSITORY_URL_FIELD))
+            SyncKinds.PACKAGE -> setOfNotNull(text(PACKAGE_REPOSITORY_FIELD))
+            else -> emptySet()
+        }
     }
 
     /** What has to be left out for this record to move at all: the whole record, some of its fields, or nothing (null). */
@@ -83,10 +122,10 @@ internal class StagedRecordBuilder(
     private fun decide(source: WireRecord, opened: Opened, prepared: Prepared, required: OmissionScope?, consent: OmissionScope?): StagedBuild {
         val record = prepared.record
         return when {
-            required == null && record != null -> StagedBuild.Ready(record, prepared.works, opened.ident.key)
+            required == null && record != null -> StagedBuild.Ready(record, prepared.works, opened.ident.key, prepared.addresses)
             consent == OmissionScope.Whole -> StagedBuild.Omitted(omission(source), auto = false, localKey = opened.ident.key)
             required is OmissionScope.Fields && consent == required && record != null ->
-                StagedBuild.ReadyOmittingFields(record, prepared.works, required.names, opened.ident.key)
+                StagedBuild.ReadyOmittingFields(record, prepared.works, required.names, opened.ident.key, prepared.addresses)
             else -> StagedBuild.NeedsConsent(describe(source, opened, prepared, required ?: OmissionScope.Whole), required ?: OmissionScope.Whole)
         }
     }
@@ -98,10 +137,15 @@ internal class StagedRecordBuilder(
 
         private const val IDENT_TOO_LARGE = "ident_too_large"
         private const val INVALID_WORK = "invalid_work"
+
+        /** A repository record, or a package, whose address may not leave the device (docs/architecture/0017): it only moves when left out. */
+        internal const val REPOSITORY_NOT_SYNCABLE = "repository_not_syncable"
+        private const val REPOSITORY_URL_FIELD = "url"
+        private const val PACKAGE_REPOSITORY_FIELD = "repositoryUrl"
     }
 
-    /** 轉換後的紀錄（整筆層級有問題時為 null）、離開盲化時一起上傳的作品，以及整筆層級的問題代碼。 */
-    private class Prepared(val record: WireStagedRecord?, val works: List<WireWork>, val problems: List<String>)
+    /** 轉換後的紀錄（整筆層級有問題時為 null）、離開盲化時一起上傳的作品、整筆層級的問題代碼，以及這筆帶上去的套件庫網址。 */
+    private class Prepared(val record: WireStagedRecord?, val works: List<WireWork>, val problems: List<String>, val addresses: Set<String> = emptySet())
 
     private fun describe(source: WireRecord, opened: Opened, prepared: Prepared, required: OmissionScope): E2eeRejectedItem {
         if (required is OmissionScope.Fields) {
@@ -116,7 +160,15 @@ internal class StagedRecordBuilder(
         return E2eeRejectedItem(source.kind, source.key, reason, emptyList(), opened.ident.key, prepared.problems.joinToString(",").ifEmpty { null })
     }
 
-    private fun prepare(source: WireRecord, ref: WireStagedSource, opened: Opened): Prepared {
+    /**
+     * [mayLeave] is the repository gate (docs/architecture/0017) on the plaintext, whatever the target: a work's repository it refuses is taken out
+     * of the descriptor (in `works` and in a blinded `ident` alike); a record that is a refused address, or carries one, moves only when left out.
+     */
+    @Suppress("CyclomaticComplexMethod") // The staging rules of e2ee.md §10.3.5 with the repository gate of docs/architecture/0017; each branch is one of them.
+    private fun prepare(source: WireRecord, ref: WireStagedSource, given: Opened, mayLeave: (String) -> Boolean): Prepared {
+        val gatedWork = given.ident.work?.let { w -> if (w.repositoryUrl != null && !mayLeave(w.repositoryUrl)) w.copy(repositoryUrl = null) else w }
+        val opened = if (gatedWork == given.ident.work) given else Opened(given.ident.copy(work = gatedWork), given.fields, given.unreadable, given.corrupt, given.identClock)
+        val carried = carriedAddresses(source.kind, opened)
         val newKey = blinding?.wireKey(source.kind, opened.ident.key) ?: opened.ident.key
         val clocksOf = opened.fields.keys.associateWith { source.clocks.getValue(it) }
         val fields: MutableMap<String, JsonElement> = LinkedHashMap(newCipher?.sealFields(source.kind, newKey, opened.fields, clocksOf) ?: opened.fields)
@@ -130,6 +182,7 @@ internal class StagedRecordBuilder(
         val works = if (leavingBlinded && needed) listOfNotNull(opened.ident.work) else emptyList()
         // A descriptor the server refuses would sink the whole upload: the records that need it go to the user instead.
         if (works.any { !WorkDescriptorRules.valid(it) }) problems += INVALID_WORK
+        if (carried.any { !mayLeave(it) }) problems += REPOSITORY_NOT_SYNCABLE
         if (problems.isNotEmpty()) return Prepared(null, works, problems)
         val record = WireStagedRecord(
             source = ref,
@@ -142,7 +195,9 @@ internal class StagedRecordBuilder(
             cleared = source.cleared,
             omitFields = opened.unreadable.takeIf { it.isNotEmpty() },
         )
-        return Prepared(record, works, emptyList())
+        // The work's repository goes up only in `works` or in a blinded `ident`.
+        val workSent = works.isNotEmpty() || identClock != null
+        return Prepared(record, works, emptyList(), carried + listOfNotNull(gatedWork?.repositoryUrl?.takeIf { workSent }))
     }
 
     /** 盲化目標的 `ident`：放進 [fields]，回傳它的時鐘；明文超過上限（用戶端的義務）時回傳 null。 */
