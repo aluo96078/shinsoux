@@ -274,7 +274,8 @@ public class RepositoryPluginCoordinator(
         val details = targetSource.getMangaDetails(
             SManga(target.url, target.title, author = target.author, thumbnailUrl = target.thumbnailUrl),
         )
-        val remoteChapters = targetSource.getChapterList(details)
+        // The strict list: a chapter the source could not describe would read as gone, its progress dropped.
+        val remoteChapters = targetSource.getMigrationChapterList(details)
         check(remoteChapters.isNotEmpty()) { "The target source returned no chapters" }
 
         val oldChapters = snapshot.chapters.filter { it.mangaId == mangaId }

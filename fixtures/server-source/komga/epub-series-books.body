@@ -1,0 +1,141 @@
+{
+ "content": [
+  {
+   "id": "0SBN8MX5J1XPX",
+   "seriesId": "0SBN8MX521Z33",
+   "seriesTitle": "Sample Chronicle",
+   "libraryId": "0SBN8MQM61Y7M",
+   "name": "Sample Chronicle 1",
+   "url": "/library/books/Sample Chronicle/Sample Chronicle 1.epub",
+   "number": 1,
+   "created": "2026-11-26T18:06:24Z",
+   "lastModified": "2026-11-26T18:06:33Z",
+   "fileLastModified": "2026-11-26T18:04:35Z",
+   "sizeBytes": 2615,
+   "size": "2.6 KiB",
+   "media": {
+    "status": "READY",
+    "mediaType": "application/epub+zip",
+    "pagesCount": 3,
+    "comment": "",
+    "epubDivinaCompatible": false,
+    "epubIsKepub": false,
+    "mediaProfile": "EPUB"
+   },
+   "metadata": {
+    "title": "Sample Chronicle 1",
+    "titleLock": false,
+    "summary": "",
+    "summaryLock": false,
+    "number": "1",
+    "numberLock": false,
+    "numberSort": 1.0,
+    "numberSortLock": false,
+    "releaseDate": null,
+    "releaseDateLock": false,
+    "authors": [
+     {
+      "name": "Synthetic Fixture",
+      "role": "writer"
+     }
+    ],
+    "authorsLock": false,
+    "notableEntities": [],
+    "notableEntitiesLock": false,
+    "tags": [],
+    "tagsLock": false,
+    "isbn": "",
+    "isbnLock": false,
+    "links": [],
+    "linksLock": false,
+    "created": "2026-11-26T18:06:24Z",
+    "lastModified": "2026-11-26T18:06:32Z"
+   },
+   "readProgress": null,
+   "deleted": false,
+   "fileHash": "7352e582967709f638e424c8c1c97aa3",
+   "oneshot": false
+  },
+  {
+   "id": "0SBN8MX5J1XPY",
+   "seriesId": "0SBN8MX521Z33",
+   "seriesTitle": "Sample Chronicle",
+   "libraryId": "0SBN8MQM61Y7M",
+   "name": "Sample Chronicle 2",
+   "url": "/library/books/Sample Chronicle/Sample Chronicle 2.epub",
+   "number": 2,
+   "created": "2026-11-26T18:06:24Z",
+   "lastModified": "2026-11-26T18:06:33Z",
+   "fileLastModified": "2026-11-26T18:04:35Z",
+   "sizeBytes": 2616,
+   "size": "2.6 KiB",
+   "media": {
+    "status": "READY",
+    "mediaType": "application/epub+zip",
+    "pagesCount": 3,
+    "comment": "",
+    "epubDivinaCompatible": false,
+    "epubIsKepub": false,
+    "mediaProfile": "EPUB"
+   },
+   "metadata": {
+    "title": "Sample Chronicle 2",
+    "titleLock": false,
+    "summary": "",
+    "summaryLock": false,
+    "number": "2",
+    "numberLock": false,
+    "numberSort": 2.0,
+    "numberSortLock": false,
+    "releaseDate": null,
+    "releaseDateLock": false,
+    "authors": [
+     {
+      "name": "Synthetic Fixture",
+      "role": "writer"
+     }
+    ],
+    "authorsLock": false,
+    "notableEntities": [],
+    "notableEntitiesLock": false,
+    "tags": [],
+    "tagsLock": false,
+    "isbn": "",
+    "isbnLock": false,
+    "links": [],
+    "linksLock": false,
+    "created": "2026-11-26T18:06:24Z",
+    "lastModified": "2026-11-26T18:06:33Z"
+   },
+   "readProgress": null,
+   "deleted": false,
+   "fileHash": "8c7be8492fb5531079d4e5026b76591c",
+   "oneshot": false
+  }
+ ],
+ "pageable": {
+  "pageNumber": 0,
+  "pageSize": 50,
+  "sort": {
+   "empty": false,
+   "sorted": true,
+   "unsorted": false
+  },
+  "offset": 0,
+  "paged": true,
+  "unpaged": false
+ },
+ "last": true,
+ "totalElements": 2,
+ "totalPages": 1,
+ "size": 50,
+ "number": 0,
+ "first": true,
+ "numberOfElements": 2,
+ "sort": {
+  "empty": false,
+  "sorted": true,
+  "unsorted": false
+ },
+ "empty": false
+}

@@ -2,6 +2,7 @@
 
 package dev.shinsou.kmp.plugin.v2
 
+import dev.shinsou.kmp.content.acquisition.ImageSequenceAcquisitionPolicy
 import dev.shinsou.kmp.content.DataContentTestAccess
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import dev.shinsou.kmp.content.acquisition.EpubArchiveEntry
@@ -712,6 +713,68 @@ class ExtensionContentConsumerV2Test {
     }
 
     @Test
+    fun aChapterOverTheTotalImageLimitStopsAtTheFirstPageOverIt() = runTest {
+        withFoundation { foundation ->
+            val pageCount = 6
+            val requested = mutableListOf<String>()
+            val source = FixtureSource(
+                payloads = { remoteUnitId ->
+                    listOf(
+                        UnitContentPayload.ImageSequence(
+                            schemaVersion = 2,
+                            representationId = "images",
+                            sourceKey = SOURCE_KEY,
+                            remoteUnitId = remoteUnitId,
+                            pages = (1..pageCount).map { index ->
+                                ImagePageV2(
+                                    resourceId = "page-$index",
+                                    request = RemoteRequestPlanV2(HttpMethodV2.GET, "https://fixture.example/image?id=$index"),
+                                    mediaType = "image/png",
+                                )
+                            },
+                        ),
+                    )
+                },
+                supportedContentKinds = setOf(ContentKind.IMAGE_SEQUENCE),
+            )
+            // Each page fits the page limit; the third one goes over the total.
+            val consumer = consumer(
+                foundation = foundation,
+                source = source,
+                fetcher = ExtensionResourceFetcherV2 { _, request ->
+                    requested += request.effectiveUri
+                    ExtensionFetchedResourceV2(ByteArray(4), "image/png")
+                },
+                imagePolicy = ImageSequenceAcquisitionPolicy(maximumPageBytes = 4, maximumTotalBytes = 10),
+            )
+            val selection = consumer.publicationPage(SOURCE_KEY, PUBLICATION_ID).units.single()
+
+            assertFailsWith<IllegalArgumentException> { consumer.materialize(selection) }
+
+            assertEquals(3, requested.size, "no page after the one over the total is fetched")
+            assertTrue(foundation.publications.all().isEmpty())
+            assertEquals(0, foundation.blobStore.count)
+
+            // A page over its own limit stops the chapter there too, though the total has room.
+            requested.clear()
+            val oversized = consumer(
+                foundation = foundation,
+                source = source,
+                fetcher = ExtensionResourceFetcherV2 { _, request ->
+                    requested += request.effectiveUri
+                    ExtensionFetchedResourceV2(ByteArray(if (requested.size == 2) 5 else 4), "image/png")
+                },
+                imagePolicy = ImageSequenceAcquisitionPolicy(maximumPageBytes = 4, maximumTotalBytes = 100),
+            )
+            assertFailsWith<IllegalArgumentException> {
+                oversized.materialize(oversized.publicationPage(SOURCE_KEY, PUBLICATION_ID).units.single())
+            }
+            assertEquals(2, requested.size, "no page after the one over its own limit is fetched")
+            assertEquals(0, foundation.blobStore.count)
+        }
+    }
+
+    @Test
     fun wildcardImageMediaTypeFailsClosedWithoutResponseImageTypeOrCommit() = runTest {
         listOf(null, "application/octet-stream", "text/html", "image/svg+xml").forEach { responseMediaType ->
             withFoundation { foundation ->
@@ -1247,6 +1310,7 @@ class ExtensionContentConsumerV2Test {
             ExtensionLocalUnitProgressV2()
         },
         syncedReading: (SourceKey, String) -> ExtensionSyncedReadingV2? = { _, _ -> null },
+        imagePolicy: ImageSequenceAcquisitionPolicy = ImageSequenceAcquisitionPolicy(),
     ): ExtensionContentConsumerV2 {
         val runtime = ImmutableExtensionPackageRuntimeV2(
             descriptor = ExtensionPackageV2(
@@ -1275,6 +1339,7 @@ class ExtensionContentConsumerV2Test {
             localUnitProgress = localUnitProgress,
             syncedReading = syncedReading,
             epubArchiveExtractor = epubArchiveExtractor,
+            imagePolicy = imagePolicy,
         )
     }
 

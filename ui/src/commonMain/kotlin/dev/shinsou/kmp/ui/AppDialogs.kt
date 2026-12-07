@@ -80,6 +80,17 @@ internal fun PluginLogoutDialog(app: ShinsouAppState) {
     val strings = LocalShinsouStrings.current
     val browse = app.appServices.browse
     val confirmations by browse.logoutConfirmations.collectAsState()
+    // A confirmed logout that did not finish (the request is gone by then): said, not dropped silently.
+    var unfinished by remember { mutableStateOf<String?>(null) }
+    unfinished?.let { sourceName ->
+        AlertDialog(
+            onDismissRequest = { unfinished = null },
+            title = { Text(strings.text(StringKey.LOGOUT)) },
+            text = { Text(strings.text(StringKey.LOGGING_OUT_OF_X_DID_NOT_FINISH, sourceName)) },
+            confirmButton = { TextButton(onClick = { unfinished = null }) { Text(strings.text(StringKey.CLOSE)) } },
+        )
+        return
+    }
     val request = confirmations.firstOrNull() ?: return
     var confirming by remember(request.eventId) { mutableStateOf(false) }
     AlertDialog(
@@ -97,8 +108,10 @@ internal fun PluginLogoutDialog(app: ShinsouAppState) {
                 onClick = {
                     confirming = true
                     app.environment.scope.launch {
-                        runCatchingCancellable { browse.confirmPluginLogout(request.eventId) }
+                        val finished = runCatchingCancellable { browse.confirmPluginLogout(request.eventId) }
                             .onFailure { Log.warn("Extension", it) { "Confirming an extension logout request failed" } }
+                            .getOrDefault(false)
+                        if (!finished) unfinished = request.sourceName
                         confirming = false
                     }
                 },

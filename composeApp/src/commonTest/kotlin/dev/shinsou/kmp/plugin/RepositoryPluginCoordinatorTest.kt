@@ -235,6 +235,14 @@ class RepositoryPluginCoordinatorTest {
         assertEquals(2, offline.pages.size)
         assertTrue(offline.pages.all { it.local && it.imageUrl.startsWith("memory://") })
 
+        // A migration reads the strict list: one the source could not fully describe changes nothing.
+        val chaptersBefore = repository.currentSnapshot.chapters
+        source.refuseMigrationList = true
+        assertFailsWith<IllegalArgumentException> {
+            coordinator.migrate(mangaId, BrowseManga(source.id, "/other", "Other"))
+        }
+        assertEquals(chaptersBefore, repository.currentSnapshot.chapters)
+
         downloads.close()
         manager.close()
     }
@@ -242,6 +250,7 @@ class RepositoryPluginCoordinatorTest {
 
 private class FakeRuntime : ScriptPluginRuntime {
     var includeNewChapter: Boolean = false
+    var refuseMigrationList: Boolean = false
     override val pluginId: String = "en.fixture"
     override val id: Long = 77
     override val name: String = "Fixture"
@@ -266,6 +275,10 @@ private class FakeRuntime : ScriptPluginRuntime {
         add(SChapter("/chapter/1", "Chapter 1", dateUpload = 1, chapterNumber = 1.0))
         add(SChapter("/chapter/2", "Chapter 2", dateUpload = 2, chapterNumber = 2.0))
         if (includeNewChapter) add(SChapter("/chapter/3", "Chapter 3", dateUpload = 3, chapterNumber = 3.0))
+    }
+    override suspend fun getMigrationChapterList(manga: SManga): List<SChapter> {
+        require(!refuseMigrationList) { "a chapter the source could not describe" }
+        return getChapterList(manga)
     }
     override suspend fun getPageList(chapter: SChapter): List<Page> = listOf(
         Page(0, imageUrl = "https://images.example/0.jpg#Referer=https%3A%2F%2Freader.example%2Fchapter"),

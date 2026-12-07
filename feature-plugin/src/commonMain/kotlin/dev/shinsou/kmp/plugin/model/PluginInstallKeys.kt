@@ -1,6 +1,7 @@
 package dev.shinsou.kmp.plugin.model
 
 import dev.shinsou.kmp.crypto.Sha256
+import dev.shinsou.kmp.plugin.server.ServerSourceIdentity
 
 
 /**
@@ -27,6 +28,7 @@ internal object PluginInstallKeys {
 
     fun installKey(packageId: String, publisherId: String?, fromLegacyCommunityRepository: Boolean): String {
         require(SEPARATOR !in packageId) { "Plugin package ids cannot contain '$SEPARATOR'" }
+        requireNotHostReserved(packageId)
         if (publisherId == null || fromLegacyCommunityRepository) return packageId
         require(packageId.length <= MAX_PUBLISHED_PACKAGE_ID_LENGTH) { "Plugin package id is too long" }
         return "$packageId$SEPARATOR${publisherDigits(publisherId)}"
@@ -41,6 +43,7 @@ internal object PluginInstallKeys {
      */
     fun developerInstallKey(packageId: String): String {
         require(SEPARATOR !in packageId) { "Plugin package ids cannot contain '$SEPARATOR'" }
+        requireNotHostReserved(packageId)
         require(packageId.length <= MAX_PUBLISHED_PACKAGE_ID_LENGTH) { "Plugin package id is too long" }
         return "$packageId$SEPARATOR$DEVELOPER_SCOPE"
     }
@@ -64,6 +67,11 @@ internal object PluginInstallKeys {
         val digest = Sha256.hex("shinsou-source-projection-v1\u0000$installKey\u0000$sourceId".encodeToByteArray())
         val value = digest.take(16).toULong(16).toLong()
         return (value and 0x3FFF_FFFF_FFFF_FFFFL) or 0x4000_0000_0000_0000L
+    }
+
+    /** ADR-0014 §4: `host.` is the host's namespace (self-hosted server sources); no package may claim it. */
+    private fun requireNotHostReserved(packageId: String) {
+        require(!ServerSourceIdentity.isHostReserved(packageId)) { "Plugin package ids cannot use the reserved host. prefix" }
     }
 
     private fun publisherDigits(publisherId: String): String =

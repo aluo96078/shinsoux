@@ -57,6 +57,8 @@ internal data class PluginBrowseDependencies(
     val accountRepositories: AccountRepositoryDirectory?,
     val accountPackages: AccountPackageDirectory?,
     val defaultDispatcher: CoroutineDispatcher,
+    /** ADR-0014: covers of self-hosted server sources, fetched with that server's own client. */
+    val serverSources: dev.shinsou.kmp.plugin.server.ServerSourceRuntimeHost? = null,
 )
 
 /**

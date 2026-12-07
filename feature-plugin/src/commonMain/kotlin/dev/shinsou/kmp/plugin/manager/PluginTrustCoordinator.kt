@@ -19,6 +19,7 @@ import dev.shinsou.kmp.plugin.model.artifactIdentity
 import dev.shinsou.kmp.plugin.model.eventGrantReview
 import dev.shinsou.kmp.plugin.model.hasExecutableRuntimeDeclaration
 import dev.shinsou.kmp.plugin.model.isMetadataOnly
+import dev.shinsou.kmp.plugin.server.ServerSourceIdentity
 import dev.shinsou.kmp.plugin.runtime.ExtensionArtifactNotReviewedException
 import dev.shinsou.kmp.plugin.runtime.SandboxTierCeiling
 import dev.shinsou.kmp.plugin.runtime.ScriptRuntimeUnavailableException
@@ -59,6 +60,8 @@ internal class PluginTrustCoordinator(
                 revokePluginTrust(pluginId, stored)
                 return@packageMutation
             }
+            // Before any grant is written: a package under the host's prefix is never trusted (ADR-0014 §4).
+            require(!ServerSourceIdentity.isHostReserved(pluginId)) { "Plugin package ids cannot use the reserved host. prefix" }
 
             if (stored.isMetadataOnly()) {
                 trustMetadataOnlyPlugin(pluginId, stored)
@@ -201,6 +204,8 @@ internal class PluginTrustCoordinator(
     suspend fun pendingEventGrantReview(pluginId: String): PluginEventGrantReview? =
         state.packageMutationMutex.withLock {
             val stored = packageStore.get(pluginId) ?: return@withLock null
+            // Nothing under the host's prefix is offered for approval.
+            if (ServerSourceIdentity.isHostReserved(pluginId)) return@withLock null
             val artifact = stored.artifactIdentity()
             if (artifact in state.runtimeUnavailableArtifacts) return@withLock null
             eventGrantAdmission?.pending(artifact)
@@ -209,6 +214,7 @@ internal class PluginTrustCoordinator(
     /** True only when this exact installed digest may currently create executable runtimes. */
     suspend fun hasExecutionApproval(pluginId: String): Boolean = state.packageMutationMutex.withLock {
         val stored = packageStore.get(pluginId) ?: return@withLock false
+        if (ServerSourceIdentity.isHostReserved(pluginId)) return@withLock false
         if (stored.isMetadataOnly()) return@withLock true
         if (!stored.hasExecutableRuntimeDeclaration()) return@withLock false
         executionAdmission.executionAdmissionGranted(requireNotNull(stored.eventGrantReview(includeEmpty = true)))
@@ -223,6 +229,7 @@ internal class PluginTrustCoordinator(
     ): Unit = state.packageMutationMutex.withLock {
         state.invalidateWebChallengeGrants()
         val stored = requireNotNull(packageStore.get(pluginId)) { "Extension '$pluginId' is not installed" }
+        require(!ServerSourceIdentity.isHostReserved(pluginId)) { "Plugin package ids cannot use the reserved host. prefix" }
         if (!stored.hasExecutableRuntimeDeclaration()) {
             withContext(NonCancellable) { state.lifecycleMutex.withLock { runtimeLoader.unloadPlugin(pluginId) } }
             throw IllegalArgumentException(

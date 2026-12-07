@@ -158,4 +158,25 @@ class SyncV3DiffAndPolicyTest {
         assertFailsWith<SyncServerAddressException> { SyncNetworkPolicy.parse("https://user:pw@host") }
         assertFailsWith<SyncServerAddressException> { SyncNetworkPolicy.parse("https://host:99999") }
     }
+
+    @Test
+    fun serverAddressPolicyTreatsTailscaleAddressesAsLocal() {
+        // ADR-0014 §5.1: the shared self-hosted policy adds Tailscale's CGNAT range.
+        assertTrue(SyncNetworkPolicy.parse("http://100.100.1.2:8787").insecureLan)
+        assertTrue(SyncNetworkPolicy.parse("http://[fd7a:115c:a1e0::5]:8787").insecureLan)
+        val error = assertFailsWith<SyncServerAddressException> { SyncNetworkPolicy.parse("http://100.128.0.1") }
+        assertEquals(SyncServerAddressException.Reason.INSECURE_PUBLIC_HOST, error.reason)
+    }
+
+    @Test
+    fun underAppTransportSecurityOnlyLiteralsUnqualifiedAndLocalNamesMayUsePlainHttp() {
+        listOf("http://nas.lan:8787", "nas.lan", "http://box.home.arpa").forEach {
+            val error = assertFailsWith<SyncServerAddressException>(it) { SyncNetworkPolicy.parse(it, appTransportSecurity = true) }
+            assertEquals(SyncServerAddressException.Reason.PLAIN_HTTP_BLOCKED_ON_DEVICE, error.reason, it)
+        }
+        listOf("http://192.168.1.20:8787", "http://nas:8787", "http://nas.local:8787", "https://nas.lan").forEach {
+            SyncNetworkPolicy.parse(it, appTransportSecurity = true)
+        }
+        assertTrue(SyncNetworkPolicy.parse("http://nas.lan:8787").insecureLan)
+    }
 }

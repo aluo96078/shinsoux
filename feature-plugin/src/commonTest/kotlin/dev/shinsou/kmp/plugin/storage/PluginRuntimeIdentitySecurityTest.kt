@@ -3,6 +3,8 @@ package dev.shinsou.kmp.plugin.storage
 import dev.shinsou.kmp.crypto.Sha256
 import dev.shinsou.kmp.domain.model.SourceKey
 import dev.shinsou.kmp.files.KeyValueStore
+import dev.shinsou.kmp.files.TransactionalKeyValueStore
+import dev.shinsou.kmp.files.isWholeText
 import dev.shinsou.kmp.domain.model.ExactPluginSourceTarget
 import dev.shinsou.kmp.plugin.events.DiagnosticMessageV1
 import dev.shinsou.kmp.plugin.events.MutablePluginSystemEventAuthorizer
@@ -34,9 +36,11 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
+import kotlin.test.assertNotNull
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import dev.shinsou.kmp.plugin.manager.ExactPluginSessionOwnership
@@ -427,6 +431,8 @@ class BoundPluginStorageSecurityTest {
             "cookies",
             "webChallenge.userAgent",
             "v2.owner",
+            "credential.record.v2",
+            "Credential.Record.V2",
             "preferences.v2",
             "preferences.v2.metadata",
             "preferences.v2.value.616263",
@@ -438,6 +444,301 @@ class BoundPluginStorageSecurityTest {
 
         assertEquals(PluginCredential("owner", "secret"), raw.getCredential(70L))
         assertEquals("cookie-secret", raw.getCookies(70L).single().value)
+    }
+
+    @Test
+    fun aPreferenceNamedLikeHostStateNeverReadsMovesOrDeletesIt() = runTest {
+        val keyValues = InMemoryPluginKeyValueStore()
+        val raw = KeyValuePluginStorage(keyValues)
+        raw.setCredential(72L, PluginCredential("legacy", "secret"))
+        raw.setCookie(72L, PluginCookie("session", "cookie-secret", "source.example"))
+        val host = mapOf(
+            "source.72.enabled" to "false",
+            "source.72.signed-in" to "1",
+            "source.72.migration.marker" to "1",
+        )
+        host.forEach { (key, value) -> keyValues.putString(key, value) }
+
+        // The numeric scope: Browse state and markers are the plugin's own names, kept apart.
+        listOf("enabled", "signed-in", "migration.marker").forEach { name ->
+            assertNull(raw.getPreference(72L, name))
+            raw.setPreference(72L, name, "plugin")
+            assertEquals("plugin", raw.getPreference(72L, name))
+            raw.removePreference(72L, name)
+        }
+        // An exact scope that may read its legacy state: every host-owned name stays its own.
+        val exact = BoundPluginStorage(raw, SourceKey.fromLegacy("package.existing", 72L), allowLegacyMigration = true)
+        listOf("credential.record.v2", "cookies", "v2.owner", "enabled", "signed-in", "migration.marker").forEach { name ->
+            assertNull(exact.getPreference(72L, name), name)
+            exact.removePreference(72L, name)
+        }
+        host.forEach { (key, value) -> assertEquals(value, keyValues.getString(key), key) }
+        assertEquals(PluginCredential("legacy", "secret"), raw.getCredential(72L))
+        assertEquals("cookie-secret", raw.getCookies(72L).single().value)
+    }
+
+    @Test
+    fun aCommitWhoseNewSessionCannotBeStartedWritesNoCookie() = runTest {
+        val memory = InMemoryPluginKeyValueStore()
+        var failSessionWrites = false
+        val failing = object : TransactionalKeyValueStore by memory {
+            override suspend fun putString(key: String, value: String) {
+                if (failSessionWrites && "session" in key.lowercase()) error("storage full")
+                memory.putString(key, value)
+            }
+        }
+        val raw = KeyValuePluginStorage(failing)
+        val exact = BoundPluginStorage(raw, SourceKey.fromLegacy("package.marker", 76L), allowLegacyMigration = true)
+        listOf<Pair<PluginStorage, Long>>(raw to 73L, exact to 76L).forEach { (storage, id) ->
+            storage.setCookie(id, PluginCookie("sid", "before", "source.example"))
+            val owned = storage.renewCookieSession(id)
+            failSessionWrites = true
+            assertFailsWith<IllegalStateException> {
+                storage.commitInCookieSession(id, owned, emptyMap(), null, listOf(PluginCookie("sid", "imported", "source.example")))
+            }
+            failSessionWrites = false
+            assertEquals(listOf("before"), storage.getCookies(id).map { it.value }, "the imported cookies were never written")
+        }
+    }
+
+    @Test
+    fun aCommitWhoseJarCannotBeWrittenLeavesNoImportedCookie() = runTest {
+        val memory = InMemoryPluginKeyValueStore()
+        var failJarWrites = false
+        val failing = object : TransactionalKeyValueStore by memory {
+            override suspend fun putString(key: String, value: String) {
+                if (failJarWrites && key.endsWith(".cookies")) error("storage full")
+                memory.putString(key, value)
+            }
+        }
+        val raw = KeyValuePluginStorage(failing)
+        val exact = BoundPluginStorage(raw, SourceKey.fromLegacy("package.jar", 77L), allowLegacyMigration = true)
+        listOf<Pair<PluginStorage, Long>>(raw to 74L, exact to 77L).forEach { (storage, id) ->
+            storage.setCookie(id, PluginCookie("sid", "before", "source.example"))
+            val owned = storage.renewCookieSession(id)
+            failJarWrites = true
+            assertFailsWith<IllegalStateException> {
+                storage.commitInCookieSession(id, owned, emptyMap(), null, listOf(PluginCookie("sid", "imported", "source.example")))
+            }
+            failJarWrites = false
+            // The jar is written last: the session it failed in already moved on, and no session holds the import.
+            assertEquals(listOf("before"), storage.getCookies(id).map { it.value })
+            assertEquals(null, storage.commitInCookieSession(id, owned, emptyMap(), null), "the import's session moved on first")
+        }
+    }
+
+    @Test
+    fun aCommitThatFailsOnItsPreferencesLeavesNoImportedCookie() = runTest {
+        val raw = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        val exact = BoundPluginStorage(raw, SourceKey.fromLegacy("package.quota", 75L), allowLegacyMigration = true)
+        listOf<Pair<PluginStorage, Long>>(raw to 72L, exact to 75L).forEach { (storage, id) ->
+            storage.setCookie(id, PluginCookie("sid", "before", "source.example"))
+            val owned = storage.renewCookieSession(id)
+            // More preferences than a source may keep: the step fails part way through them.
+            val tooMany = (0..MAX_PLUGIN_PREFERENCES_PER_SOURCE).associate { "k$it" to "v" }
+            assertFailsWith<IllegalArgumentException> {
+                storage.commitInCookieSession(id, owned, tooMany, "Browser", listOf(PluginCookie("sid", "imported", "source.example")))
+            }
+            // A session another sign-in begins next finds the jar as it was.
+            assertEquals(listOf("before"), storage.getCookies(id).map { it.value })
+        }
+    }
+
+    @Test
+    fun sessionGuardedCommitAndClearWriteNothingOverANewerSession() = runTest {
+        val raw = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        val exact = BoundPluginStorage(raw, SourceKey.fromLegacy("package.session", 74L), allowLegacyMigration = true)
+        listOf<Pair<PluginStorage, Long>>(raw to 71L, exact to 74L).forEach { (storage, id) ->
+            storage.setPreference(id, "token", "newer")
+            storage.setWebChallengeUserAgent(id, "Newer Browser")
+            storage.setCookie(id, PluginCookie("sid", "newer", "source.example"))
+            val stale = storage.renewCookieSession(id)
+            // Another sign-in (another instance's) came meanwhile: the old step writes nothing.
+            val newer = storage.renewCookieSession(id)
+            assertNull(
+                storage.commitInCookieSession(
+                    id, stale, mapOf("token" to "old", "other" to "old"), "Old Browser",
+                    listOf(PluginCookie("sid", "old", "source.example"), PluginCookie("extra", "old", "source.example")),
+                ),
+            )
+            assertNull(storage.clearCookiesInSession(id, stale))
+            assertEquals(newer, storage.cookieSession(id))
+            assertEquals("newer", storage.getPreference(id, "token"))
+            assertNull(storage.getPreference(id, "other"))
+            assertEquals("Newer Browser", storage.getWebChallengeUserAgent(id))
+            assertEquals("newer", storage.getCookies(id).single().value)
+            // Still its own: everything in one step, the session after it returned.
+            val committed = assertNotNull(
+                storage.commitInCookieSession(id, newer, mapOf("token" to null, "other" to "set"), null, listOf(PluginCookie("sid", "imported", "source.example"))),
+            )
+            assertTrue(committed != newer)
+            assertEquals(listOf("imported"), storage.getCookies(id).map { it.value }, "the cookies go in the same step")
+            assertEquals(committed, storage.cookieSession(id))
+            assertNull(storage.getPreference(id, "token"))
+            assertEquals("set", storage.getPreference(id, "other"))
+            assertNull(storage.getWebChallengeUserAgent(id))
+            storage.setWebChallengeUserAgent(id, "Browser")
+            val cleared = assertNotNull(storage.clearCookiesInSession(id, committed))
+            assertEquals(cleared, storage.cookieSession(id))
+            // A renewal that lost its session never moves the newer one on.
+            assertNull(storage.renewCookieSessionIf(id, committed))
+            assertEquals(cleared, storage.cookieSession(id))
+            val renewed = assertNotNull(storage.renewCookieSessionIf(id, cleared))
+            assertTrue(renewed != cleared)
+            assertEquals(renewed, storage.cookieSession(id))
+            assertTrue(storage.getCookies(id).isEmpty())
+            assertNull(storage.getWebChallengeUserAgent(id))
+        }
+    }
+
+    @Test
+    fun clearedCookiesAndUserAgentNeverComeBackFromTheLegacyScope() = runTest {
+        val keyValues = InMemoryPluginKeyValueStore()
+        val raw = KeyValuePluginStorage(keyValues)
+        raw.setCookie(72L, PluginCookie("session", "cookie-secret", "source.example"))
+        raw.setWebChallengeUserAgent(72L, "Legacy Browser")
+        val key = SourceKey.fromLegacy("package.existing", 72L)
+        val first = BoundPluginStorage(raw, key, allowLegacyMigration = true)
+        assertEquals("cookie-secret", first.getCookies(72L).single().value)
+        assertEquals("Legacy Browser", first.getWebChallengeUserAgent(72L))
+        first.clearCookies(72L)
+        // A later launch (nothing cached) reads what was stored: nothing.
+        val relaunched = BoundPluginStorage(KeyValuePluginStorage(keyValues), key, allowLegacyMigration = true)
+        assertTrue(relaunched.getCookies(72L).isEmpty())
+        assertNull(relaunched.getWebChallengeUserAgent(72L))
+
+        // Deleting the last cookie, and clearing the User-Agent alone, hold the same way.
+        val other = SourceKey.fromLegacy("package.other", 73L)
+        raw.setCookie(73L, PluginCookie("session", "cookie-secret", "source.example"))
+        raw.setWebChallengeUserAgent(73L, "Legacy Browser")
+        val second = BoundPluginStorage(raw, other, allowLegacyMigration = true)
+        assertEquals(1, second.getCookies(73L).size)
+        assertEquals("Legacy Browser", second.getWebChallengeUserAgent(73L))
+        second.deleteCookie(73L, "session", "source.example")
+        second.clearWebChallengeUserAgent(73L)
+        val again = BoundPluginStorage(KeyValuePluginStorage(keyValues), other, allowLegacyMigration = true)
+        assertTrue(again.getCookies(73L).isEmpty())
+        assertNull(again.getWebChallengeUserAgent(73L))
+        // A cookie set after the clear is stored as usual.
+        again.setCookie(73L, PluginCookie("fresh", "new", "source.example"))
+        assertEquals(listOf("fresh"), BoundPluginStorage(KeyValuePluginStorage(keyValues), other).getCookies(73L).map { it.name })
+    }
+
+    @Test
+    fun aClearStartsANewCookieSessionThatEarlierResponsesCannotWriteTo() = runTest {
+        val keyValues = InMemoryPluginKeyValueStore()
+        val key = SourceKey.fromLegacy("package.session", 75L)
+        // The exact scope, a second instance on the same store, and the numeric scope.
+        val scopes = listOf(
+            BoundPluginStorage(KeyValuePluginStorage(keyValues), key) to
+                BoundPluginStorage(KeyValuePluginStorage(keyValues), key),
+            KeyValuePluginStorage(keyValues) to KeyValuePluginStorage(keyValues),
+        )
+        scopes.forEachIndexed { index, (requester, ui) ->
+            val id = if (index == 0) 75L else 76L
+            requester.setCookie(id, PluginCookie("sid", "signed-in", "source.example"))
+            requester.setCookie(id, PluginCookie("pref", "1", "source.example"))
+            val sent = requester.cookieSession(id)
+            assertEquals(sent, ui.cookieSession(id), "both instances see one session")
+            assertTrue(requester.setCookieInSession(id, sent, PluginCookie("sid", "refreshed", "source.example")))
+            assertEquals("refreshed", ui.getCookies(id).single { it.name == "sid" }.value)
+
+            ui.clearCookies(id)
+            assertNotEquals(sent, requester.cookieSession(id))
+            assertFalse(requester.setCookieInSession(id, sent, PluginCookie("sid", "late", "source.example")))
+            assertFalse(requester.deleteCookieExactInSession(id, sent, "pref", "source.example", "/"))
+            assertTrue(ui.getCookies(id).isEmpty(), "a late response refills nothing")
+            assertTrue(requester.getCookies(id).isEmpty())
+
+            val next = requester.cookieSession(id)
+            assertTrue(requester.setCookieInSession(id, next, PluginCookie("sid", "new", "source.example")))
+            assertTrue(requester.deleteCookieExactInSession(id, next, "sid", "source.example", "/"))
+            assertTrue(ui.getCookies(id).isEmpty())
+            ui.clearCookies(id)
+            assertNotEquals(next, ui.cookieSession(id), "every clear starts another session")
+
+            // Dropping expired cookies is held to the session as well.
+            val current = ui.cookieSession(id)
+            ui.setCookie(id, PluginCookie("short", "1", "source.example", expiresAtEpochMillis = 100L))
+            assertFalse(requester.deleteExpiredCookiesInSession(id, next, nowEpochMillis = 200L))
+            assertEquals(listOf("short"), ui.getCookies(id).map { it.name }, "a late cleanup leaves the new session alone")
+            assertTrue(requester.deleteExpiredCookiesInSession(id, current, nowEpochMillis = 200L))
+            assertTrue(ui.getCookies(id).isEmpty())
+        }
+        // The numeric marker lives apart from preferences: one named like it is an ordinary preference.
+        val numeric = KeyValuePluginStorage(keyValues)
+        val session = numeric.cookieSession(76L)
+        numeric.setPreference(76L, "cookies.session", "x")
+        assertEquals("x", numeric.getPreference(76L, "cookies.session"))
+        numeric.removePreference(76L, "cookies.session")
+        assertEquals(session, numeric.cookieSession(76L))
+    }
+
+    @Test
+    fun theLegacySessionComesInWithTheFirstClaimWhateverClaimsIt() = runTest {
+        val keyValues = InMemoryPluginKeyValueStore()
+        val raw = KeyValuePluginStorage(keyValues)
+        raw.setCookie(74L, PluginCookie("session", "cookie-secret", "source.example"))
+        raw.setWebChallengeUserAgent(74L, "Legacy Browser")
+        val key = SourceKey.fromLegacy("package.first", 74L)
+        // The first thing the source does is write a preference, not read its cookies.
+        BoundPluginStorage(raw, key, allowLegacyMigration = true).setPreference(74L, "mode", "1")
+        val later = BoundPluginStorage(KeyValuePluginStorage(keyValues), key, allowLegacyMigration = true)
+        assertEquals("cookie-secret", later.getCookies(74L).single().value)
+        assertEquals("Legacy Browser", later.getWebChallengeUserAgent(74L))
+    }
+
+    @Test
+    fun aClaimedScopeWithoutItsOwnJarNeverReadsTheLegacyOne() = runTest {
+        // What an earlier version left after a sign-out: the scope claimed, its cleared jar and
+        // User-Agent removed, the legacy ones still there. Signed out it stays.
+        val keyValues = InMemoryPluginKeyValueStore()
+        val raw = KeyValuePluginStorage(keyValues)
+        val key = SourceKey.fromLegacy("package.cleared", 75L)
+        BoundPluginStorage(raw, key).setPreference(75L, "mode", "1")
+        raw.setCookie(75L, PluginCookie("session", "cookie-secret", "source.example"))
+        raw.setWebChallengeUserAgent(75L, "Legacy Browser")
+        val upgraded = BoundPluginStorage(KeyValuePluginStorage(keyValues), key, allowLegacyMigration = true)
+        assertTrue(upgraded.getCookies(75L).isEmpty())
+        assertNull(upgraded.getWebChallengeUserAgent(75L))
+        // A legacy jar that cannot be read is left behind; the source's other records still work.
+        keyValues.putString("source.76.cookies", "not a jar")
+        val broken = BoundPluginStorage(KeyValuePluginStorage(keyValues), SourceKey.fromLegacy("package.broken", 76L), allowLegacyMigration = true)
+        broken.setPreference(76L, "mode", "1")
+        assertEquals("1", broken.getPreference(76L, "mode"))
+        assertTrue(broken.getCookies(76L).isEmpty())
+    }
+
+    @Test
+    fun aSignOutInAnotherProcessIsNeitherUndoneNorMissed() = runTest {
+        val shared = InMemoryPluginKeyValueStore()
+        val reachedLegacy = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        // The first claim pauses as it reads the legacy jar.
+        val pausing = object : dev.shinsou.kmp.files.TransactionalKeyValueStore by shared {
+            override suspend fun getString(key: String): String? {
+                if (key == "source.77.cookies" && !reachedLegacy.isCompleted) {
+                    reachedLegacy.complete(Unit)
+                    resume.await()
+                }
+                return shared.getString(key)
+            }
+        }
+        KeyValuePluginStorage(shared).setCookie(77L, PluginCookie("session", "cookie-secret", "source.example"))
+        val key = SourceKey.fromLegacy("package.shared", 77L)
+        val first = BoundPluginStorage(KeyValuePluginStorage(pausing), key, allowLegacyMigration = true)
+        val second = BoundPluginStorage(KeyValuePluginStorage(shared), key, allowLegacyMigration = true)
+        val reading = launch { first.getCookies(77L) }
+        reachedLegacy.await()
+        // Another process signs out while the first claim is under way: it waits for it.
+        val signingOut = launch { second.clearCookies(77L) }
+        resume.complete(Unit)
+        reading.join()
+        signingOut.join()
+        assertTrue(second.getCookies(77L).isEmpty())
+        assertTrue(first.getCookies(77L).isEmpty(), "the other process's sign-out is seen, not a cached jar")
+        first.setCookie(77L, PluginCookie("fresh", "new", "source.example"))
+        assertEquals(listOf("fresh"), second.getCookies(77L).map { it.name }, "never the signed-out cookie written back")
     }
 
     @Test
@@ -485,6 +786,31 @@ class BoundPluginStorageSecurityTest {
         )
         assertFailsWith<IllegalArgumentException> {
             exact.setPreference(701L, "overflow", "x")
+        }
+    }
+
+    @Test
+    fun aValueHoldingHalfOfACharacterIsRefusedBeforeItCountsAgainstTheQuota() = runTest {
+        val half = "\uD83D"
+        val keyValues = WholeTextOnlyKeyValueStore()
+        val legacy = KeyValuePluginStorage(keyValues)
+        val exact = BoundPluginStorage(KeyValuePluginStorage(keyValues), SourceKey.fromLegacy("package.half", 704L))
+        val full = "x".repeat((MAX_PLUGIN_PREFERENCE_TOTAL_BYTES_PER_SOURCE - "large".length).toInt())
+        listOf(703L to legacy, 704L to exact).forEach { (sourceId, storage) ->
+            assertFailsWith<IllegalArgumentException> { storage.setPreference(sourceId, "large", full.dropLast(1) + half) }
+            assertFailsWith<IllegalArgumentException> { storage.setPreference(sourceId, "theme$half", "dark") }
+            assertFailsWith<IllegalArgumentException> { storage.setCredential(sourceId, PluginCredential("reader", "pass$half")) }
+            assertFailsWith<IllegalArgumentException> { storage.setWebChallengeUserAgent(sourceId, "Agent/1 $half") }
+            assertFailsWith<IllegalArgumentException> {
+                storage.setCookie(sourceId, PluginCookie(name = "sid", value = "1", domain = "example.com", path = "/a$half"))
+            }
+        }
+        assertTrue(keyValues.values.isEmpty(), "nothing refused left a reservation or an owner behind: ${keyValues.values.keys}")
+        assertEquals(0, keyValues.refused)
+        // The whole quota is still there for a value the stores can keep.
+        listOf(703L to legacy, 704L to exact).forEach { (sourceId, storage) ->
+            storage.setPreference(sourceId, "large", full)
+            assertEquals(full, storage.getPreference(sourceId, "large"))
         }
     }
 
@@ -650,9 +976,8 @@ class BoundPluginStorageSecurityTest {
         raw.setCredential(708L, PluginCredential("old-user", "old-password"))
         keyValues.failLegacyCleanup = true
 
-        assertFailsWith<IllegalStateException> {
-            raw.setCredential(708L, PluginCredential("new-user", "new-password"))
-        }
+        // Committed is stored: a cleanup that fails afterwards is never reported as a failed write.
+        raw.setCredential(708L, PluginCredential("new-user", "new-password"))
 
         assertEquals(
             PluginCredential("new-user", "new-password"),
@@ -760,6 +1085,24 @@ private class FailingCredentialCleanupKeyValueStore : KeyValueStore {
         if (failLegacyCleanup && key.endsWith(".credential.username")) {
             error("injected obsolete credential cleanup failure")
         }
+        values.remove(key)
+    }
+}
+
+/** Refuses half of a character, as every platform store does. */
+private class WholeTextOnlyKeyValueStore : KeyValueStore {
+    val values = mutableMapOf<String, String>()
+    var refused = 0
+
+    override suspend fun getString(key: String): String? = values[key]
+    override suspend fun putString(key: String, value: String) {
+        if (!value.isWholeText()) {
+            refused++
+            throw IllegalArgumentException("half of a character")
+        }
+        values[key] = value
+    }
+    override suspend fun remove(key: String) {
         values.remove(key)
     }
 }

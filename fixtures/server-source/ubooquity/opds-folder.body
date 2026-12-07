@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:dcterms="http://purl.org/dc/terms/"
+      xmlns:pse="http://vaemendis.net/opds-pse/ns" xmlns:opds="http://opds-spec.org/2010/catalog" xml:lang="en"
+      xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+    <id>http://86b39da4b8f8447cb97c4619c61b08b4-8-files</id>
+    <title>Pixel Tales</title>
+    <updated>2026-11-26T18:06:55Z</updated>
+    <icon>/theme/common/favicon.ico</icon>
+    <author>
+        <name>Ubooquity server</name>
+        <uri></uri>
+    </author>
+
+    <link type="application/atom+xml; profile=opds-catalog; kind=acquisition" rel="self" href="/opds/comics/8/?displayFiles=true"/>
+    <link type="application/atom+xml; profile=opds-catalog; kind=navigation" rel="start" href="/opds"/>
+
+
+
+    <entry>
+        <title>Pixel Tales c001</title>
+        <id>13</id>
+        <author><name>Synthetic Fixture </name></author>
+        <dcterms:language>en</dcterms:language>
+        <updated>2026-11-26T18:06:55Z</updated>
+        <content type="html">Pixel Tales C1&lt;br/&gt;&lt;br/&gt;CBZ (0 MB) &lt;br/&gt;&lt;br/&gt;&lt;br/&gt; [Pixel Tales - 1] &lt;br/&gt;&lt;br/&gt;&lt;br/&gt;</content>
+        <link type="image/jpeg" rel="http://opds-spec.org/image" href="/opds/comics/cover/13/cov.jpg"/>
+        <link type="image/jpeg" rel="http://opds-spec.org/image/thumbnail" href="/opds/comics/cover/13/cov.jpg"/>
+        <link type="application/octet-stream" rel="http://opds-spec.org/acquisition" href="/opds/comics/download/13/Pixel+Tales+c001.cbz"/>
+        <link type="image/jpeg" rel="http://vaemendis.net/opds-pse/stream" href="/opds/comicreader/13?page={pageNumber}&amp;width={maxWidth}" pse:count="4"/>
+    </entry>
+    <entry>
+        <title>Pixel Tales c002</title>
+        <id>11</id>
+        <author><name>Synthetic Fixture </name></author>
+        <dcterms:language>en</dcterms:language>
+        <updated>2026-11-26T18:06:55Z</updated>
+        <content type="html">Pixel Tales C2&lt;br/&gt;&lt;br/&gt;CBZ (0 MB) &lt;br/&gt;&lt;br/&gt;&lt;br/&gt; [Pixel Tales - 2] &lt;br/&gt;&lt;br/&gt;&lt;br/&gt;</content>
+        <link type="image/jpeg" rel="http://opds-spec.org/image" href="/opds/comics/cover/11/cov.jpg"/>
+        <link type="image/jpeg" rel="http://opds-spec.org/image/thumbnail" href="/opds/comics/cover/11/cov.jpg"/>
+        <link type="application/octet-stream" rel="http://opds-spec.org/acquisition" href="/opds/comics/download/11/Pixel+Tales+c002.cbz"/>
+        <link type="image/jpeg" rel="http://vaemendis.net/opds-pse/stream" href="/opds/comicreader/11?page={pageNumber}&amp;width={maxWidth}" pse:count="4"/>
+    </entry>
+    <entry>
+        <title>Pixel Tales c003</title>
+        <id>12</id>
+        <author><name>Synthetic Fixture </name></author>
+        <dcterms:language>en</dcterms:language>
+        <updated>2026-11-26T18:06:55Z</updated>
+        <content type="html">Pixel Tales C3&lt;br/&gt;&lt;br/&gt;CBZ (0 MB) &lt;br/&gt;&lt;br/&gt;&lt;br/&gt; [Pixel Tales - 3] &lt;br/&gt;&lt;br/&gt;&lt;br/&gt;</content>
+        <link type="image/jpeg" rel="http://opds-spec.org/image" href="/opds/comics/cover/12/cov.jpg"/>
+        <link type="image/jpeg" rel="http://opds-spec.org/image/thumbnail" href="/opds/comics/cover/12/cov.jpg"/>
+        <link type="application/octet-stream" rel="http://opds-spec.org/acquisition" href="/opds/comics/download/12/Pixel+Tales+c003.cbz"/>
+        <link type="image/jpeg" rel="http://vaemendis.net/opds-pse/stream" href="/opds/comicreader/12?page={pageNumber}&amp;width={maxWidth}" pse:count="4"/>
+    </entry>
+    <entry>
+        <title>Pixel Tales c004</title>
+        <id>9</id>
+        <author><name>Synthetic Fixture </name></author>
+        <dcterms:language>en</dcterms:language>
+        <updated>2026-11-26T18:06:55Z</updated>
+        <content type="html">Pixel Tales C4&lt;br/&gt;&lt;br/&gt;CBZ (0 MB) &lt;br/&gt;&lt;br/&gt;&lt;br/&gt; [Pixel Tales - 4] &lt;br/&gt;&lt;br/&gt;&lt;br/&gt;</content>
+        <link type="image/jpeg" rel="http://opds-spec.org/image" href="/opds/comics/cover/9/cov.jpg"/>
+        <link type="image/jpeg" rel="http://opds-spec.org/image/thumbnail" href="/opds/comics/cover/9/cov.jpg"/>
+        <link type="application/octet-stream" rel="http://opds-spec.org/acquisition" href="/opds/comics/download/9/Pixel+Tales+c004.cbz"/>
+        <link type="image/jpeg" rel="http://vaemendis.net/opds-pse/stream" href="/opds/comicreader/9?page={pageNumber}&amp;width={maxWidth}" pse:count="4"/>
+    </entry>
+    <entry>
+        <title>Pixel Tales c005</title>
+        <id>10</id>
+        <author><name>Synthetic Fixture </name></author>
+        <dcterms:language>en</dcterms:language>
+        <updated>2026-11-26T18:06:55Z</updated>
+        <content type="html">Pixel Tales C5&lt;br/&gt;&lt;br/&gt;CBZ (0 MB) &lt;br/&gt;&lt;br/&gt;&lt;br/&gt; [Pixel Tales - 5] &lt;br/&gt;&lt;br/&gt;&lt;br/&gt;</content>
+        <link type="image/jpeg" rel="http://opds-spec.org/image" href="/opds/comics/cover/10/cov.jpg"/>
+        <link type="image/jpeg" rel="http://opds-spec.org/image/thumbnail" href="/opds/comics/cover/10/cov.jpg"/>
+        <link type="application/octet-stream" rel="http://opds-spec.org/acquisition" href="/opds/comics/download/10/Pixel+Tales+c005.cbz"/>
+        <link type="image/jpeg" rel="http://vaemendis.net/opds-pse/stream" href="/opds/comicreader/10?page={pageNumber}&amp;width={maxWidth}" pse:count="4"/>
+    </entry>
+
+</feed>
+<!-- Powered by Ubooquity -->

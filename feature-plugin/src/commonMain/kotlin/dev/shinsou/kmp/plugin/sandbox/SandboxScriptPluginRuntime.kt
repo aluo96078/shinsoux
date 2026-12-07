@@ -5,6 +5,7 @@ import dev.shinsou.kmp.plugin.contracts.LoginAttemptResult
 import dev.shinsou.kmp.plugin.contracts.MangasPage
 import dev.shinsou.kmp.plugin.contracts.Page
 import dev.shinsou.kmp.plugin.storage.PluginCredential
+import dev.shinsou.kmp.plugin.storage.PluginSignInSession
 import dev.shinsou.kmp.plugin.model.PluginExecutionLimits
 import dev.shinsou.kmp.plugin.model.PluginManifest
 import dev.shinsou.kmp.plugin.model.PluginResourceLimitException
@@ -24,6 +25,7 @@ import dev.shinsou.kmp.plugin.runtime.requireRuntimePermission
 import dev.shinsou.kmp.plugin.sandbox.SandboxScriptJson.bool
 import dev.shinsou.kmp.plugin.sandbox.SandboxScriptJson.str
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
@@ -279,6 +281,21 @@ internal class SandboxScriptPluginRuntime(
         )
     }
 
+    override suspend fun getMigrationChapterList(manga: SManga): List<SChapter> =
+        SandboxScriptJson.strictChapters(call("getChapterList", JsonArray(listOf(SandboxScriptJson.mangaJson(manga)))))
+
+    override suspend fun getMigrationChapterListPage(manga: SManga, page: Int): dev.shinsou.kmp.plugin.contracts.ChapterListPage? {
+        if (!supportsChapterPaging) return null
+        val result = call(
+            "getChapterListPage",
+            JsonArray(listOf(SandboxScriptJson.mangaJson(manga), JsonPrimitive(page))),
+        ) as? JsonObject ?: throw IllegalStateException("Plugin '$pluginId' returned no chapter page")
+        return dev.shinsou.kmp.plugin.contracts.ChapterListPage(
+            chapters = SandboxScriptJson.strictChapters(result["chapters"]),
+            hasNextPage = SandboxScriptJson.strictBool(result["hasNextPage"], "whether more chapters follow"),
+        )
+    }
+
     override var supportsChapterText: Boolean = false
         private set
 
@@ -327,15 +344,37 @@ internal class SandboxScriptPluginRuntime(
         // The one host-started invocation in which the script may read or store passwords (§6.4),
         // in a sandbox of its own that is destroyed afterwards: the long-lived runtime never holds
         // the password, and this one can only reach the credential origins.
-        val result = SandboxScriptJson.loginResult(oneShotLogin(username, password))
-        if (result.loggedIn) environment.storage.setCredential(id, PluginCredential(username, password))
+        // The session the host's sign-in owns, when it says: the script's and this credential write
+        // land only while it is current, never over a newer sign-in's (another instance's).
+        val signInSession = currentCoroutineContext()[PluginSignInSession]?.session
+        val result = SandboxScriptJson.loginResult(oneShotLogin(username, password, signInSession))
+        if (result.loggedIn) {
+            val credential = PluginCredential(username, password)
+            if (signInSession == null) {
+                environment.storage.setCredential(id, credential)
+            } else {
+                check(environment.storage.setCredentialInCookieSession(id, signInSession, credential)) {
+                    "A newer sign-in began before this one stored its credential"
+                }
+            }
+        }
         return result
     }
 
     override suspend fun logout() {
         environment.requireRuntimePermission(PluginRuntimePermission.CREDENTIAL_ACCESS)
-        environment.storage.clearCredential(id)
-        if (hasFunction("logout")) call("logout", JsonArray(emptyList()))
+        // In the host's sign-out session, when it says: a newer sign-in (another instance's) keeps its credential.
+        val session = currentCoroutineContext()[PluginSignInSession]?.session
+        if (session == null) {
+            environment.storage.clearCredential(id)
+            if (hasFunction("logout")) call("logout", JsonArray(emptyList()))
+        } else {
+            environment.storage.setCredentialInCookieSession(id, session, null)
+            // The script's logout too: its requests, cookie changes and credential steps only in that session.
+            // Pinned inside the sandbox lock, for this invocation alone: a queued call never changes it.
+            // The lookup too (a getter can run script): held to the session like the hook.
+            if (hasFunction("logout", pin = session)) call("logout", JsonArray(emptyList()), pin = session)
+        }
     }
 
     override suspend fun close() {
@@ -405,12 +444,12 @@ internal class SandboxScriptPluginRuntime(
      * not a resident of the lifecycle: nothing of it outlives the call but the host-kept cookies
      * and credential.
      */
-    private suspend fun oneShotLogin(username: String, password: String): JsonElement =
+    private suspend fun oneShotLogin(username: String, password: String, signInSession: String?): JsonElement =
         // One login at a time per source, and a small app-wide bound: a retry loop (or a script
         // that makes the host log in repeatedly) cannot start helper processes without limit.
-        loginLock.withLock { LOGIN_SANDBOX_PERMITS.withPermit { runOneShotLogin(username, password) } }
+        loginLock.withLock { LOGIN_SANDBOX_PERMITS.withPermit { runOneShotLogin(username, password, signInSession) } }
 
-    private suspend fun runOneShotLogin(username: String, password: String): JsonElement {
+    private suspend fun runOneShotLogin(username: String, password: String, signInSession: String?): JsonElement {
         if (closed) throw SandboxBrokenException("closed")
         val args = JsonArray(listOf(JsonPrimitive(username), JsonPrimitive(password))).toString()
         if (pluginUtf8ByteCountAtMost(args, limits.maxInvocationInputBytes) == null) {
@@ -418,13 +457,19 @@ internal class SandboxScriptPluginRuntime(
         }
         lifecycle?.requireEnabled(packageId)
         var loginGeneration = 1L
+        // Within the sign-in's own cookie session, when the host says which: no request of this
+        // login reads or writes the jar of a newer sign-in (another instance's) begun meanwhile.
+        val loginNetwork = environment.network.scopedToCredentialOriginsOnly().let { network ->
+            signInSession?.let(network::pinnedToCookieSession) ?: network
+        }
         val loginDispatcher = SandboxBridgeDispatcher(
-            environment = environment.copy(network = environment.network.scopedToCredentialOriginsOnly()),
+            environment = environment.copy(network = loginNetwork),
             source = source,
             limits = limits,
             policy = policyForLogin,
             currentGeneration = { loginGeneration },
             nowEpochMillis = nowEpochMillisForLogin,
+            signInSession = signInSession,
         ).also { it.sourceHeaders = dispatcher.sourceHeaders }
         val login = SandboxSession(
             transport = transports.open(manifest.id),
@@ -453,64 +498,71 @@ internal class SandboxScriptPluginRuntime(
         }
     }
 
-    private suspend fun hasFunction(method: String): Boolean =
-        call("__shinsouHasFunction", JsonArray(listOf(JsonPrimitive(method)))).bool()
+    private suspend fun hasFunction(method: String, pin: String? = null): Boolean =
+        call("__shinsouHasFunction", JsonArray(listOf(JsonPrimitive(method))), pin = pin).bool()
 
     private suspend fun mangasPage(method: String, args: JsonArray): MangasPage {
         logs = emptyList()
         return SandboxScriptJson.mangasPage(call(method, args))
     }
 
-    private suspend fun call(method: String, args: JsonArray, loginInvocation: Boolean = false): JsonElement {
+    private suspend fun call(method: String, args: JsonArray, loginInvocation: Boolean = false, pin: String? = null): JsonElement {
         val encoded = args.toString()
         if (pluginUtf8ByteCountAtMost(encoded, limits.maxInvocationInputBytes) == null) {
             throw PluginResourceLimitException("Plugin '$pluginId' exceeded the ${limits.maxInvocationInputBytes}-byte invocation input limit")
         }
         val json = sandboxLock.withLock {
-            if (closed) throw SandboxBrokenException("closed")
-            var current: SandboxSession? = session
-            var starting = false
-            try {
-                lifecycle?.requireEnabled(packageId) // also stops a live sandbox once the package is disabled
-                if (current == null || current.isBroken) {
-                    stopSandbox()
-                    starting = true
-                    current = startSandbox()
-                    starting = false
-                }
-                lifecycle?.touch(this)
-                current.invoke(method, encoded, loginInvocation)
-            } catch (e: SandboxInvocationException) {
-                // A script that cannot load would otherwise start a new process on every call.
-                val strike = e.code.strike() ?: SandboxStrike.CRASH.takeIf { starting || current?.isBroken == true }
-                if (strike != null) withContext(NonCancellable) { lifecycle?.strike(packageId, strike) }
-                throw when (e.code) {
-                    SandboxErrorCode.LIMIT_MEMORY, SandboxErrorCode.LIMIT_STACK, SandboxErrorCode.LIMIT_TIME,
-                    SandboxErrorCode.LIMIT_BRIDGE, SandboxErrorCode.LIMIT_RESULT,
-                    -> PluginResourceLimitException("Plugin '$pluginId' exceeded its ${e.code.name} limit")
-                    else -> e
-                }
-            } catch (e: SandboxBrokenException) {
-                if (!closed) withContext(NonCancellable) { lifecycle?.strike(packageId, SandboxStrike.CRASH) }
-                throw e
-            } catch (e: SandboxDisabledException) {
-                stopSandbox()
-                throw e
-            } finally {
-                // Also on cancellation: the lifecycle must see every call end.
-                withContext(NonCancellable) {
-                    val self = this@SandboxScriptPluginRuntime
-                    if (session == null || session?.isBroken == true) {
+            // A sign-out's pin holds from the start, a cold start's script load included: no bridge
+            // step of this invocation runs outside it.
+            withPin(pin) {
+                if (closed) throw SandboxBrokenException("closed")
+                var current: SandboxSession? = session
+                var starting = false
+                try {
+                    lifecycle?.requireEnabled(packageId) // also stops a live sandbox once the package is disabled
+                    if (current == null || current.isBroken) {
                         stopSandbox()
-                        lifecycle?.stopped(self)
-                    } else {
-                        lifecycle?.idle(self)
+                        starting = true
+                        current = startSandbox()
+                        starting = false
+                    }
+                    lifecycle?.touch(this)
+                    current.invoke(method, encoded, loginInvocation)
+                } catch (e: SandboxInvocationException) {
+                    // A script that cannot load would otherwise start a new process on every call.
+                    val strike = e.code.strike() ?: SandboxStrike.CRASH.takeIf { starting || current?.isBroken == true }
+                    if (strike != null) withContext(NonCancellable) { lifecycle?.strike(packageId, strike) }
+                    throw when (e.code) {
+                        SandboxErrorCode.LIMIT_MEMORY, SandboxErrorCode.LIMIT_STACK, SandboxErrorCode.LIMIT_TIME,
+                        SandboxErrorCode.LIMIT_BRIDGE, SandboxErrorCode.LIMIT_RESULT,
+                        -> PluginResourceLimitException("Plugin '$pluginId' exceeded its ${e.code.name} limit")
+                        else -> e
+                    }
+                } catch (e: SandboxBrokenException) {
+                    if (!closed) withContext(NonCancellable) { lifecycle?.strike(packageId, SandboxStrike.CRASH) }
+                    throw e
+                } catch (e: SandboxDisabledException) {
+                    stopSandbox()
+                    throw e
+                } finally {
+                    // Also on cancellation: the lifecycle must see every call end.
+                    withContext(NonCancellable) {
+                        val self = this@SandboxScriptPluginRuntime
+                        if (session == null || session?.isBroken == true) {
+                            stopSandbox()
+                            lifecycle?.stopped(self)
+                        } else {
+                            lifecycle?.idle(self)
+                        }
                     }
                 }
             }
         }
         return SandboxScriptJson.parseBoundedResult(json, limits, pluginId)
     }
+
+    private suspend fun <T> withPin(pin: String?, block: suspend () -> T): T =
+        if (pin == null) block() else dispatcher.pinnedTo(pin, block)
 
     private fun appendLog(bytes: ByteArray) {
         val next = ArrayDeque(logs)

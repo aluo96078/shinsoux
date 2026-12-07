@@ -124,6 +124,19 @@ internal class PluginExtensionPublicationCatalog(
         }
     }
 
+    /** The units a library migration reads: every one the source has, or an error ([ExtensionSourceV2.migrationUnits]). */
+    suspend fun extensionMigrationUnitsV2(
+        sourceKey: SourceKey,
+        remotePublicationId: String,
+        page: Int,
+    ): PagedResultV2<RemoteUnitV2> = withContext(defaultDispatcher) {
+        manager.withUserInteractionContext(sourceKey) {
+            manager.withVisibleEventContext(sourceKey, remotePublicationId) {
+                core.extensionGatewayV2.migrationUnits(sourceKey, remotePublicationId, page)
+            }
+        }
+    }
+
     override suspend fun extensionContentV2(
         sourceKey: SourceKey,
         remotePublicationId: String,

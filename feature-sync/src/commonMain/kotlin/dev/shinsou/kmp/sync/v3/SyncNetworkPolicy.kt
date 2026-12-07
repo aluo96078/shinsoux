@@ -1,5 +1,7 @@
 package dev.shinsou.kmp.sync.v3
 
+import dev.shinsou.kmp.network.SelfHostedAddressPolicy
+
 /** A validated sync server base URL (no trailing slash). */
 public data class SyncServerAddress(
     val baseUrl: String,
@@ -10,7 +12,14 @@ public data class SyncServerAddress(
 }
 
 public class SyncServerAddressException(public val reason: Reason, message: String) : IllegalArgumentException(message) {
-    public enum class Reason { EMPTY, INVALID, UNSUPPORTED_SCHEME, INSECURE_PUBLIC_HOST }
+    public enum class Reason {
+        EMPTY,
+        INVALID,
+        UNSUPPORTED_SCHEME,
+        INSECURE_PUBLIC_HOST,
+        /** Plain HTTP to a host name this device's transport refuses (iOS App Transport Security). */
+        PLAIN_HTTP_BLOCKED_ON_DEVICE,
+    }
 }
 
 /**
@@ -18,7 +27,7 @@ public class SyncServerAddressException(public val reason: Reason, message: Stri
  * user's own network); every other host must use HTTPS. Credentials in the URL are rejected.
  */
 public object SyncNetworkPolicy {
-    public fun parse(input: String): SyncServerAddress {
+    public fun parse(input: String, appTransportSecurity: Boolean = SelfHostedAddressPolicy.platformEnforcesAppTransportSecurity): SyncServerAddress {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) throw SyncServerAddressException(SyncServerAddressException.Reason.EMPTY, "Server address is empty")
         val hasScheme = "://" in trimmed
@@ -41,13 +50,24 @@ public object SyncNetworkPolicy {
         }
         val local = isLocalOrPrivateHost(host)
         val effectiveScheme = scheme ?: if (local) "http" else "https"
-        if (effectiveScheme == "http" && !local) {
+        if (effectiveScheme == "http") requirePlainHttpAllowed(host, local, appTransportSecurity)
+        return SyncServerAddress("$effectiveScheme://$authority$path", insecureLan = effectiveScheme == "http")
+    }
+
+    /** Plain HTTP only on the local network, and only to a host this device's transport lets it reach. */
+    private fun requirePlainHttpAllowed(host: String, local: Boolean, appTransportSecurity: Boolean) {
+        if (!local) {
             throw SyncServerAddressException(
                 SyncServerAddressException.Reason.INSECURE_PUBLIC_HOST,
                 "Plain HTTP is only allowed on a local network",
             )
         }
-        return SyncServerAddress("$effectiveScheme://$authority$path", insecureLan = effectiveScheme == "http")
+        if (!SelfHostedAddressPolicy.plainHttpReachable(host, appTransportSecurity)) {
+            throw SyncServerAddressException(
+                SyncServerAddressException.Reason.PLAIN_HTTP_BLOCKED_ON_DEVICE,
+                "This device allows plain HTTP only to an IP address, a single-label name or a .local name",
+            )
+        }
     }
 
     internal fun hostOf(baseUrl: String): String = hostOfAuthority(baseUrl.substringAfter("://").substringBefore('/'))
@@ -66,26 +86,6 @@ public object SyncNetworkPolicy {
         return if (tail.startsWith(":") && tail.length > 1) tail.substring(1) else null
     }
 
-    public fun isLocalOrPrivateHost(host: String): Boolean {
-        val h = host.lowercase().trimEnd('.')
-        if (h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".lan") || h.endsWith(".home.arpa")) {
-            return true
-        }
-        ipv4(h)?.let { (a, b) ->
-            return a == 127 || a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168) || (a == 169 && b == 254)
-        }
-        if (':' in h) {
-            return h == "::1" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")
-        }
-        // A bare single-label name ("nas", "macbook") only resolves on the local network.
-        return '.' !in h && h.isNotEmpty()
-    }
-
-    private fun ipv4(host: String): Pair<Int, Int>? {
-        val parts = host.split('.')
-        if (parts.size != 4) return null
-        val numbers = parts.map { it.toIntOrNull() ?: return null }
-        if (numbers.any { it !in 0..255 }) return null
-        return numbers[0] to numbers[1]
-    }
+    /** Shared with the self-hosted server sources (ADR-0014 §5.1), including the Tailscale ranges. */
+    public fun isLocalOrPrivateHost(host: String): Boolean = SelfHostedAddressPolicy.isLocalOrPrivateHost(host)
 }

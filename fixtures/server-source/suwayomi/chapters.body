@@ -1,0 +1,35 @@
+{
+ "data": {
+  "chapters": {
+   "nodes": [
+    {
+     "id": 1,
+     "name": "Chapter 1",
+     "chapterNumber": 1.0,
+     "sourceOrder": 1,
+     "isRead": false,
+     "lastPageRead": 2,
+     "pageCount": 4
+    },
+    {
+     "id": 2,
+     "name": "Chapter 2",
+     "chapterNumber": 2.0,
+     "sourceOrder": 2,
+     "isRead": false,
+     "lastPageRead": 0,
+     "pageCount": -1
+    },
+    {
+     "id": 3,
+     "name": "Chapter 3",
+     "chapterNumber": 3.0,
+     "sourceOrder": 3,
+     "isRead": false,
+     "lastPageRead": 0,
+     "pageCount": -1
+    }
+   ]
+  }
+ }
+}

@@ -471,7 +471,8 @@ public interface BrowseCallbacks :
     SourceAuth,
     SourceWebSession,
     ExtensionManagement,
-    ExtensionTrust {
+    ExtensionTrust,
+    ServerSources {
     public companion object {
         public val None: BrowseCallbacks = EmptyBrowseCallbacks()
     }
@@ -485,7 +486,7 @@ private val emptyBrowseState = MutableStateFlow(BrowseSnapshot())
  * platform bridge cannot leave one out by accident; previews, [BrowseCallbacks.None] and test
  * fakes extend this class instead and override only what they use.
  */
-public open class EmptyBrowseCallbacks : BrowseCallbacks {
+public open class EmptyBrowseCallbacks : BrowseCallbacks, ServerSources by EmptyServerSources() {
     override val state: StateFlow<BrowseSnapshot> get() = emptyBrowseState
     override val sourceRefreshInvalidations: StateFlow<Map<SourceKey, Long>> get() = emptySourceRefreshInvalidations
     override val extensionDownloadsV2: StateFlow<List<dev.shinsou.kmp.domain.model.ExtensionDownloadEntryV2>> get() = emptyExtensionDownloads

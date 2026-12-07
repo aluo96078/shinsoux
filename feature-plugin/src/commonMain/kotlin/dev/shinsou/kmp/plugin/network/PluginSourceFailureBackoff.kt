@@ -28,6 +28,12 @@ internal class PluginSourceBackoffException(host: String, retryInMillis: Long) :
  */
 internal class PluginMalformedResponseException(message: String) : IllegalArgumentException(message)
 
+/**
+ * A hop refused as it was about to be sent: the cookie session it began in ended (a sign-out, a
+ * sign-in). Nothing reached the host, so it never counts against it.
+ */
+internal class PluginCookieSessionChangedException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
 /** [require] for what makes an answer malformed: fails with [PluginMalformedResponseException]. */
 @OptIn(ExperimentalContracts::class)
 internal inline fun requireWellFormedResponse(value: Boolean, message: () -> String) {
@@ -76,6 +82,8 @@ public class PluginSourceFailureBackoff(
             throw cancelled
         } catch (tooLarge: PluginResourceLimitException) {
             throw tooLarge // the host answered; the answer was refused
+        } catch (changed: PluginCookieSessionChangedException) {
+            throw changed // never sent: the host was not asked
         } catch (malformed: PluginMalformedResponseException) {
             recordFailure(key) // the host keeps answering with what cannot be read
             throw malformed

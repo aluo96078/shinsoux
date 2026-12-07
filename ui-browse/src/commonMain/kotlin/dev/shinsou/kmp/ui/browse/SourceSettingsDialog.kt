@@ -122,7 +122,8 @@ internal fun SourceSettingsDialog(
         }
     }
 
-    LaunchedEffect(source.id) {
+    // What is stored now: on opening, and after a sign-out that did not finish (a newer sign-in kept its credential).
+    suspend fun reloadSecrets() {
         secretsLoading = true
         secretsError = null
         runCatchingCancellable { auth.loadSourceSecrets(source.id) }
@@ -140,6 +141,8 @@ internal fun SourceSettingsDialog(
             }
         secretsLoading = false
     }
+
+    LaunchedEffect(source.id) { reloadSecrets() }
 
     AlertDialog(
         modifier = Modifier.dismissKeyboardOnMobileBlankTap(),
@@ -251,6 +254,7 @@ internal fun SourceSettingsDialog(
                                                         password = ""
                                                     }
                                                     .onFailure {
+                                                        reloadSecrets()
                                                         loginError = strings.text(
                                                             StringKey.THE_LOGIN_OPERATION_FAILED_UNEXPECTEDLY,
                                                         )

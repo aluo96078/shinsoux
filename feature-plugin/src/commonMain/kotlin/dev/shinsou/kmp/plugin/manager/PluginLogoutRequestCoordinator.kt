@@ -2,6 +2,7 @@ package dev.shinsou.kmp.plugin.manager
 
 import dev.shinsou.kmp.domain.model.ExactPluginSourceTarget
 import dev.shinsou.kmp.domain.model.PluginArtifactIdentity
+import kotlin.random.Random
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -34,8 +35,22 @@ internal object ExactPluginSessionOwnership {
     fun ownerKey(target: ExactPluginSourceTarget): String =
         "plugin.events.sessionOwner.v2.${targetKey(target)}"
 
+    /** The owner record a sign-in writes: the target, and an ID of this sign-in alone. */
+    fun ownerValue(target: ExactPluginSourceTarget): String =
+        targetKey(target) + SIGN_IN_SEPARATOR + Random.nextBytes(SIGN_IN_ID_BYTES).joinToString("") { byte ->
+            (byte.toInt() and 0xff).toString(16).padStart(2, '0')
+        }
+
     fun authorizesCleanup(storedOwner: String?, target: ExactPluginSourceTarget): Boolean =
-        storedOwner != null && storedOwner == targetKey(target)
+        storedOwner != null && targetKey(target).let { key ->
+            // A record from before sign-in IDs is the target alone.
+            storedOwner == key || storedOwner.startsWith(key + SIGN_IN_SEPARATOR) &&
+                storedOwner.length == key.length + 1 + SIGN_IN_ID_BYTES * 2 &&
+                storedOwner.substring(key.length + 1).all { it in '0'..'9' || it in 'a'..'f' }
+        }
+
+    private const val SIGN_IN_SEPARATOR = '#'
+    private const val SIGN_IN_ID_BYTES = 16
 }
 
 /** Bounded exact-event confirmation queue. Expired requests can never execute later. */

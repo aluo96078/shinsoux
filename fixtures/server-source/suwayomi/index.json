@@ -1,0 +1,125 @@
+{
+  "server": "suwayomi",
+  "host": "http://suwayomi.fixture.lan",
+  "exchanges": [
+    {
+      "name": "graphql-unauthenticated",
+      "method": "POST",
+      "path": "/api/graphql",
+      "auth": "none",
+      "status": 404,
+      "headers": {
+        "server": "Jetty(12.1.12)",
+        "content-type": "text/plain",
+        "www-authenticate": "Basic",
+        "content-length": "9"
+      },
+      "bodyBytes": 9,
+      "requestBody": {
+        "query": "{ aboutServer { name } }"
+      },
+      "note": "404 with WWW-Authenticate: Basic, not 401",
+      "body": "graphql-unauthenticated.body"
+    },
+    {
+      "name": "about-server",
+      "method": "POST",
+      "path": "/api/graphql",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "server": "Jetty(12.1.12)",
+        "content-type": "application/json",
+        "content-length": "94"
+      },
+      "bodyBytes": 94,
+      "requestBody": {
+        "query": "{ aboutServer { name version buildType } }"
+      },
+      "body": "about-server.body"
+    },
+    {
+      "name": "library",
+      "method": "POST",
+      "path": "/api/graphql",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "server": "Jetty(12.1.12)",
+        "content-type": "application/json",
+        "content-length": "152"
+      },
+      "bodyBytes": 152,
+      "requestBody": {
+        "query": "{ mangas(condition:{inLibrary:true}) { nodes { id title thumbnailUrl status } } categories { nodes { id name } } }"
+      },
+      "body": "library.body"
+    },
+    {
+      "name": "chapters",
+      "method": "POST",
+      "path": "/api/graphql",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "server": "Jetty(12.1.12)",
+        "content-type": "application/json",
+        "content-length": "365"
+      },
+      "bodyBytes": 365,
+      "requestBody": {
+        "query": "{ chapters(condition:{mangaId:1}) { nodes { id name chapterNumber sourceOrder isRead lastPageRead pageCount } } }"
+      },
+      "body": "chapters.body"
+    },
+    {
+      "name": "fetch-chapter-pages",
+      "method": "POST",
+      "path": "/api/graphql",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "server": "Jetty(12.1.12)",
+        "content-type": "application/json",
+        "content-length": "208"
+      },
+      "bodyBytes": 208,
+      "requestBody": {
+        "query": "mutation { fetchChapterPages(input:{chapterId:1}) { pages chapter { pageCount } } }"
+      },
+      "note": "pages are server-relative REST URLs",
+      "body": "fetch-chapter-pages.body"
+    },
+    {
+      "name": "page-0",
+      "method": "GET",
+      "path": "/api/v1/manga/1/chapter/1/page/0",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "server": "Jetty(12.1.12)",
+        "content-type": "image/png",
+        "content-length": "3925"
+      },
+      "bodyBytes": 3925,
+      "body": "page-0.body"
+    },
+    {
+      "name": "update-progress",
+      "method": "POST",
+      "path": "/api/graphql",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "server": "Jetty(12.1.12)",
+        "content-type": "application/json",
+        "content-length": "79"
+      },
+      "bodyBytes": 79,
+      "requestBody": {
+        "query": "mutation { updateChapter(input:{id:1, patch:{lastPageRead:2}}) { chapter { id lastPageRead isRead } } }"
+      },
+      "body": "update-progress.body"
+    }
+  ]
+}

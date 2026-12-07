@@ -1,0 +1,51 @@
+{
+  "server": "ubooquity",
+  "host": "http://ubooquity.fixture.lan",
+  "exchanges": [
+    {
+      "name": "opds-root",
+      "method": "GET",
+      "path": "/opds-comics/",
+      "auth": "none",
+      "status": 200,
+      "headers": {
+        "content-type": "text/xml;charset=utf-8",
+        "content-length": "2317",
+        "server": "Jetty(11.0.15)"
+      },
+      "bodyBytes": 2317,
+      "note": "text/xml",
+      "body": "opds-root.body"
+    },
+    {
+      "name": "opds-folder",
+      "method": "GET",
+      "path": "/opds/comics/8/?displayFiles=true",
+      "auth": "none",
+      "status": 200,
+      "headers": {
+        "content-type": "text/xml;charset=utf-8",
+        "content-length": "5465",
+        "server": "Jetty(11.0.15)"
+      },
+      "bodyBytes": 5465,
+      "note": "advertises PSE with {maxWidth}",
+      "body": "opds-folder.body"
+    },
+    {
+      "name": "pse-broken",
+      "method": "GET",
+      "path": "/opds/comicreader/13?page=0&width=400",
+      "auth": "none",
+      "status": 200,
+      "headers": {
+        "content-type": "text/xml;charset=utf-8",
+        "content-length": "2317",
+        "server": "Jetty(11.0.15)"
+      },
+      "bodyBytes": 2317,
+      "note": "PSE stream returns the catalog XML instead of an image",
+      "body": "pse-broken.body"
+    }
+  ]
+}

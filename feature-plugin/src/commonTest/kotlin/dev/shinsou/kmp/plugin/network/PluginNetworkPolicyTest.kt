@@ -586,6 +586,34 @@ class PluginNetworkPolicyTest {
         }
     }
 
+    @Test
+    fun networkWithoutCookieStorageStillReachesACredentialOrigin() = runTest {
+        val filtered = PermissionFilteredPluginStorage(
+            KeyValuePluginStorage(InMemoryPluginKeyValueStore()),
+            setOf(PluginRuntimePermission.EXECUTE_SCRIPT, PluginRuntimePermission.NETWORK),
+        )
+        var hops = 0
+        val transport = resolvedTransport {
+            hops++
+            if (hops == 1) {
+                PluginHttpResponse(307, ByteArray(0), mapOf("Location" to listOf("/next"), "Set-Cookie" to listOf("sid=x; Path=/")))
+            } else {
+                PluginHttpResponse(200, "ok".encodeToByteArray(), emptyMap())
+            }
+        }
+        val network = PluginNetworkClient(transport, filtered).scopedToPolicy(
+            PluginNetworkPolicy(
+                requestOrigins = setOf("https://example.test", "https://other.test"),
+                credentialOrigins = setOf("https://example.test"),
+                resolver = publicResolver,
+            ),
+        )
+        assertEquals("ok", network.get(7L, "https://example.test/", emptyMap()).bodyText())
+        assertEquals(2, hops)
+        assertEquals("ok", network.get(7L, "https://other.test/", emptyMap()).bodyText())
+        assertTrue(filtered.getCookies(7L).isEmpty())
+    }
+
     private val publicResolver: PluginHostResolver = PluginHostResolver { listOf("93.184.216.34") }
 
     private fun resolvedTransport(

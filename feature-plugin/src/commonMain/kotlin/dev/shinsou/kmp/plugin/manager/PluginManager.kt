@@ -254,6 +254,9 @@ public class PluginManager(
     public suspend fun installedSourceKey(packageId: String, sourceId: String): SourceKey? =
         legacyCompat.installedSourceKey(packageId, sourceId)
 
+    /** An account signed in or out: legacy chapter pages after it are never cut from an earlier list. */
+    internal suspend fun forgetCompleteChapterLists(): Unit = legacyCompat.forgetCompleteChapterLists()
+
     /** Resolves a legacy UI row to its exact live manifest identity; a bare number is never enough. */
     public suspend fun exactSourceKeyForLegacyId(sourceId: Long): SourceKey? = legacyCompat.exactSourceKeyForLegacyId(sourceId)
 

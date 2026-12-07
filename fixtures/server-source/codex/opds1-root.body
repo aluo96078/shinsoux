@@ -1,0 +1,279 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
+
+
+<feed
+  xmlns="http://www.w3.org/2005/Atom"
+  xmlns:opds="http://opds-spec.org/2010/catalog"
+  xmlns:dc="http://purl.org/dc/terms/"
+  xmlns:thr="http://purl.org/syndication/thread/1.0"
+  xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/"
+  
+  >
+<id>http://codex.fixture.lan/opds/v1.2/</id>
+<icon>/static/img/logo-32.webp</icon>
+<title>All Publishers</title>
+<generator uri="https://codex-reader.app" version="2.8.1">Codex</generator>
+<updated>2026-11-26T18:17:14.319621+00:00</updated>
+
+
+
+<link
+  
+  rel="self"
+  href="/opds/v1.2/"
+  type="application/atom+xml;profile=opds-catalog;kind=navigation"
+  
+  
+  
+  />
+
+<link
+  
+  rel="http://opds-spec.org/auth/document"
+  href="/opds/auth/v1"
+  type="application/opds-authentication+json"
+  
+  
+  
+  />
+
+<link
+  
+  rel="start"
+  href="/opds/v1.2/"
+  type="application/atom+xml;profile=opds-catalog;kind=navigation"
+  
+  
+  
+  />
+
+<link
+  
+  rel="search"
+  href="/opds/v1.2/opensearch/v1.1"
+  type="application/opensearchdescription+xml"
+  
+  
+  
+  />
+
+<link
+  
+  rel="alternate"
+  href="/opds/v2.0/"
+  type="application/opds+json"
+  
+  
+  
+  />
+
+<link
+  
+  rel="up"
+  href="/opds/v1.2/series/1"
+  type="application/atom+xml;profile=opds-catalog;kind=navigation"
+  
+  
+  
+  />
+
+
+<entry>
+  <id>/opds/v1.2/series?topCollection=series&amp;filters=%7B%22bookmark%22%3A+%22IN_PROGRESS%22%7D&amp;orderBy=bookmark_updated_at&amp;orderReverse=true</id>
+  <title>👀 Keep Reading</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/series?topCollection=series&amp;filters=%7B%22bookmark%22%3A+%22IN_PROGRESS%22%7D&amp;orderBy=bookmark_updated_at&amp;orderReverse=true"
+      type="application/atom+xml;profile=opds-catalog;kind=acquisition"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+    
+    <content type="text">Issues you have started, most recently read first.</content>
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/series?topCollection=series&amp;filters=%7B%22bookmark%22%3A+%22UNREAD%22%7D&amp;orderBy=created_at&amp;orderReverse=true</id>
+  <title>📥 Latest Unread</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/series?topCollection=series&amp;filters=%7B%22bookmark%22%3A+%22UNREAD%22%7D&amp;orderBy=created_at&amp;orderReverse=true"
+      type="application/atom+xml;profile=opds-catalog;kind=acquisition"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+    
+    <content type="text">Unread issues, newest additions first.</content>
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/series?topCollection=series&amp;filters=%7B%22bookmark%22%3A+%22UNREAD%22%7D&amp;orderBy=date&amp;orderReverse=false</id>
+  <title>📚 Oldest Unread</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/series?topCollection=series&amp;filters=%7B%22bookmark%22%3A+%22UNREAD%22%7D&amp;orderBy=date&amp;orderReverse=false"
+      type="application/atom+xml;profile=opds-catalog;kind=acquisition"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+    
+    <content type="text">Unread issues, oldest first.</content>
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/publishers?topCollection=publishers</id>
+  <title>⊙ Publishers View</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/publishers?topCollection=publishers"
+      type="application/atom+xml;profile=opds-catalog;kind=navigation"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/publishers?topCollection=series</id>
+  <title>⊙ Series View</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/publishers?topCollection=series"
+      type="application/atom+xml;profile=opds-catalog;kind=navigation"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/folders?topCollection=folders</id>
+  <title>⊙ Folder View</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/folders?topCollection=folders"
+      type="application/atom+xml;profile=opds-catalog;kind=acquisition"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+  
+  
+  
+</entry>
+
+<entry>
+  <id>/opds/v1.2/arcs?topCollection=arcs</id>
+  <title>⊙ Reading List View</title>
+  
+    <link
+      rel="subsection"
+      href="/opds/v1.2/arcs?topCollection=arcs"
+      type="application/atom+xml;profile=opds-catalog;kind=acquisition"
+      
+      
+      
+      
+      
+      />
+  
+  
+  
+  
+  <updated>2026-11-26T18:17:14.319621+00:00</updated>
+  
+  
+  
+  
+  
+  
+</entry>
+
+</feed>

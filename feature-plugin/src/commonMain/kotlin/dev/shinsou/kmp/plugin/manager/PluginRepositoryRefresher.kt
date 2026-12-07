@@ -2,6 +2,7 @@
 
 package dev.shinsou.kmp.plugin.manager
 
+import dev.shinsou.kmp.plugin.server.ServerSourceIdentity
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.plugin.v2.ExtensionImplementationApi
 import kotlinx.coroutines.CancellationException
@@ -122,6 +123,8 @@ internal class PluginRepositoryRefresher(
             }
 
             is RepositoryIndex.Legacy -> index.entries.forEach { entry ->
+                // ADR-0014 §4: a repository cannot list a package in the host's own namespace.
+                if (ServerSourceIdentity.isHostReserved(entry.pkg)) return@forEach
                 result[entry.pkg] = legacyEntryDescriptor(entry, repository, installed[entry.pkg])
             }
             is RepositoryIndex.Combined -> index.plugins.forEach { entry ->

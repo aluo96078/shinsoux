@@ -1,5 +1,6 @@
 package dev.shinsou.kmp.plugin.network
 
+import dev.shinsou.kmp.files.isWholeText
 import dev.shinsou.kmp.logging.QuotesExternalText
 import dev.shinsou.kmp.network.isBlockedNetworkAddress
 import dev.shinsou.kmp.network.isCanonicalIpLiteral
@@ -890,7 +891,8 @@ public class PluginRequestBuilder(
 internal fun normalizePluginUserAgent(value: String?): String? = value
     ?.trim()
     ?.takeIf { candidate ->
-        candidate.isNotEmpty() && candidate.length <= 512 && candidate.none { it.code in 0..31 || it.code == 127 }
+        candidate.isNotEmpty() && candidate.length <= 512 && candidate.none { it.code in 0..31 || it.code == 127 } &&
+            candidate.isWholeText()
     }
 
 internal class KtorPluginHttpTransport(private val client: HttpClient) : PluginHttpTransport {

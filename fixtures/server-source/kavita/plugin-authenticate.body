@@ -1,0 +1,20 @@
+{
+ "id": 0,
+ "oidcId": null,
+ "username": "fixture",
+ "email": null,
+ "roles": [],
+ "token": "REDACTED_TOKEN",
+ "refreshToken": "REDACTED_REFRESHTOKEN",
+ "apiKey": "REDACTED_APIKEY",
+ "preferences": null,
+ "ageRestriction": null,
+ "kavitaVersion": "0.9.1.4",
+ "identityProvider": 0,
+ "created": "0001-01-01T00:00:00",
+ "createdUtc": "0001-01-01T00:00:00",
+ "authKeys": null,
+ "coverImage": null,
+ "primaryColor": null,
+ "secondaryColor": null
+}

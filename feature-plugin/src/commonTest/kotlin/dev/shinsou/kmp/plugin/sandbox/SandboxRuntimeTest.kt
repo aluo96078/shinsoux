@@ -1,5 +1,7 @@
 package dev.shinsou.kmp.plugin.sandbox
 
+import kotlinx.coroutines.withContext
+import dev.shinsou.kmp.plugin.storage.PluginSignInSession
 import dev.shinsou.kmp.domain.model.SourceKey
 import dev.shinsou.kmp.plugin.storage.InMemoryPluginKeyValueStore
 import dev.shinsou.kmp.plugin.storage.KeyValuePluginStorage
@@ -131,6 +133,63 @@ class SandboxRuntimeTest {
         assertTrue(s.runtime.supportsLatest)
         assertEquals("https://www.example.test/cf", (s.runtime as SandboxScriptPluginRuntime).webChallengeUrl)
         assertEquals(mapOf("X-App" to "s", "Referer" to "https://www.example.test"), (s.runtime as SandboxScriptPluginRuntime).headers)
+    }
+
+    @Test
+    fun aMigrationRefusesAChapterListTheScriptCouldNotFullyDescribe() = runTest {
+        var list = "[{\"url\":\"c1\",\"name\":\"1\"},5,{\"url\":\"c3\",\"name\":\"3\"}]"
+        var page = "{\"chapters\":[{\"url\":\"c1\"}]}"
+        val s = start(
+            hooks = mapOf(
+                "__shinsouHasFunction" to { args -> HookOutcome.Ok((args[0].jsonPrimitive.content == "getChapterListPage").toString()) },
+                "getChapterList" to { HookOutcome.Ok(list) },
+                "getChapterListPage" to { HookOutcome.Ok(page) },
+            ),
+        )
+        val manga = SManga(url = "/book", title = "Book")
+        // Browsing leaves the entry it cannot read out; a migration refuses the list instead.
+        assertEquals(listOf("c1", "c3"), s.runtime.getChapterList(manga).map { it.url })
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterList(manga) }
+        list = "[{\"url\":\"c1\"},{\"name\":\"no url\"}]"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterList(manga) }
+        list = "[{\"url\":\"c1\"},{\"url\":true}]"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterList(manga) }
+        list = "[{\"url\":\"c1\"},{\"url\":\"  \"}]"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterList(manga) }
+        list = "{\"chapters\":[]}"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterList(manga) }
+        // A name or number of another type, or a chapter with neither, matches nothing in the library.
+        list = "[{\"url\":\"c1\",\"name\":\"1\"},{\"url\":\"c2\",\"name\":{\"text\":\"2\"},\"chapterNumber\":2}]"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterList(manga) }
+        list = "[{\"url\":\"c1\",\"name\":\"1\"},{\"url\":\"c2\",\"name\":2,\"chapterNumber\":2}]"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterList(manga) }
+        list = "[{\"url\":\"c1\",\"name\":\"1\"},{\"url\":\"c2\",\"name\":\"Two\",\"chapterNumber\":\"2\"}]"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterList(manga) }
+        list = "[{\"url\":\"c1\",\"name\":\"1\"},{\"url\":\"c2\",\"name\":\"Two\",\"chapterNumber\":true}]"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterList(manga) }
+        list = "[{\"url\":\"c1\",\"name\":\"1\"},{\"url\":\"c2\"}]"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterList(manga) }
+        list = "[{\"url\":\"c1\",\"name\":\"1\"},{\"url\":\"c2\",\"name\":\" \",\"chapterNumber\":-1}]"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterList(manga) }
+        // A name alone, or a number alone, is enough; `null` is no value written.
+        list = "[{\"url\":\"c1\",\"name\":\"One\",\"chapterNumber\":null},{\"url\":\"c2\",\"name\":null,\"chapterNumber\":2}]"
+        assertEquals(listOf("c1", "c2"), s.runtime.getMigrationChapterList(manga).map { it.url })
+
+        // A page that does not say whether more follow is read as the end while browsing, refused here.
+        assertFalse(s.runtime.getChapterListPage(manga, 0)!!.hasNextPage)
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterListPage(manga, 0) }
+        page = "{\"chapters\":[{\"url\":\"c1\"}],\"hasNextPage\":\"true\"}"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterListPage(manga, 0) }
+        page = "{\"chapters\":[{\"url\":\"c1\"},null],\"hasNextPage\":false}"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterListPage(manga, 0) }
+        page = "{\"hasNextPage\":false}"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterListPage(manga, 0) }
+        page = "{\"chapters\":[{\"url\":\"c1\"}],\"hasNextPage\":true}"
+        assertFailsWith<IllegalArgumentException> { s.runtime.getMigrationChapterListPage(manga, 0) }
+        page = "{\"chapters\":[{\"url\":\"c1\",\"chapterNumber\":1}],\"hasNextPage\":true}"
+        val strict = s.runtime.getMigrationChapterListPage(manga, 0)!!
+        assertEquals(listOf("c1"), strict.chapters.map { it.url })
+        assertTrue(strict.hasNextPage)
     }
 
     @Test
@@ -327,6 +386,134 @@ class SandboxRuntimeTest {
         assertEquals(BridgeOutcome.Error(SandboxErrorCode.PERMISSION_DENIED), duringBrowse)
         assertEquals(BridgeOutcome.Value("\"pw\""), duringLogin)
         assertEquals("pw2", storage.getCredential(42)?.password)
+    }
+
+    @Test
+    fun aSupersededSignInNeverStoresItsCredential() = runTest {
+        storage.setCredential(42, PluginCredential("bob", "newer"))
+        var stored: BridgeOutcome? = null
+        val s = start(
+            hooks = mapOf("login" to { stored = bridge("setCredential", "[\"scripted\",\"pw\"]"); HookOutcome.Ok("{\"loggedIn\":true}") }),
+            env = environment(PluginRuntimePermission.CREDENTIAL_ACCESS),
+        )
+        // The host's sign-in owned this session; a newer one (another instance's) began since.
+        val owned = storage.renewCookieSession(42)
+        storage.renewCookieSession(42)
+        assertFailsWith<IllegalStateException> {
+            withContext(PluginSignInSession(owned)) { s.runtime.loginResult("alice", "pw2") }
+        }
+        assertEquals(BridgeOutcome.Error(SandboxErrorCode.PERMISSION_DENIED), stored, "the script's own write is refused too")
+        assertEquals(PluginCredential("bob", "newer"), storage.getCredential(42))
+        // In the session it owns, the script's write and the host's land.
+        val current = storage.cookieSession(42)
+        assertTrue(withContext(PluginSignInSession(current)) { s.runtime.loginResult("alice", "pw2") }.loggedIn)
+        assertTrue(stored is BridgeOutcome.Value, stored.toString())
+        assertEquals(PluginCredential("alice", "pw2"), storage.getCredential(42))
+    }
+
+    @Test
+    fun aSignOutInASessionANewerSignInLeftKeepsItsCredential() = runTest {
+        var cleared: BridgeOutcome? = null
+        var request: BridgeOutcome? = null
+        var browserRequest: BridgeOutcome? = null
+        var stored: BridgeOutcome? = null
+        var read: BridgeOutcome? = null
+        var lookup: BridgeOutcome? = null
+        val s = start(
+            hooks = mapOf(
+                // The hook lookup can run script too (a getter): held to the session as well.
+                "__shinsouHasFunction" to { lookup = bridge("getPreference", "[\"token\"]"); HookOutcome.Ok("true") },
+                "logout" to {
+                    read = bridge("getPreference", "[\"token\"]")
+                    stored = bridge("setPreference", "[\"token\",\"\"]")
+                    request = bridge("httpGet", "[\"https://www.example.test/logout\"]")
+                    browserRequest = bridge("browserSessionRequest", "[\"https://www.example.test/logout\",\"GET\",\"\",{}]")
+                    cleared = bridge("clearCookies", "[]")
+                    HookOutcome.Ok("null")
+                },
+            ),
+            env = environment(
+                PluginRuntimePermission.CREDENTIAL_ACCESS,
+                PluginRuntimePermission.COOKIE_STORAGE,
+                PluginRuntimePermission.NETWORK,
+                PluginRuntimePermission.BROWSER_CHALLENGE,
+            ),
+        )
+        val signOut = storage.renewCookieSession(42)
+        // Another instance signs in after this sign-out's session began.
+        val newer = storage.renewCookieSession(42)
+        assertTrue(storage.setCredentialInCookieSession(42, newer, PluginCredential("bob", "newer")))
+        assertTrue(storage.setCookieInSession(42, newer, PluginCookie("sid", "account-b", "www.example.test")))
+        // What the newer sign-in kept (a browser import's token): a superseded sign-out never blanks it.
+        storage.setPreference(42, "token", "account-b-token")
+        val sentBefore = requests.size
+        withContext(PluginSignInSession(signOut)) { s.runtime.logout() }
+        assertEquals(BridgeOutcome.Error(SandboxErrorCode.PERMISSION_DENIED), stored)
+        assertEquals(BridgeOutcome.Error(SandboxErrorCode.PERMISSION_DENIED), read, "nor reads the newer account's token")
+        assertEquals(BridgeOutcome.Error(SandboxErrorCode.PERMISSION_DENIED), lookup, "nor does its hook lookup")
+        assertEquals("account-b-token", storage.getPreference(42, "token"))
+        assertEquals(PluginCredential("bob", "newer"), storage.getCredential(42))
+        assertTrue(request is BridgeOutcome.Error, request.toString())
+        assertEquals(BridgeOutcome.Error(SandboxErrorCode.PERMISSION_DENIED), browserRequest, "the browser session sends nothing either")
+        assertEquals(sentBefore, requests.size, "the superseded sign-out sent nothing with the newer account's cookie")
+        // The script's own logout is held to the sign-out's session too: the newer account's cookie stays.
+        assertEquals(BridgeOutcome.Error(SandboxErrorCode.PERMISSION_DENIED), cleared)
+        assertEquals(listOf("account-b"), storage.getCookies(42).map { it.value })
+        withContext(PluginSignInSession(newer)) { s.runtime.logout() }
+        assertEquals("", storage.getPreference(42, "token"), "in its own session the sign-out writes")
+        assertTrue(read is BridgeOutcome.Value && read.toString().contains("account-b-token"), read.toString())
+        assertNull(storage.getCredential(42))
+        assertTrue(storage.getCookies(42).isEmpty())
+        assertEquals(newer, storage.cookieSession(42), "clearing within the session never moves it on")
+        // An ordinary call afterwards is held to no session.
+        storage.renewCookieSession(42)
+        s.runtime.logout()
+        assertTrue(cleared is BridgeOutcome.Value, cleared.toString())
+    }
+
+    @Test
+    fun aSupersededSignInNeverTouchesTheNewerSessionsCookies() = runTest {
+        val outcomes = mutableListOf<BridgeOutcome>()
+        val s = start(
+            hooks = mapOf(
+                "login" to {
+                    outcomes += bridge("getCredentialPassword", "[]")
+                    outcomes += bridge("setCookie", "[\"sid\",\"account-a\",\"www.example.test\",\"/\",0]")
+                    outcomes += bridge("deleteCookie", "[\"sid\",\"www.example.test\"]")
+                    outcomes += bridge("clearCookies", "[]")
+                    outcomes += bridge("httpGet", "[\"https://www.example.test/login\"]")
+                    HookOutcome.Ok("{\"loggedIn\":false}")
+                },
+            ),
+            env = environment(PluginRuntimePermission.CREDENTIAL_ACCESS, PluginRuntimePermission.COOKIE_STORAGE, PluginRuntimePermission.NETWORK),
+        )
+        val owned = storage.renewCookieSession(42)
+        // A newer sign-in (another instance's) began and stored its account's cookie and password.
+        val newer = storage.renewCookieSession(42)
+        assertTrue(storage.setCookieInSession(42, newer, PluginCookie("sid", "account-b", "www.example.test")))
+        assertTrue(storage.setCredentialInCookieSession(42, newer, PluginCredential("bob", "newer-secret")))
+        val sentBefore = requests.size
+        withContext(PluginSignInSession(owned)) { s.runtime.loginResult("alice", "pw") }
+        // The newer account's password is never read, nor its jar changed.
+        assertEquals<List<BridgeOutcome>>(List(4) { BridgeOutcome.Error(SandboxErrorCode.PERMISSION_DENIED) }, outcomes.take(4))
+        assertTrue(outcomes.last() is BridgeOutcome.Error, outcomes.toString())
+        assertEquals(sentBefore, requests.size, "the superseded login sent nothing")
+        assertEquals(listOf("account-b"), storage.getCookies(42).map { it.value })
+        assertEquals(newer, storage.cookieSession(42), "the newer session is not moved on")
+        // In the session it owns, the same steps land, and clearing never moves that session on.
+        storage.setWebChallengeUserAgent(42, "Imported Browser")
+        outcomes.clear()
+        withContext(PluginSignInSession(newer)) { s.runtime.loginResult("alice", "pw") }
+        assertEquals("[Value(json=\"newer-secret\"), Value(json=true), Value(json=null), Value(json=null)]", outcomes.take(4).toString())
+        assertTrue(outcomes.last() is BridgeOutcome.Value, outcomes.toString())
+        assertTrue(storage.getCookies(42).isEmpty())
+        assertNull(storage.getWebChallengeUserAgent(42), "a full clear drops the browser session's User-Agent too")
+        assertEquals(newer, storage.cookieSession(42))
+        // With nothing left to remove, a superseded attempt's clear is still refused.
+        outcomes.clear()
+        storage.renewCookieSession(42)
+        withContext(PluginSignInSession(newer)) { s.runtime.loginResult("alice", "pw") }
+        assertEquals(BridgeOutcome.Error(SandboxErrorCode.PERMISSION_DENIED), outcomes[3], outcomes.toString())
     }
 
     @Test

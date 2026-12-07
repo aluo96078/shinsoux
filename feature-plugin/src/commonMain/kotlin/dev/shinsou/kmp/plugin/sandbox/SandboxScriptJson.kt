@@ -102,6 +102,37 @@ internal object SandboxScriptJson {
 
     fun chapters(value: JsonElement): List<SChapter> = value.arrayOrEmpty().mapNotNull { (it as? JsonObject)?.let(::chapter) }
 
+    /**
+     * [chapters] for a library migration: the result must be a list of chapter objects, each with
+     * a URL, or the whole list is refused. Leaving an entry out would read as the chapter being gone.
+     */
+    fun strictChapters(value: JsonElement?): List<SChapter> {
+        val entries = requireNotNull(value as? JsonArray) { "The plugin returned no chapter list" }
+        return entries.map { entry ->
+            // The URL is the chapter's identity: only a written, non-blank string is one (`true` is not "true").
+            val url = ((entry as? JsonObject)?.get("url") as? JsonPrimitive)?.takeIf { it.isString }?.content
+            require(entry is JsonObject && !url.isNullOrBlank()) { "The plugin returned a chapter it could not describe" }
+            // A name or number written in another type would be read as missing, and a chapter
+            // with neither matches no chapter in the library, which would read as it being gone.
+            require(entry["name"].isAbsentOr { it.isString }) { "The plugin returned a chapter name that is not text" }
+            require(entry["chapterNumber"].isAbsentOr { !it.isString && it.doubleOrNull != null }) {
+                "The plugin returned a chapter number that is not a number"
+            }
+            chapter(entry).also { parsed ->
+                val numbered = parsed.chapterNumber.isFinite() && parsed.chapterNumber >= 0
+                require(numbered || parsed.name.isNotBlank()) { "The plugin returned a chapter with neither a name nor a number" }
+            }
+        }
+    }
+
+    /** Missing or JSON `null`, or a primitive passing [check]; an object or array never does. */
+    private fun JsonElement?.isAbsentOr(check: (JsonPrimitive) -> Boolean): Boolean =
+        this == null || this is JsonNull || (this is JsonPrimitive && check(this))
+
+    /** An explicit `true` or `false`; anything else (missing, a string) is refused. */
+    fun strictBool(value: JsonElement?, name: String): Boolean =
+        requireNotNull((value as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull) { "The plugin did not say $name" }
+
     private fun chapter(o: JsonObject): SChapter = SChapter(
         url = o.str("url").orEmpty(),
         name = o.str("name").orEmpty(),
