@@ -77,7 +77,7 @@ class SyncV3TenthRoundTest {
             val favourites = a.favorites()
             assertEquals(2, favourites.size)
             // The commit of the old build left out what only A still has: the server no longer holds those records.
-            server.accountRecords("alice").keys.filter { it.first == SyncKinds.LIBRARY }.forEach { server.purgeRecord("alice", it.first, it.second) }
+            server.accountRecords("alice").keys.filter { it.first == SyncKinds.LIBRARY }.forEach { server.loseRecord("alice", it.first, it.second) }
 
             // What an older build wrote when it was stopped inside its commit (format 2): the transition in meta, with a ledger of no use.
             val old = """{"id":"old-commit","serverUrl":"${a.url()}","userId":"${a.userId()}","from":"none","to":"e2ee","fromEpoch":0,"toEpoch":1,
@@ -117,7 +117,7 @@ class SyncV3TenthRoundTest {
             a.repository.setMangaCategories(first, listOf(category.id))
             assertTrue(a.sync())
             val categoryKey = checkNotNull(a.store.categoryUuid(category.id))
-            server.purgeRecord("alice", SyncKinds.CATEGORY, categoryKey)
+            server.loseRecord("alice", SyncKinds.CATEGORY, categoryKey)
             a.oweReconciliation(ReconcileReason.None)
             a.service.pullerForTest.pruneFault = { point ->
                 if (point == PrunePoint.AfterMark) {
@@ -162,7 +162,7 @@ class SyncV3TenthRoundTest {
             a.signIn(register = true)
             assertTrue(a.sync())
             val hash = WorkKey(1, TestSourceKey.packageId, TestSourceKey.sourceId, "remote-9").hash
-            server.purgeRecord("alice", SyncKinds.HISTORY, hash)
+            server.loseRecord("alice", SyncKinds.HISTORY, hash)
 
             a.oweReconciliation(ReconcileReason.None)
             assertTrue(a.sync())

@@ -156,6 +156,13 @@ internal fun ExtensionsPane(
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
+                    repositories.filter { it.signingKeyChangedDuringRefresh }.forEach { repository ->
+                        Text(
+                            strings.text(StringKey.X_SIGNING_KEY_CHANGED_REFRESH_AGAIN, repository.name),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
                 }
             }
         }
@@ -238,6 +245,20 @@ internal fun ExtensionsPane(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                val refreshFailure = if (repository.signingKeyChangedDuringRefresh) {
+                                    strings.text(StringKey.X_SIGNING_KEY_CHANGED_REFRESH_AGAIN, repository.name)
+                                } else {
+                                    repository.refreshError
+                                }
+                                refreshFailure?.let { reason ->
+                                    Text(
+                                        reason,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                                 if (repository.needsPublisherTrust) {
                                     TextButton(
                                         enabled = operation == null,
@@ -248,7 +269,7 @@ internal fun ExtensionsPane(
                                     ) { Text(strings.text(StringKey.CONFIRM_PUBLISHER), color = MaterialTheme.colorScheme.error) }
                                 }
                             }
-                            // No repository is official (ADR-0002): none gets a badge.
+                            // No repository carries a special mark (ADR-0002): none gets a badge.
                             IconButton(
                                 enabled = operation == null,
                                 onClick = {
@@ -576,7 +597,7 @@ internal fun RepositorySelector(
     var filter by remember { mutableStateOf("") }
     val selected = repositories.firstOrNull { it.id == selectedRepositoryId }
     OutlinedButton(enabled = enabled, onClick = { picker = true }, modifier = Modifier.fillMaxWidth()) {
-        if (repositories.any { it.needsPublisherTrust }) {
+        if (repositories.any { it.needsPublisherTrust || it.signingKeyChangedDuringRefresh }) {
             Icon(Icons.Outlined.Security, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
             Spacer(Modifier.width(6.dp))
         }
@@ -628,7 +649,7 @@ internal fun RepositorySelector(
                             title = repository.name,
                             subtitle = repository.url,
                             selected = repository.id == selectedRepositoryId,
-                            warning = repository.needsPublisherTrust,
+                            warning = repository.needsPublisherTrust || repository.signingKeyChangedDuringRefresh,
                         ) {
                             close()
                             onSelect(repository.id)

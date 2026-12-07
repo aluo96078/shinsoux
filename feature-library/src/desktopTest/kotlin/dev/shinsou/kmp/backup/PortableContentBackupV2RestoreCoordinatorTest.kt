@@ -217,7 +217,7 @@ class PortableContentBackupV2RestoreCoordinatorTest {
             val repository = ShinsouRepository()
             lateinit var restore: Job
             // Runs inside the durable transaction: the caller is cancelled while the commit is open.
-            repository.setMutationObserver(SnapshotMutationObserver { _, _ -> restore.cancel() })
+            repository.setMutationObserver(SnapshotMutationObserver { _, _, _ -> restore.cancel() })
             val coordinator = PortableContentBackupV2RestoreCoordinator(
                 repository = repository,
                 foundation = foundation,
@@ -231,6 +231,91 @@ class PortableContentBackupV2RestoreCoordinatorTest {
             assertEquals(archive.state.publications, foundation.publications.all())
             assertEquals(archive.state.legacySnapshot.mangas, repository.currentSnapshot.mangas)
             assertEquals(archive.state.legacySnapshot.chapters, repository.currentSnapshot.chapters)
+        }
+    }
+
+    /** A reporter of a screen that can cancel: [onProgress] sees each report, [allowCommit] answers the point of no return. */
+    private class ScreenReporter(
+        private val allowCommit: Boolean = true,
+        private val onProgress: (dev.shinsou.kmp.contract.LocalWorkProgress) -> Unit = {},
+    ) : dev.shinsou.kmp.contract.LocalWorkReporter {
+        val seen = mutableListOf<dev.shinsou.kmp.contract.LocalWorkProgress>()
+        var pointOfNoReturnAsked = 0
+        override fun report(progress: dev.shinsou.kmp.contract.LocalWorkProgress) {
+            seen += progress
+            onProgress(progress)
+        }
+        override fun enterPointOfNoReturn(): Boolean {
+            pointOfNoReturnAsked++
+            return allowCommit
+        }
+    }
+
+    private suspend fun cancelledRestoreLeavesNothing(reporter: (restore: () -> Job) -> ScreenReporter, expectPointAsked: Boolean) {
+        val archive = archiveFixture()
+        withRuntime("backup-v2-cancelled-before-commit") { _, foundation ->
+            val repository = ShinsouRepository()
+            val before = repository.currentSnapshot
+            val coordinator = PortableContentBackupV2RestoreCoordinator(
+                repository = repository,
+                foundation = foundation,
+                offlineStoreAuthorizer = offlineStoreAuthorizer(foundation),
+            )
+            lateinit var job: Job
+            val screen = reporter { job }
+            job = kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch {
+                withContext(dev.shinsou.kmp.contract.LocalWorkReporterContext(screen)) { coordinator.restore(archive.inspection, archive.encoded) }
+            }
+            job.join()
+
+            assertTrue(job.isCancelled, "the restore ended as cancelled")
+            assertEquals(expectPointAsked, screen.pointOfNoReturnAsked > 0)
+            assertEquals(emptyList(), foundation.publications.all(), "no title came in")
+            assertEquals(before, repository.currentSnapshot, "the library is as it was")
+            assertEquals(0, foundation.blobStore.pendingReceiptCount, "no receipt is left")
+            assertEquals(0, foundation.blobStore.count, "the bodies it had staged are gone")
+            assertEquals(emptyList(), foundation.annotations.list(includeTombstones = true))
+        }
+    }
+
+    @Test
+    fun aRestoreCancelledWhileItsBodiesAreStagedLeavesTheLibraryAndTheStoreAsTheyWere() = runTest {
+        cancelledRestoreLeavesNothing(
+            reporter = { job ->
+                ScreenReporter(onProgress = { progress ->
+                    if (progress.phase == dev.shinsou.kmp.contract.LocalWorkPhase.RESTORING_BACKUP && progress.done > 0) job().cancel()
+                })
+            },
+            expectPointAsked = false,
+        )
+    }
+
+    @Test
+    fun aCancelAskedForJustBeforeTheCommitStopsTheRestoreThereAndCleansUp() = runTest {
+        cancelledRestoreLeavesNothing(reporter = { ScreenReporter(allowCommit = false) }, expectPointAsked = true)
+    }
+
+    @Test
+    fun theRestoreTellsTheScreenItsStagesAndWhenItCanNoLongerBeCancelled() = runTest {
+        val archive = archiveFixture()
+        withRuntime("backup-v2-stages") { _, foundation ->
+            val coordinator = PortableContentBackupV2RestoreCoordinator(ShinsouRepository(), foundation, offlineStoreAuthorizer(foundation))
+            val screen = ScreenReporter()
+            withContext(dev.shinsou.kmp.contract.LocalWorkReporterContext(screen)) { coordinator.restore(archive.inspection, archive.encoded) }
+
+            assertEquals(1, screen.pointOfNoReturnAsked)
+            val phases = screen.seen.map { it.phase }.distinct()
+            assertEquals(
+                listOf(
+                    dev.shinsou.kmp.contract.LocalWorkPhase.PREPARING,
+                    dev.shinsou.kmp.contract.LocalWorkPhase.RESTORING_BACKUP,
+                    dev.shinsou.kmp.contract.LocalWorkPhase.FINISHING,
+                ),
+                phases,
+            )
+            val bodies = screen.seen.last { it.phase == dev.shinsou.kmp.contract.LocalWorkPhase.RESTORING_BACKUP }
+            assertEquals(bodies.total, bodies.done, "all the bytes of the bodies are counted")
+            assertEquals(archive.state.publications, foundation.publications.all())
         }
     }
 
@@ -900,7 +985,7 @@ class PortableContentBackupV2RestoreCoordinatorTest {
         ).value
     }
 
-    private fun journalObserver(driver: SqlDriver, journalId: String) = SnapshotMutationObserver { _, _ ->
+    private fun journalObserver(driver: SqlDriver, journalId: String) = SnapshotMutationObserver { _, _, _ ->
         driver.execute(
             null,
             "INSERT OR IGNORE INTO test_sync_journal(journal_id) VALUES (?)",

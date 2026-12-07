@@ -2,10 +2,12 @@ package dev.shinsou.kmp.content.table
 
 import dev.shinsou.kmp.content.blob.BlobAttachment
 import dev.shinsou.kmp.content.blob.ManifestAttachment
+import dev.shinsou.kmp.content.schema.ContentTransactionSchema
 import dev.shinsou.kmp.content.schema.TABLE_ATTACHMENTS
 import dev.shinsou.kmp.content.schema.TABLE_ATTACHMENT_REFS
 import dev.shinsou.kmp.content.schema.TABLE_AUXILIARY_ATTACHMENTS
 import dev.shinsou.kmp.content.schema.TABLE_AUXILIARY_ATTACHMENT_REFS
+import dev.shinsou.kmp.content.schema.TABLE_SCHEMA
 import dev.shinsou.kmp.content.transaction.AuxiliaryBlobAttachment
 import dev.shinsou.kmp.content.transaction.ContentTransactionFailurePoint
 import dev.shinsou.kmp.domain.content.BlobRef
@@ -115,6 +117,15 @@ internal class ContentAttachmentTables(sql: ContentSqlOps) : ContentSqlOps by sq
     }
 
     fun writeAttachments(attachments: List<BlobAttachment>) {
+        // The first manifest whose representation is in a metadata blob marks the database with the format that reads it
+        // (docs/architecture/0011 section 6.2), in this transaction: an older app then refuses the database, it does not misread it.
+        if (attachments.any { it.manifest.hasExternalMetadata }) {
+            execute(
+                "UPDATE $TABLE_SCHEMA SET format_version = ${ContentTransactionSchema.EXTERNAL_METADATA_VERSION} " +
+                    "WHERE singleton_id = 1 AND format_version < ${ContentTransactionSchema.EXTERNAL_METADATA_VERSION}",
+                0,
+            )
+        }
         attachments.forEach { attachment ->
             val encodedManifest = encodeJson(
                 ManifestAttachment.serializer(),

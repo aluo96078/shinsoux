@@ -39,6 +39,6 @@ hs_err_pid*.log
 __pycache__/
 
 # Local scratch: validation logs, spikes and agent worktrees (docs/architecture/0006 R2-6)
-work/
+/work/
 spikes/
 .claude/worktrees/

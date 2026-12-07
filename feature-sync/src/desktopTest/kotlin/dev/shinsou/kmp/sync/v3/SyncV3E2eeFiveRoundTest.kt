@@ -75,7 +75,7 @@ class SyncV3E2eeFiveRoundTest {
             unlock(b, recovery)
             assertTrue(b.sync())
             val purged = libraryKeys(server).first()
-            server.purgeRecord("alice", SyncKinds.LIBRARY, purged)
+            server.loseRecord("alice", SyncKinds.LIBRARY, purged)
 
             b.service.e2ee.disable()
             assertTrue(a.sync())
@@ -101,7 +101,7 @@ class SyncV3E2eeFiveRoundTest {
             b.service.e2ee.enable(E2eeMode.Standard)
             assertTrue(b.sync())
             val purged = libraryKeys(server).first()
-            server.purgeRecord("alice", SyncKinds.LIBRARY, purged)
+            server.loseRecord("alice", SyncKinds.LIBRARY, purged)
             val recovery = b.service.e2ee.switchMode(E2eeMode.Blinded)
             assertEquals(2L, server.epoch("alice"))
 
@@ -209,7 +209,7 @@ class SyncV3E2eeFiveRoundTest {
             assertTrue(b.sync())
             server.omitLastResetEpoch = true
             val purged = libraryKeys(server).first()
-            server.purgeRecord("alice", SyncKinds.LIBRARY, purged)
+            server.loseRecord("alice", SyncKinds.LIBRARY, purged)
             b.service.e2ee.rotate()
 
             assertTrue(a.sync().let { true })
@@ -381,7 +381,7 @@ class SyncV3E2eeFiveRoundTest {
             a.repository.patchChapter(chapter.id, ChapterPatch(read = true))
             assertTrue(a.sync())
             val unit = server.accountRecords("alice").keys.first { it.first == SyncKinds.UNIT }
-            server.purgeRecord("alice", unit.first, unit.second) // the server forgot it: the reconciliation drops it...
+            server.loseRecord("alice", unit.first, unit.second) // the server forgot it: the reconciliation drops it...
             server.beforeCommit = {
                 server.beforeCommit = null
                 runBlocking { a.repository.patchChapter(chapter.id, ChapterPatch(bookmark = true)) } // ...unless this edit is seen

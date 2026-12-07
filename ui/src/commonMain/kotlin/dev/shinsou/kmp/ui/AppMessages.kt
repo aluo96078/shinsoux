@@ -11,6 +11,8 @@ import dev.shinsou.kmp.ui.i18n.text
  */
 internal class AppMessages(
     private val strings: () -> ShinsouStrings,
+    /** Shows a message with one action; the action runs when the user takes it. Null (previews, tests): the message is shown without it. */
+    private val actionSink: (suspend (message: String, actionLabel: String, onAction: () -> Unit) -> Unit)? = null,
     private val sink: suspend (String) -> Unit,
 ) {
     val currentStrings: ShinsouStrings get() = strings()
@@ -19,7 +21,17 @@ internal class AppMessages(
 
     suspend fun show(key: StringKey, vararg values: Any?) = sink(strings().text(key, *values))
 
-    /** [failure]'s own message, or [fallback] when it has none. */
+    /** [show] of [key] with the action [actionKey]: [onAction] runs when the user takes it. */
+    suspend fun showWithAction(key: StringKey, actionKey: StringKey, onAction: () -> Unit) {
+        val message = strings().text(key)
+        val action = actionSink
+        if (action == null) sink(message) else action(message, strings().text(actionKey), onAction)
+    }
+
+    /**
+     * What [failure] says in the user's language when it is a failed import or maintenance of local content ([localWorkFailureText]),
+     * otherwise its own message, or [fallback] when it has none.
+     */
     suspend fun showFailure(failure: Throwable, fallback: StringKey) =
-        sink(failure.message ?: strings().text(fallback))
+        sink(localWorkFailureText(failure, strings()) ?: failure.message ?: strings().text(fallback))
 }

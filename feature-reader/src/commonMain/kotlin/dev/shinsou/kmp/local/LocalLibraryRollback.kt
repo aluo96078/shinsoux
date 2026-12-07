@@ -7,6 +7,13 @@ import dev.shinsou.kmp.domain.model.LOCAL_SOURCE_ID
 import dev.shinsou.kmp.domain.model.Manga
 import dev.shinsou.kmp.files.AppFileSystem
 
+/**
+ * The library title that holds the typed chapter [chapterUrl] names: the one of its publication-scoped
+ * URL, else a title written before docs/architecture/0009 stage S2 under the old `publication/acquisition` URL.
+ */
+internal fun ShinsouRepository.typedMangaOf(chapterUrl: String): Manga? =
+    manga(LOCAL_SOURCE_ID, typedMangaUrl(chapterUrl)) ?: manga(LOCAL_SOURCE_ID, legacyTypedMangaUrl(chapterUrl))
+
 /** How many snapshot replacements in a row a library change waits out before it gives up. */
 private const val MAX_REPLACEMENT_RETRIES = 3
 
@@ -33,7 +40,7 @@ internal class LocalLibraryRollback(
      * [replacement] takes the links over, so the corrected reading stays on the user's shelves.
      */
     suspend fun removeFromLibrary(chapterUrl: String, replacement: LibraryChange): List<LibraryChange> {
-        val row = repository.manga(LOCAL_SOURCE_ID, chapterUrl.substringBeforeLast('/'))?.takeIf(Manga::favorite) ?: return emptyList()
+        val row = repository.typedMangaOf(chapterUrl)?.takeIf(Manga::favorite) ?: return emptyList()
         val categoryIds = repository.categoryIdsOfManga(row.id)
         val replacementLinks = repository.categoryIdsOfManga(replacement.after.id)
         // A replacement already in the library before this import keeps all its shelves.
@@ -82,34 +89,39 @@ internal class LocalLibraryRollback(
      * the row is touched only while it is exactly what the import left: a backup restore can give
      * its id and URL to a title of its own, and a user edit is kept. The repository checks that and
      * changes the row under one lock; files are removed only for a row this did delete.
+     *
+     * True when the change is settled: undone, or checked and found no longer this import's (the row is not the one it left, which is
+     * kept). False when a write failed (a temporary error of the store): the record is still the import's to take back, and whoever ends
+     * the import tries it again ([LibraryWrites.undoSince], [LocalContentManager]).
      */
-    suspend fun undo(change: LibraryChange) {
-        val before = change.before
-        if (before != null) {
-            runCatchingCancellable {
-                // Only the links this change left are put back: a shelf edit made since is kept.
-                change.links.carried?.let { carried ->
-                    repository.replaceCategoryLinksIf(carried.mangaId, change.replacementCount, carried.after, carried.before)
-                }
-                repository.replaceMangaIf(
-                    change.after,
-                    change.replacementCount,
-                    before,
-                    change.links.categoryIds,
-                    expectedCategoryIds = change.linksLeft,
-                )
-            }
-            return
+    suspend fun undo(change: LibraryChange): Boolean = when {
+        change.before != null -> undoRewrite(change, change.before)
+        // Its publication stays committed, and startup repair would bring a deleted row back
+        // into the library: the row stays, out of it, which repair leaves alone.
+        change.content != null -> runCatchingCancellable { repository.unfavoriteMangaIf(change.after, change.replacementCount, now()) }.isSuccess
+        else -> undoCreation(change)
+    }
+
+    /** A row this import changed ([before] is the row it changed): put back. */
+    private suspend fun undoRewrite(change: LibraryChange, before: Manga): Boolean = runCatchingCancellable {
+        // Only the links this change left are put back: a shelf edit made since is kept.
+        change.links.carried?.let { carried ->
+            repository.replaceCategoryLinksIf(carried.mangaId, change.replacementCount, carried.after, carried.before)
         }
-        if (change.content != null) {
-            // Its publication stays committed, and startup repair would bring a deleted row back
-            // into the library: the row stays, out of it, which repair leaves alone.
-            runCatchingCancellable { repository.unfavoriteMangaIf(change.after, change.replacementCount, now()) }
-            return
-        }
+        repository.replaceMangaIf(
+            change.after,
+            change.replacementCount,
+            before,
+            change.links.categoryIds,
+            expectedCategoryIds = change.linksLeft,
+        )
+    }.isSuccess
+
+    /** A legacy row this import created: deleted, with its files. */
+    private suspend fun undoCreation(change: LibraryChange): Boolean {
         val deleted = runCatchingCancellable { repository.deleteMangaIf(change.after, change.replacementCount) }
-            .getOrDefault(false)
-        if (deleted) change.result?.let { fileSystem.deleteTree(localChapterDirectory(it.mangaId, it.chapterId)) }
+        if (deleted.getOrDefault(false)) change.result?.let { fileSystem.deleteTree(localChapterDirectory(it.mangaId, it.chapterId)) }
+        return deleted.isSuccess
     }
 }
 
@@ -141,6 +153,56 @@ internal class LibraryChange(
     val supersededChapterUrls: List<String> get() = content?.supersededChapterUrls.orEmpty()
 }
 
+
+/**
+ * The rows a state mapping wrote to the titles it filled ([carryTitleFields]), each exactly as the write left it. [LocalLibraryRollback.undo]
+ * only takes a row back while it is the one the change left, so the record of a change is brought to the row its own write made, never to
+ * whatever the row is by the time the import is taken back: that would take the user's later edit back with it.
+ */
+internal class TitleRowWrites {
+    private val rows = HashMap<Long, Manga>()
+
+    fun record(row: Manga) {
+        rows[row.id] = row
+    }
+
+    /** [change] as its title's row was left by the mapping, when it wrote one. */
+    fun left(change: LibraryChange): LibraryChange =
+        rows[change.after.id]?.takeIf { it != change.after }?.let { row ->
+            LibraryChange(change.before, row, change.replacementCount, change.result, change.content, change.links)
+        } ?: change
+}
+
+/**
+ * Brings the record of [change] in this import's changes up to date with the row its state mapping wrote ([rows]): a mapping writes
+ * the new title's row (the notes, display flags and day added it carries over), and [LocalLibraryRollback.undo] only takes a row back
+ * while it is exactly the one the change left.
+ */
+internal fun LibraryWrites.refreshed(change: LibraryChange, rows: TitleRowWrites): LibraryChange {
+    val updated = rows.left(change)
+    if (updated === change) return change
+    val index = changes.indexOfFirst { it === change }
+    if (index >= 0) changes[index] = updated
+    return updated
+}
+
+/**
+ * Takes back only what this attempt wrote, the changes of [changes] from [mark] on: an import that converts or upgrades a
+ * held title may have written other titles before it (an earlier file of the same import), which stay as they are and are rolled back, or not,
+ * by the import itself. Each record is brought to the row its mapping wrote ([TitleRowWrites]); [undo] is best effort like the import's own and
+ * settles the records it took back (or found no longer the import's). What it could not (a write of the store failed) stays in [changes],
+ * for the import that ends after this attempt to take back.
+ */
+internal suspend fun LibraryWrites.undoSince(mark: Int, rows: TitleRowWrites, undo: suspend (LibraryWrites) -> Unit) {
+    val start = mark.coerceAtMost(changes.size)
+    val tail = changes.subList(start, changes.size).map(rows::left).toMutableList()
+    changes.subList(start, changes.size).clear()
+    try {
+        undo(LibraryWrites(run, tail))
+    } finally {
+        changes += tail
+    }
+}
 
 /** The category links of title [mangaId] before and after it took over another title's. */
 internal class CarriedCategoryLinks(val mangaId: Long, val before: List<Long>, val after: List<Long>)

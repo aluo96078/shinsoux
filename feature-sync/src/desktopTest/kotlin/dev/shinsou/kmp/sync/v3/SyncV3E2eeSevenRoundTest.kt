@@ -215,7 +215,7 @@ class SyncV3E2eeSevenRoundTest {
             server.failTransitionRequests = 0
             server.refuseWorkTitle = null
             // The server has forgotten the record (a purge), and a reconciliation of the same epoch is owed.
-            server.purgeRecord("alice", SyncKinds.LIBRARY, hash)
+            server.loseRecord("alice", SyncKinds.LIBRARY, hash)
             a.oweReconciliation(ReconcileReason.None)
 
             assertTrue(a.sync())
@@ -330,7 +330,7 @@ class SyncV3E2eeSevenRoundTest {
             a.oweReconciliation(ReconcileReason.Reset)
             server.omitLastResetEpoch = true // nothing the server says now tells why the epoch moved
             // What the server holds is gone (a reset): everything must go out again.
-            server.purgeRecord("alice", SyncKinds.LIBRARY, libraryKeys(server).first())
+            server.loseRecord("alice", SyncKinds.LIBRARY, libraryKeys(server).first())
 
             assertTrue(a.sync())
 
@@ -350,7 +350,7 @@ class SyncV3E2eeSevenRoundTest {
         val a = syncedAccount(server)
         try {
             val forgotten = libraryKeys(server).first()
-            server.purgeRecord("alice", SyncKinds.LIBRARY, forgotten)
+            server.loseRecord("alice", SyncKinds.LIBRARY, forgotten)
             server.raiseFloor("alice")
             a.favorite(2) // something to push, so the cycle reaches the pull of the old cursor
             a.store.setMeta("cursor", "1")
@@ -362,7 +362,7 @@ class SyncV3E2eeSevenRoundTest {
 
             // The same, but an earlier epoch change is undecided: nothing is pruned.
             val other = libraryKeys(server).first()
-            server.purgeRecord("alice", SyncKinds.LIBRARY, other)
+            server.loseRecord("alice", SyncKinds.LIBRARY, other)
             a.store.setUnverified(UnverifiedRange(a.url(), a.userId(), 0, 0, 0))
             val judged = a.service.e2ee.handleGone(GoneEvidence(epoch = 0, lastResetEpoch = null))
             assertEquals(ReconcileReason.KeepAll, judged.single().reason)
@@ -378,7 +378,7 @@ class SyncV3E2eeSevenRoundTest {
         val server = FakeSyncServer()
         val a = syncedAccount(server)
         try {
-            server.purgeRecord("alice", SyncKinds.LIBRARY, libraryKeys(server).first())
+            server.loseRecord("alice", SyncKinds.LIBRARY, libraryKeys(server).first())
             a.service.requestedSyncsPausedForTest = true
             a.service.pullerForTest.pruneFault = { if (it == PrunePoint.AfterProjection) throw IllegalStateException("stopped") }
             assertIs<E2eeTransitionPhase.Finalized>(a.service.e2ee.startTransition(a.service.e2ee.prepareTransition(E2eeMode.Standard)))

@@ -421,6 +421,8 @@ private final class ReaderVolumeKeyMonitor: NSObject, ObservableObject {
     private var willResignActiveObserver: NSObjectProtocol?
     private var installRetryWorkItem: DispatchWorkItem?
     private var installRetryCount = 0
+    private var sessionActivationRetryWorkItem: DispatchWorkItem?
+    private var sessionActivationRetryCount = 0
 
     private var infrastructureEnabled = false
     private var listeningEnabled = false
@@ -518,6 +520,18 @@ private final class ReaderVolumeKeyMonitor: NSObject, ObservableObject {
             NSLog("[ShinsouX.VolumeKeys] applicationActive=%d", active ? 1 : 0)
         }
         applicationActive = active
+        if active, interrupted {
+            // iOS does not guarantee an interruption-ended notification (a phone call commonly
+            // ends without one, or it arrives while the app is still inactive). Returning to the
+            // foreground is the point at which the app may reclaim its session, so a stale
+            // `interrupted` flag must not disable monitoring until the next process launch.
+            NSLog("[ShinsouX.VolumeKeys] clearing stale interruption on activation")
+            ReaderVolumeKeyTrace.shared.record("source=session event=interruption_cleared reason=activation")
+            interrupted = false
+            // A paused player from before the interruption reports isPlaying=false and is rebuilt.
+            silentPlayer?.stop()
+            silentPlayer = nil
+        }
         if active, infrastructureEnabled {
             ensureInfrastructureHealthy()
         }
@@ -690,7 +704,17 @@ private final class ReaderVolumeKeyMonitor: NSObject, ObservableObject {
         do {
             try audioSession.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             try audioSession.setActive(true)
-        } catch {}
+            sessionActivationRetryWorkItem?.cancel()
+            sessionActivationRetryWorkItem = nil
+            sessionActivationRetryCount = 0
+        } catch {
+            // Activation fails while a call still owns audio (e.g. the user returned to the app
+            // during the call). outputVolume KVO stays silent until the session is active again,
+            // so keep retrying instead of leaving volume keys dead until relaunch.
+            NSLog("[ShinsouX.VolumeKeys] session activation failed: %@", error.localizedDescription)
+            ReaderVolumeKeyTrace.shared.record("source=session event=activate_failed retry=\(sessionActivationRetryCount)")
+            scheduleSessionActivationRetry()
+        }
 
         if silentPlayer == nil || silentPlayer?.isPlaying == false {
             silentPlayer?.stop()
@@ -715,7 +739,31 @@ private final class ReaderVolumeKeyMonitor: NSObject, ObservableObject {
         }
     }
 
+    private func scheduleSessionActivationRetry() {
+        guard infrastructureEnabled, sessionActivationRetryWorkItem == nil, sessionActivationRetryCount < 60 else {
+            return
+        }
+        sessionActivationRetryCount += 1
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.sessionActivationRetryWorkItem = nil
+            // Restart the silent player and re-baseline KVO on the reactivated session.
+            if self.monitoring {
+                self.stopMonitoring()
+            }
+            self.silentPlayer?.stop()
+            self.silentPlayer = nil
+            self.ensureInfrastructureHealthy()
+            self.reconcileMonitoring()
+        }
+        sessionActivationRetryWorkItem = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0, execute: retry)
+    }
+
     private func removeInfrastructure() {
+        sessionActivationRetryWorkItem?.cancel()
+        sessionActivationRetryWorkItem = nil
+        sessionActivationRetryCount = 0
         stopMonitoring()
         installRetryWorkItem?.cancel()
         installRetryWorkItem = nil
@@ -830,9 +878,14 @@ private final class ReaderVolumeKeyMonitor: NSObject, ObservableObject {
         switch type {
         case .began:
             interrupted = true
+            ReaderVolumeKeyTrace.shared.record("source=session event=interruption_began")
             stopMonitoring()
         case .ended:
             interrupted = false
+            ReaderVolumeKeyTrace.shared.record("source=session event=interruption_ended")
+            // The interruption paused the silent player; rebuild it on the reactivated session.
+            silentPlayer?.stop()
+            silentPlayer = nil
             ensureInfrastructureHealthy()
             reconcileMonitoring()
         @unknown default:

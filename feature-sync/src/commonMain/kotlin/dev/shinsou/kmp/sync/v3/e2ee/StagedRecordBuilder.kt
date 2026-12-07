@@ -210,7 +210,11 @@ internal class StagedRecordBuilder(
 
     private fun identified(source: WireRecord, cipher: SyncCipher, opened: Ident?, standardKey: String, identClock: String?): Opened {
         val local = if (opened?.work == null || opened.unitRemoteId == null) store.loadRecord(source.kind, standardKey) else null
-        val work = opened?.work ?: local?.workJson?.let { runCatching { SyncWireJson.decodeFromString(WireWork.serializer(), it) }.getOrNull() }
+        // The local copy of a descriptor was never asked about by the repository gate (docs/architecture/0017): its repository is left out (the
+        // server keeps one it has; the owed descriptors send it later once it may leave). What `ident` held was gated when it was sealed.
+        val work = opened?.work ?: local?.workJson
+            ?.let { runCatching { SyncWireJson.decodeFromString(WireWork.serializer(), it) }.getOrNull() }
+            ?.let { if (it.repositoryUrl != null) it.copy(repositoryUrl = null) else it }
         val unit = opened?.unitRemoteId ?: local?.unitRemoteId.takeIf { source.kind == SyncKinds.UNIT }
         val payload = JsonObject(source.fields.filterKeys { it != SyncCipher.IDENT_FIELD })
         val fields = cipher.openFields(source.kind, source.key, payload, source.clocks)

@@ -107,6 +107,17 @@ public fun ProvideShinsouStrings(
     )
 }
 
+/**
+ * The strings of the language the app is shown in right now: [languagePreference] (the one chosen in
+ * Settings; null or `system` for none), else the device's. For code that runs outside a composition
+ * (a chapter named when it is imported); a composition reads [ProvideShinsouStrings] instead.
+ */
+public fun shinsouStringsForPreference(languagePreference: String?): ShinsouStrings =
+    shinsouStringsFor(
+        languagePreference?.takeUnless { it.equals("system", ignoreCase = true) }
+            ?: Locale.current.toLanguageTag(),
+    )
+
 public fun shinsouStringsFor(language: String): ShinsouStrings {
     val normalized = language.trim().lowercase().replace('_', '-')
     val parts = normalized.split('-').filter { it.isNotBlank() }

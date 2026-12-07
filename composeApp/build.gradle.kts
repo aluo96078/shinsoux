@@ -184,6 +184,8 @@ dependencies {
 // The architecture tests in desktopTest (the test-only API opt-in rule) read every module's sources and the
 // build scripts: they are inputs, so a change anywhere (an iOS-only source too) runs them again.
 tasks.named<Test>("desktopTest") {
+    // docs/architecture/0011: the picker's memory test (a CBZ larger than the heap) runs in a heap of its own size, e.g. SHINSOU_PERF_HEAP=128m; unset, the default.
+    providers.environmentVariable("SHINSOU_PERF_HEAP").orNull?.let { maxHeapSize = it }
     inputs.files(
         fileTree(rootDir) {
             include("*/src/**/*.kt", "*.gradle.kts", "build-logic/*.gradle.kts", "build-logic/src/**/*.kt")

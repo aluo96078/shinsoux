@@ -373,6 +373,7 @@ internal class IosApplicationContainerCore(
         browse = composition.browse,
         content = composition.content,
         contentFeatures = composition.contentFeatures,
+            localLibraryMaintenance = composition.localContent,
         mangaTranslation = composition.mangaTranslation,
         appUpdates = composition.appUpdates,
         tracking = composition.tracking,

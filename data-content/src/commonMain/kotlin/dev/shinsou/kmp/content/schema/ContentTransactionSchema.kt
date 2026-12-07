@@ -1,12 +1,19 @@
 package dev.shinsou.kmp.content.schema
 
+import app.cash.sqldelight.TransacterImpl
 import app.cash.sqldelight.db.AfterVersion
 import app.cash.sqldelight.db.QueryResult
 import app.cash.sqldelight.db.SqlDriver
 import app.cash.sqldelight.db.SqlSchema
 import dev.shinsou.kmp.content.blob.ContentBlobPersistenceSchema
+import dev.shinsou.kmp.content.sql.executeStatement
 import dev.shinsou.kmp.content.sql.executeUncached
+import dev.shinsou.kmp.content.sql.queryStatement
 import dev.shinsou.kmp.content.transaction.SqlDriverContentTransactionStore
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * SQLite schema shared by Desktop, Android and Native content transaction stores. [create] brings
@@ -16,6 +23,23 @@ import dev.shinsou.kmp.content.transaction.SqlDriverContentTransactionStore
  */
 public object ContentTransactionSchema : SqlSchema<QueryResult.Value<Unit>> {
     public const val VERSION: Long = 5
+
+    /**
+     * The format of a database that holds a manifest whose representation is kept in a metadata blob ([dev.shinsou.kmp.domain.content.ExternalEpubSpine],
+     * docs/architecture/0011 section 6.2). Its tables are those of [VERSION]; the version is recorded by the commit that first stores
+     * such a manifest (the attachment rows that hold it), so that an app older than these manifests refuses the database
+     * ([SchemaTooNewException]) instead of failing on rows it cannot read, and a database without one stays [VERSION] for it.
+     */
+    public const val EXTERNAL_METADATA_VERSION: Long = 6
+
+    /**
+     * The format of a database that holds a publication whose acquisition carries source evidence ([dev.shinsou.kmp.domain.model.Acquisition.sourceEvidence],
+     * docs/reports/0013 section 9.G): a field an app of before cannot decode (its JSON refuses keys it does not know), indexed in [TABLE_SOURCE_EVIDENCE]
+     * so that an import finds the titles of an archive without reading every publication. Its tables are those of [VERSION]; it is recorded by the commit
+     * that first writes such an acquisition (and by an open that finds one already), so an older app refuses the database ([SchemaTooNewException])
+     * instead of failing on rows it cannot read, and a database without one stays as it was.
+     */
+    public const val SOURCE_EVIDENCE_VERSION: Long = 7
     override val version: Long = VERSION
 
     internal val component: SchemaComponent = SchemaComponent(
@@ -27,13 +51,88 @@ public object ContentTransactionSchema : SqlSchema<QueryResult.Value<Unit>> {
         // The marker was always written with the tables: none means an empty database.
         unrecordedVersion = { null },
         versionStore = SchemaVersionStore.Singleton(TABLE_SCHEMA),
+        readsUpTo = SOURCE_EVIDENCE_VERSION,
     )
+
 
     override fun create(driver: SqlDriver): QueryResult.Value<Unit> {
         ContentBlobPersistenceSchema.create(driver)
         SchemaMigrator.migrate(driver, component)
         createLookupIndexes(driver)
+        createCommitReceiptParts(driver)
+        createSourceEvidenceIndex(driver)
         return QueryResult.Unit
+    }
+
+    /**
+     * The lookup of the titles that hold a given source evidence (one row for each acquisition that has it), kept by the writes of publications
+     * ([dev.shinsou.kmp.content.table.ContentPublicationTables]) and deleted with the publication. Made on every open; the first time, it is filled from the
+     * acquisitions that carry the field already (written before the index existed), and a database that has some is marked [SOURCE_EVIDENCE_VERSION].
+     */
+    private fun createSourceEvidenceIndex(driver: SqlDriver) {
+        // The table, its filling and the format marker are one transaction: an open that is interrupted after the table was made (the app is killed while it
+        // fills it) leaves none of them, so the next open makes and fills it again instead of finding a table that is empty and never filled.
+        object : TransacterImpl(driver) {}.transaction(noEnclosing = false) { backfillSourceEvidenceIndex(driver) }
+    }
+
+    private fun backfillSourceEvidenceIndex(driver: SqlDriver) {
+        val existed = tableExists(driver, TABLE_SOURCE_EVIDENCE)
+        driver.executeUncached(
+            """
+                CREATE TABLE IF NOT EXISTS $TABLE_SOURCE_EVIDENCE(
+                  evidence TEXT NOT NULL,
+                  publication_id TEXT NOT NULL,
+                  PRIMARY KEY(evidence, publication_id),
+                  FOREIGN KEY(publication_id) REFERENCES $TABLE_PUBLICATIONS(publication_id) ON DELETE CASCADE
+                ) WITHOUT ROWID
+            """.trimIndent(),
+            0,
+        ).value
+        if (existed) return
+        val found = driver.queryStatement(
+            "SELECT publication_id, acquisition_json FROM $TABLE_ACQUISITIONS WHERE acquisition_json LIKE ?",
+            { cursor ->
+                val rows = mutableListOf<Pair<String, String>>()
+                while (cursor.next().value) rows += cursor.getString(0).orEmpty() to cursor.getString(1).orEmpty()
+                QueryResult.Value(rows)
+            },
+            1,
+        ) { bindString(0, "%\"sourceEvidence\"%") }.value
+        found.forEach { (publicationId, json) ->
+            val evidence = (Json.parseToJsonElement(json) as? JsonObject)?.get("sourceEvidence")?.jsonPrimitive?.contentOrNull ?: return@forEach
+            driver.executeStatement("INSERT OR IGNORE INTO $TABLE_SOURCE_EVIDENCE(evidence, publication_id) VALUES (?, ?)", 2) {
+                bindString(0, evidence)
+                bindString(1, publicationId)
+            }.value
+        }
+        if (found.isNotEmpty()) {
+            driver.executeStatement(SOURCE_EVIDENCE_FORMAT_SQL, 0).value
+        }
+    }
+
+    /**
+     * The parts of the receipt list of a commit too large for one journal row (a commit of manifests kept in metadata blobs,
+     * docs/architecture/0011 section 6.2), and the trigger that deletes them with their commit, wherever a commit is deleted. Made on
+     * every open, as the lookup indexes are: no row of an older app changes, and an older app neither reads nor needs them (it refuses a
+     * database that holds such a commit, by its format).
+     */
+    private fun createCommitReceiptParts(driver: SqlDriver) {
+        driver.executeUncached(
+            """
+                CREATE TABLE IF NOT EXISTS $TABLE_COMMIT_RECEIPT_PARTS(
+                  commit_id TEXT NOT NULL,
+                  part INTEGER NOT NULL CHECK(part >= 0),
+                  receipts_json TEXT NOT NULL,
+                  PRIMARY KEY(commit_id, part)
+                ) WITHOUT ROWID
+            """.trimIndent(),
+            0,
+        ).value
+        driver.executeUncached(
+            "CREATE TRIGGER IF NOT EXISTS ${TABLE_COMMIT_RECEIPT_PARTS}_with_commit AFTER DELETE ON $TABLE_COMMITS " +
+                "BEGIN DELETE FROM $TABLE_COMMIT_RECEIPT_PARTS WHERE commit_id = OLD.commit_id; END",
+            0,
+        ).value
     }
 
     /**
@@ -286,5 +385,12 @@ internal const val TABLE_BLOB_SYNC_JOBS = "content_blob_sync_jobs"
 internal const val TABLE_PUBLICATION_REPLICA_CURSORS = "content_publication_replica_cursors"
 internal const val TABLE_BLOB_REMOVAL_INTENTS = "content_blob_removal_intents"
 internal const val TABLE_COMMITS = "content_transaction_commits"
+internal const val TABLE_COMMIT_RECEIPT_PARTS = "content_transaction_commit_receipt_parts"
+internal const val TABLE_SOURCE_EVIDENCE = "content_source_evidence"
+
+/** Marks the database with the format that holds source evidence; a no-op when it has it or a newer one. */
+internal const val SOURCE_EVIDENCE_FORMAT_SQL =
+    "UPDATE $TABLE_SCHEMA SET format_version = ${ContentTransactionSchema.SOURCE_EVIDENCE_VERSION} " +
+        "WHERE singleton_id = 1 AND format_version < ${ContentTransactionSchema.SOURCE_EVIDENCE_VERSION}"
 internal const val RIGHTS_GRANT_COLUMNS =
     "grant_id, publication_id, acquisition_id, unit_id, manifest_id, content_revision, grant_json"

@@ -235,7 +235,7 @@ class SyncV3EighthRoundTest {
             val second = a.repository.currentSnapshot.mangas.last { it.favorite }.id
             a.repository.setMangaCategories(first, listOf(category.id))
             assertTrue(a.sync())
-            server.purgeRecord("alice", SyncKinds.CATEGORY, checkNotNull(a.store.categoryUuid(category.id)))
+            server.loseRecord("alice", SyncKinds.CATEGORY, checkNotNull(a.store.categoryUuid(category.id)))
             a.oweReconciliation(ReconcileReason.None)
             // The user moves another title into it between the choice of the candidates and the projection.
             a.service.pullerForTest.pruneFault = { point ->

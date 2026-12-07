@@ -419,6 +419,7 @@ private fun AppDetailPane(
         actions = app.actions,
         workDispatcher = app.environment.workDispatcher,
         onUnfavorited = { app.navigator.closeDetailOf(mangaId) },
+        onReplaced = app::openManga,
     )
 }
 
@@ -448,6 +449,7 @@ private fun AppMorePane(
         onOpenDestination = app.navigator::setMoreDestination,
         onBack = { app.navigator.setMoreDestination(null) },
         actions = app.actions,
+        workDispatcher = app.environment.workDispatcher,
     )
 }
 

@@ -24,6 +24,7 @@ import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -76,6 +77,20 @@ private const val IOS_PLUGIN_HTTP_FRAMING_BYTES: Int = 128 * 1_024
 internal actual fun createPlatformPluginHostResolver(): PluginHostResolver = PluginHostResolver { host ->
     withContext(Dispatchers.Default) { resolveDarwinHost(host) }
 }
+
+/** The sync's resolver: no `AI_ADDRCONFIG` (a private AAAA answer must not be hidden because this network has no IPv6) and no answer left out. */
+internal actual fun createPlatformSyncHostResolver(): PluginHostResolver = PluginHostResolver { host ->
+    withContext(syncLookupDispatcher) { resolveDarwinHost(host, forSync = true) }
+}
+
+/**
+ * `getaddrinfo` blocks its thread until it answers and cannot be cancelled: the sync's lookups run on a view of the IO pool that
+ * never holds more than four threads, so names that do not answer cannot take the threads the rest of the app computes on
+ * (docs/architecture/0017 section 9.25).
+ */
+private val syncLookupDispatcher = Dispatchers.IO.limitedParallelism(SYNC_LOOKUP_THREADS)
+
+private const val SYNC_LOOKUP_THREADS = 4
 
 /** Connects to an admitted literal IP while retaining URL hostname as TLS SNI and HTTP Host. */
 internal actual fun createPlatformPinnedPluginHttpTransport(): PluginHttpTransport? =
@@ -256,10 +271,10 @@ private suspend fun executeAtAddress(
     nw_connection_start(connection)
 }
 
-private fun resolveDarwinHost(host: String): List<String> = memScoped {
+private fun resolveDarwinHost(host: String, forSync: Boolean = false): List<String> = memScoped {
     require(host.isNotBlank() && '\u0000' !in host) { "Invalid plugin DNS hostname" }
     val hints = alloc<addrinfo>().apply {
-        ai_flags = AI_ADDRCONFIG
+        ai_flags = if (forSync) 0 else AI_ADDRCONFIG
         ai_family = AF_UNSPEC
         ai_socktype = SOCK_STREAM
         ai_protocol = IPPROTO_TCP
@@ -285,7 +300,10 @@ private fun resolveDarwinHost(host: String): List<String> = memScoped {
                         NI_NUMERICHOST,
                     ) == 0
                 ) {
-                    output.toKString().takeIf(::isCanonicalIpLiteral)?.let(answers::add)
+                    val text = output.toKString()
+                    if (text.isCanonicalForSync(forSync)) answers.add(text)
+                } else {
+                    check(!forSync) { "A DNS answer could not be read as an address" }
                 }
             }
             cursor = value.ai_next ?: break
@@ -294,6 +312,13 @@ private fun resolveDarwinHost(host: String): List<String> = memScoped {
     } finally {
         freeaddrinfo(first)
     }
+}
+
+/** Outside the sync an answer that is not a canonical literal is left out; for the sync it fails the lookup, so the name is undecided. */
+private fun String.isCanonicalForSync(forSync: Boolean): Boolean {
+    val canonical = isCanonicalIpLiteral(this)
+    check(canonical || !forSync) { "A DNS answer is not a canonical address" }
+    return canonical
 }
 
 internal fun encodeIosPinnedHttpRequest(request: PluginHttpRequest, url: Url = Url(request.url)): ByteArray {

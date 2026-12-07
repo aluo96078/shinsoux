@@ -41,8 +41,8 @@ number；Android 若需顯示 prerelease suffix，可另傳
 
 ## Workspace 佈局
 
-官方擴充套件 compatibility fixture 取自相鄰的
-[`shinsou_plugin`](https://github.com/aluo96078/shinsou_plugin)：
+擴充套件 compatibility fixture 取自相鄰的 `shinsou_plugin` 目錄（完整語料為私人儲存庫；沒有存取權時可改放公開的
+[`shinsou_plugin_example`](https://github.com/aluo96078/shinsou_plugin_example)，但只涵蓋範例套件）：
 
 ```text
 project/
@@ -54,7 +54,7 @@ project/
 套用 `shinsou.testing` 的模組（`composeApp`、`feature-plugin` 等）的 `desktopTest` 預設把 `../../shinsou_plugin` 加入 test resources。若 checkout
 佈局不同，可用 `-PshinsouPluginRepository=/path/to/shinsou_plugin` 指定 fixture；Gradle 會把
 同一路徑提供給 classpath resources 與直接讀取工作區的 compatibility tests。若只複製
-`shinsou_kmp`，需另外提供相同 fixture；否則官方腳本 compatibility test 不具完整輸入。
+`shinsou_kmp`，需另外提供相同 fixture；否則套件腳本 compatibility test 不具完整輸入。CI 以 repository secret `SHINSOU_PLUGIN_READ_TOKEN`（對私人語料有唯讀權限的 fine-grained token）checkout 語料。
 
 ## 建議驗證順序
 
@@ -64,7 +64,7 @@ project/
 ./gradlew desktopTest --rerun-tasks
 ```
 
-這會執行 common／Desktop 測試，涵蓋 repository、分類、下載 completion manifest、統一 content transaction/blob recovery、TXT／完整 EPUB／圖片 reader、全文索引／TTS／註記 rights、Backup v2／[ShuYue](https://github.com/aluo96078/shuyue) transactional import、Reader navigation／來源特例、ZIP traversal 防護、extension v2／repository reconciliation、redirect／`Set-Cookie` 防護、Web challenge、tracking adapter 與 Rhino extension contract。Workspace fixture 也會確認相鄰專案中的官方 JavaScript 腳本可在 Rhino 初始化。在 macOS 上，此 task 會先編譯原生 WKWebView challenge helper；缺少 `xcrun`、macOS SDK 或 `swiftc` 時會在測試前失敗。
+這會執行 common／Desktop 測試，涵蓋 repository、分類、下載 completion manifest、統一 content transaction/blob recovery、TXT／完整 EPUB／圖片 reader、全文索引／TTS／註記 rights、Backup v2／[ShuYue](https://github.com/aluo96078/shuyue) transactional import、Reader navigation／來源特例、ZIP traversal 防護、extension v2／repository reconciliation、redirect／`Set-Cookie` 防護、Web challenge、tracking adapter 與 Rhino extension contract。Workspace fixture 也會確認相鄰套件庫語料（私人的 `shinsou_plugin`，或公開的 `shinsou_plugin_example`）中的 JavaScript 腳本可在 Rhino 初始化。在 macOS 上，此 task 會先編譯原生 WKWebView challenge helper；缺少 `xcrun`、macOS SDK 或 `swiftc` 時會在測試前失敗。
 
 測試使用 memory filesystem、mock transport 與本地 HTML／script fixture；不會登入第三方帳號、不會向正式來源站發 request，也不會真的通過 Cloudflare challenge。
 
@@ -95,7 +95,7 @@ Desktop 的 macOS Security.framework／Windows DPAPI JNA binding；不會啟動 
 ./gradlew iosSimulatorArm64Test
 ```
 
-iOS test 覆蓋 JavaScriptCore 同步 extension contract 與共用測試。Simulator test 不會驗證實體音量鍵、系統音量／HUD 與 entitlement，也不代表 workspace 中的官方腳本已逐一在 JavaScriptCore 執行。
+iOS test 覆蓋 JavaScriptCore 同步 extension contract 與共用測試。Simulator test 不會驗證實體音量鍵、系統音量／HUD 與 entitlement，也不代表 workspace 套件庫語料中的腳本已逐一在 JavaScriptCore 執行。
 
 ### 4. iOS Xcode Simulator app
 

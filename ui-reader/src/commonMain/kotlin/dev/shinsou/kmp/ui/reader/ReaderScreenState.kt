@@ -6,8 +6,11 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.shinsou.kmp.domain.content.ContentRepresentation
+import dev.shinsou.kmp.domain.content.RichWritingMode
 import dev.shinsou.kmp.domain.content.UnifiedReaderContent
+import dev.shinsou.kmp.domain.content.UnifiedReaderNavigation
 import dev.shinsou.kmp.domain.model.ReaderSettings
+import dev.shinsou.kmp.domain.model.ReadingLocator
 import dev.shinsou.kmp.domain.model.ReadingMode
 import dev.shinsou.kmp.reader.ReaderPosition
 import dev.shinsou.kmp.reader.ReaderTapAction
@@ -38,6 +41,8 @@ internal data class ReaderContentShape(
     /** The stored visual page and page count ([dev.shinsou.kmp.contract.TypedReaderContentSession]). */
     val initialPageIndex: Int? = null,
     val initialPageCount: Int? = null,
+    /** The book is set vertically (its layout says so): what the writing direction setting "follow the book" follows. */
+    val bookVertical: Boolean = false,
 ) {
     val prose: Boolean get() = kind != ReaderContentKind.IMAGES
 }
@@ -48,13 +53,20 @@ internal fun UnifiedReaderContent.shape(initialPageIndex: Int?, initialPageCount
             is ContentRepresentation.ImageSequence -> ReaderContentKind.IMAGES
             is ContentRepresentation.PlainText -> ReaderContentKind.TEXT
             is ContentRepresentation.EpubSpine -> ReaderContentKind.EPUB
+            // The navigation of a session is never of a stub (it is read before: docs/architecture/0011 section 6.2); it is an EPUB.
+            is dev.shinsou.kmp.domain.content.ExternalEpubSpine -> ReaderContentKind.EPUB
         },
         representationId = representation.representationId,
         itemCount = navigation.itemCount,
         initialItemIndex = navigation.indexOf(initialLocator),
         initialPageIndex = initialPageIndex,
         initialPageCount = initialPageCount,
+        bookVertical = (representation as? ContentRepresentation.PlainText)?.rich?.writingMode == RichWritingMode.VERTICAL_RL,
     )
+
+/** The chapter among [chapters] that is the unit [unitId] of a local text (a link of a text leads to a unit by its id); null when none is. */
+internal fun linkedChapterId(chapters: List<dev.shinsou.kmp.domain.model.Chapter>, unitId: String): Long? =
+    chapters.firstOrNull { dev.shinsou.kmp.domain.model.typedLocalChapterUnitKey(it.url)?.value == unitId }?.id
 
 /** What [ReaderScreenState] reads of the screen's parameters on each composition. */
 internal data class ReaderScreenInputs(
@@ -101,6 +113,36 @@ internal class ReaderScreenState {
 
     var settingsVisible by mutableStateOf(false)
     var chapterListVisible by mutableStateOf(false)
+    var tocVisible by mutableStateOf(false)
+
+    /** Bumped when a table of contents entry is picked; the renderer watches it like [translationRequest]. */
+    var tocJumpSerial by mutableLongStateOf(0L)
+        private set
+
+    /** Where the last pick goes: a text offset or an EPUB spine index. */
+    var tocJumpPosition by mutableStateOf<Int?>(null)
+        private set
+
+    /** The position the typed reader reported last; where the table of contents shows the reader is. */
+    var observedLocator by mutableStateOf<ReadingLocator?>(null)
+        private set
+
+    /** The last pick in the table of contents while the reader has not moved away from it. */
+    var tocJumpOverride by mutableStateOf<TocJumpOverride?>(null)
+        private set
+
+    /** The last position reported, in the unit of the table of contents; a pick remembers it as where the reader was. */
+    private var observedTocPosition: Int? = null
+
+    /** The typed reader reported [locator]; [navigation] says which position of the table of contents it is. */
+    fun observeLocator(locator: ReadingLocator, navigation: UnifiedReaderNavigation?) {
+        observedLocator = locator
+        if (navigation != null) {
+            val position = tocPositionOf(locator, navigation)
+            if (position != null) observedTocPosition = position
+            tocJumpOverride = nextTocJumpOverride(tocJumpOverride, position)
+        }
+    }
     var unifiedTranslationActive by mutableStateOf(false)
     var controlsVisible by mutableStateOf(true)
     var boundaryTransition by mutableStateOf<ReaderChapterBoundary?>(null)
@@ -161,6 +203,7 @@ internal class ReaderScreenState {
         sessionRestart.on(inputs.sessionId) {
             settingsVisible = false
             chapterListVisible = false
+            tocVisible = false
             unifiedTranslationActive = false
         }
         countRestart.on(listOf(chapter, unified?.representationId, unified?.initialPageIndex, unified?.initialPageCount)) {
@@ -174,6 +217,8 @@ internal class ReaderScreenState {
                 settings.novelFontSizeSp,
                 settings.novelLineHeightMultiplier,
                 settings.novelMaxWidthDp,
+                settings.novelWritingMode,
+                unified?.bookVertical,
             ),
         ) { pageCountMeasured = unified?.kind == ReaderContentKind.IMAGES }
         indexRestart.on(listOf(chapter, unified?.representationId, unified?.initialPageIndex)) {
@@ -188,6 +233,9 @@ internal class ReaderScreenState {
     private fun restartChapter() {
         val input = current
         boundaryTransition = null
+        observedLocator = null
+        observedTocPosition = null
+        tocJumpOverride = null
         navigationAction = null
         navigationRequestKey = 0L
         currentPosition = coerceReaderPosition(
@@ -277,6 +325,38 @@ internal class ReaderScreenState {
         translationToggle++
     }
 
+    /** A link of the text leads to a position of another chapter: the chapter, and the offset to go to once it is open. */
+    var pendingLinkJump: Pair<Long, Int>? = null
+
+    /** Opens the chapter [chapterId] of a link, to go to [offset] of it. */
+    fun openLinkedChapter(chapterId: Long, offset: Int) {
+        if (chapterId == current.chapterId) {
+            jumpToOffset(offset)
+            return
+        }
+        pendingLinkJump = chapterId to offset
+        selectChapter(chapterId)
+    }
+
+    /** Takes the typed text reader to [offset] of its text, as a pick in the table of contents does. */
+    fun jumpToOffset(offset: Int) {
+        tocJumpPosition = offset
+        tocJumpOverride = null
+        tocJumpSerial++
+    }
+
+    /** Takes the typed reader to [item]; its own locator reports then save the new position as any other. */
+    fun jumpToToc(item: ReaderTocItem) {
+        tocVisible = false
+        tocJumpPosition = item.target.startPosition
+        tocJumpOverride = TocJumpOverride(
+            target = item.target.startPosition,
+            previous = observedTocPosition,
+            exactLanding = item.target is ReaderTocTarget.SpineDocument,
+        )
+        tocJumpSerial++
+    }
+
     /** Moves to page [index]; past either end it crosses (prose) or shows the boundary card (pages). */
     fun requestPage(index: Int) {
         movePage(index, seek = false)
@@ -304,6 +384,8 @@ internal class ReaderScreenState {
 
     private fun moveTo(target: Int, logicalIndex: Int, count: Int, toEnd: Boolean = false) {
         boundaryTransition = null
+        // The reader is taken somewhere else (a page turn, the slider): the pick no longer stands.
+        tocJumpOverride = null
         if (unifiedEnabled) pageRequest = pageRequest.request(target, toDocumentEnd = toEnd)
         val mode = current.settings.readingMode
         currentPosition = if (continuous()) {
@@ -325,6 +407,7 @@ internal class ReaderScreenState {
     }
 
     private fun requestUnifiedNavigation(action: ReaderTapAction) {
+        tocJumpOverride = null
         navigationAction = action
         navigationRequestKey++
     }
@@ -377,6 +460,7 @@ internal class ReaderScreenState {
     fun handleReaderBack(): Boolean {
         when {
             chapterListVisible -> chapterListVisible = false
+            tocVisible -> tocVisible = false
             settingsVisible -> settingsVisible = false
             boundaryTransition != null -> boundaryTransition = null
             else -> {

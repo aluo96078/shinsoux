@@ -3,6 +3,7 @@ package dev.shinsou.kmp.sync.v3
 import dev.shinsou.kmp.domain.model.Category
 import dev.shinsou.kmp.domain.model.Manga
 import dev.shinsou.kmp.contract.AccountPackage
+import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.PROMOTE_CHUNK
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -11,13 +12,16 @@ import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
 /**
- * Turns the marks of local edits into key-addressed records ready to push. [installedPackages] is
- * what this device last reported as installed, null until it reported.
+ * Turns the marks of local edits into key-addressed records ready to push. Repositories have no
+ * marks: their wish is kept in `sync3_repo_intent` and sent by [planRepository]. [installedPackages]
+ * is what this device last reported as installed, null until it reported.
  */
 @OptIn(ExperimentalUuidApi::class)
 internal class SyncPromoter(
     private val context: SyncV3Context,
     private val installedPackages: () -> List<AccountPackage>?,
+    /** Runs after the snapshot is read and before any mark is; a seam for tests, nothing in production. */
+    private val beforeChunks: () -> Unit = {},
 ) {
     private val repository = context.repository
     private val store = context.store
@@ -33,15 +37,67 @@ internal class SyncPromoter(
         val snapshot = repository.currentSnapshot
         identity.resetCache()
         val outgoing = SyncOutgoing(snapshot, identity, ::categoryKeyFor)
+        beforeChunks()
         // Tombstones first: a title removed and re-added under a new local id must end up live.
         val (gone, present) = refs.partition { (kind, ref) -> entityMissing(kind, ref, outgoing) }
-        (gone + present).chunked(PROMOTE_CHUNK).forEach { chunk ->
-            store.transaction { chunk.forEach { (kind, ref) -> promoteRef(kind, ref, outgoing) } }
+        for (chunk in (gone + present).chunked(PROMOTE_CHUNK)) {
+            // The marks, the bindings and the snapshot they are read against must be one state: a whole replacement of the library
+            // that was recorded after this snapshot was published is not in it, and what is promoted from it would be filed under
+            // the new bindings. Then nothing is used up; the next cycle promotes from the snapshot that has it.
+            val consistent = store.transaction {
+                // An edit whose marks are stored and whose library is not published: the snapshot has not got it, and what is promoted from the
+                // marks and the snapshot together would say the opposite of the edit (a removal promoted as live). Nothing is used up; the
+                // cycle ends deferred, and the next one has the edit (section 9.31).
+                if (store.editInFlight(repository.currentSnapshot.revision)) throw RemapPendingException()
+                // A replacement whose snapshot is not on disk yet is one a restart may take back: what it marked, of every kind (a read
+                // chapter as much as a category), is promoted once it is on disk, from the snapshot that is on disk. Nothing is used up.
+                val waiting = store.meta(SyncV3Service.META_PENDING_REMAP) != null
+                val current = !waiting && snapshot.revision >= (store.meta(SyncV3Service.META_REMAP_REV)?.substringBefore(':')?.toLongOrNull() ?: Long.MIN_VALUE)
+                if (current) chunk.forEach { (kind, ref) -> promoteRef(kind, ref, outgoing) }
+                current
+            }
+            if (!consistent) return
         }
     }
 
+    /**
+     * The records the marks of local edits are for, as [promoteAll] will find them, without promoting anything
+     * (nothing is written, no mark is taken, no value is read): [snapshot] is only asked which entity a ref is.
+     * What a resync must not remove is what is in here, and what it must not touch is every other mark.
+     */
+    fun pendingKeys(snapshot: AppSnapshot): Set<Pair<String, String>> {
+        val enabled = context.enabledKinds()
+        val refs = store.dirtyRefs(Int.MAX_VALUE).filter { (kind, _) -> kind in enabled }
+        if (refs.isEmpty()) return emptySet()
+        identity.resetCache()
+        val out = SyncOutgoing(snapshot, identity) { id -> if (id == Category.Default.id) "default" else store.categoryUuid(id) }
+        val keys = HashSet<Pair<String, String>>()
+        for ((kind, ref) in refs) keyOf(kind, ref, out)?.let { keys += kind to it }
+        // A removal marked with the key of its record names that record, whatever the ref now is.
+        refs.forEach { (kind, ref) -> store.dirtyFor(kind, ref).forEach { row -> row.tombKey?.let { keys += kind to it } } }
+        return keys
+    }
+
+    /** The record key of the entity [ref] stands for in [out], as [promoteRef] works it out; null when it has none (yet). */
+    private fun keyOf(kind: String, ref: String, out: SyncOutgoing): String? {
+        val id = ref.substring(2).toLongOrNull()
+        return when {
+            kind == SyncKinds.PACKAGE || kind == SyncKinds.SETTING -> ref.substring(2)
+            REMOVED_REF_SEPARATOR in ref || id == null -> null
+            kind == SyncKinds.CATEGORY -> out.categoryById[id]?.let { if (id == Category.Default.id) "default" else store.categoryUuid(id) }
+            kind == SyncKinds.UNIT -> unitKeyOf(out, id)
+            else -> out.mangaById[id]?.let { identity.workOf(it)?.recordKey }
+        }
+    }
+
+    private fun unitKeyOf(out: SyncOutgoing, chapterId: Long): String? {
+        val chapter = out.chapterById[chapterId]
+        val manga = chapter?.let { out.mangaById[it.mangaId] }
+        val work = manga?.let { identity.workOf(it) } as? SyncedWork.Sourced
+        return if (chapter == null || manga == null || work == null) null else identity.unitRemoteId(manga, work, chapter)?.let { work.key.unitHash(it) }
+    }
+
     private fun entityMissing(kind: String, ref: String, out: SyncOutgoing): Boolean {
-        if (kind == SyncKinds.REPOSITORY) return ref.substring(2) !in out.repositoryByUrl
         if (kind == SyncKinds.SETTING || kind == SyncKinds.PACKAGE) return false
         val id = ref.substring(2).toLongOrNull() ?: return true
         return when (kind) {
@@ -59,20 +115,6 @@ internal class SyncPromoter(
     private fun promoteRef(kind: String, ref: String, out: SyncOutgoing) {
         val rows = store.dirtyFor(kind, ref)
         if (rows.isEmpty()) return
-        if (kind == SyncKinds.REPOSITORY) {
-            val url = ref.substring(2)
-            // The newest delete mark decides: "remove from the account" followed by adding the
-            // repository again before the next push must go out live, not as a tombstone.
-            val removedFromAccount = rows
-                .filter { it.field == DirtyEntry.DELETED_FIELD }
-                .maxWithOrNull { a, b -> LwwMerge.compare(a.clock, b.clock) }
-                ?.aux == "true"
-            val repo = out.repositoryByUrl[url]
-            if (removedFromAccount) return tombstone(kind, rows)
-            // Deleted here only: the account keeps suggesting it, so nothing goes out.
-            if (repo == null) return store.deleteDirty(rows)
-            return promoteInto(kind, url, rows, null, null, null, live = true) { field -> out.repositoryValue(repo, field) }
-        }
         if (kind == SyncKinds.PACKAGE) {
             val packageId = ref.substring(2)
             // Not reported yet: keep the marks until it is. Uninstalled since: nothing goes out,
@@ -244,7 +286,7 @@ internal class SyncPromoter(
             "title" to JsonPrimitive(manga.title.trim().ifEmpty { "Untitled" }.truncated(SyncIdentityResolver.MAX_TITLE_CHARS)),
             "author" to (author?.let { JsonPrimitive(it.truncated(SyncIdentityResolver.MAX_TITLE_CHARS)) } ?: JsonNull),
             "contentKind" to JsonPrimitive(identity.contentKindOf(manga, SyncedWork.Local(key.removePrefix("local:")))),
-        )
+        ) + listOfNotNull(identity.localSourceOf(key.removePrefix("local:"))?.let { SyncLocalSource.FIELD to it })
         val fields = LinkedHashMap(record.state.fields)
         var changed = false
         for ((name, value) in extras) {

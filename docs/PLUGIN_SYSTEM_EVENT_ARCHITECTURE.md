@@ -3,7 +3,7 @@
 - 導覽：[插件系統總覽](PLUGIN_SYSTEM.md) · [統一插件儲存庫契約](UNIFIED_PLUGIN_REPOSITORY.md)
 - 狀態：Partially implemented（production V1 gateway 與四個 handler 已接通）
 - 日期：2026-08-22；實作狀態更新：2026-08-29
-- 適用範圍：[Shinsou X KMP](https://github.com/aluo96078/shinsoux)、[Shinsou JavaScript plugins](https://github.com/aluo96078/shinsou_plugin)、reviewed [ShuYue plugins](https://github.com/aluo96078/shuyue_plugin)
+- 適用範圍：[Shinsou X KMP](https://github.com/aluo96078/shinsoux)、[Shinsou JavaScript plugins 範例庫](https://github.com/aluo96078/shinsou_plugin_example)、reviewed [ShuYue plugins](https://github.com/aluo96078/shuyue_plugin)
 - 本文件範圍：事件契約、安全邊界、宿主策略、目前 production 接線與尚未完成項目
 
 ## 目前 production 狀態
@@ -563,7 +563,7 @@ Host UI policy：
 - Repository 未提供 `sha256` 時，由宿主對實際安裝的 script bytes 計算 artifact digest；事件 grant
   仍綁定該 digest，不能退回只用 package ID／version；
 - 舊 manifest 沒有 event permission 欄位，因此不自動授予 refresh/logout/message；
-- 官方套件可在確認舊 client 解碼行為後，使用新 sidecar/manifest declaration 漸進 opt in；
+- 既有套件可在確認舊 client 解碼行為後，使用新 sidecar/manifest declaration 漸進 opt in；
 - legacy `Long sourceId` 只作 runtime adapter 的 lossless projection，gateway identity 使用完整 scope。
 
 ### Reviewed [ShuYue](https://github.com/aluo96078/shuyue)
@@ -647,7 +647,7 @@ exact-artifact admission、四個 host handler、runtime lifecycle invalidation�
 
 - opaque credential/challenge handles、safe browse UI projection、per-source WebView cookies；
 - Rhino host-class denylist 與 escape tests；
-- 官方 Shinsou/ShuYue 套件改用 native system event helper。
+- 既有 Shinsou/ShuYue 套件改用 native system event helper。
 
 ### E6：可選結果通道與 legacy 收斂
 

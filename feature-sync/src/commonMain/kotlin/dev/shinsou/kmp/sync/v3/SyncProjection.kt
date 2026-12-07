@@ -63,7 +63,6 @@ internal class SyncOutgoing(
     val mangaById: Map<Long, Manga> by lazy { snapshot.mangas.associateBy { it.id } }
     val chapterById: Map<Long, Chapter> by lazy { snapshot.chapters.associateBy { it.id } }
     val categoryById: Map<Long, Category> by lazy { snapshot.categories.associateBy { it.id } }
-    val repositoryByUrl: Map<String, ExtensionRepo> by lazy { snapshot.extensionRepositories.associateBy { it.baseUrl } }
     private val settingsJson: JsonObject by lazy { PortableSettings.encode(snapshot.settings) }
 
     fun libraryValue(manga: Manga, field: String): JsonElement? = when (field) {
@@ -111,19 +110,20 @@ internal class SyncOutgoing(
         else -> null
     }
 
-    /**
-     * `trustedPublishers` only says which key the repository was signed with when it was added.
-     * Trust itself is granted per device and never travels (see [SyncApplier.applyRepository]).
-     */
-    fun repositoryValue(repo: ExtensionRepo, field: String): JsonElement? = when (field) {
-        "url" -> JsonPrimitive(repo.baseUrl)
-        "name" -> JsonPrimitive(repo.name.truncated(MAX_REPOSITORY_NAME_CHARS))
-        "trustedPublishers" -> JsonArray(listOfNotNull(repo.signingKeyFingerprint.takeIf { it.isNotBlank() }?.let(::JsonPrimitive)))
-        else -> null
-    }
-
     fun settingValue(path: String, field: String): JsonElement? =
         if (field == SyncDiff.SETTING_FIELD && PortableSettings.isPortable(path)) PortableSettings.valueAt(settingsJson, path) else null
+}
+
+/**
+ * The value a repository record carries for [field]. `trustedPublishers` only says which key the
+ * repository was signed with when it was added; trust itself is granted per device and never
+ * travels (see [SyncApplier.applyRepository]).
+ */
+internal fun repositoryValue(repo: ExtensionRepo, field: String): JsonElement? = when (field) {
+    "url" -> JsonPrimitive(repo.baseUrl)
+    "name" -> JsonPrimitive(repo.name.truncated(MAX_REPOSITORY_NAME_CHARS))
+    "trustedPublishers" -> JsonArray(listOfNotNull(repo.signingKeyFingerprint.takeIf { it.isNotBlank() }?.let(::JsonPrimitive)))
+    else -> null
 }
 
 internal const val MAX_REPOSITORY_NAME_CHARS = 200
@@ -132,22 +132,52 @@ internal const val MAX_REPOSITORY_URL_CHARS = 2048
 /** Pending reason of a title whose source is not installed on this device. */
 internal const val PENDING_SOURCE_NOT_INSTALLED = "source_not_installed"
 
+/** Pending reason of a local book another device holds and this one has not imported. */
+internal const val PENDING_LOCAL_CONTENT_MISSING = "local_content_missing"
+
 /** Pending reason of a chapter's reading whose chapter this device has not stored. */
 internal const val PENDING_UNIT_UNKNOWN = "unit_unknown"
 private const val MAX_FINGERPRINT_CHARS = 128
 
-/** A repository URL another device may suggest: bounded, http(s), and free of whitespace or control characters. */
+/**
+ * A repository URL another device may suggest: bounded, http(s) (the scheme in any case, as URL
+ * schemes are), and free of whitespace or control characters.
+ */
 internal fun isPortableRepositoryUrl(url: String): Boolean =
     url.length <= MAX_REPOSITORY_URL_CHARS &&
-        (url.startsWith("https://") || url.startsWith("http://")) &&
+        (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)) &&
         url.substringAfter("://").isNotEmpty() &&
         url.none { it.isWhitespace() || it.isISOControl() }
+
+/**
+ * A repository URL the account may carry: [isPortableRepositoryUrl] and https, on a host that is not on the user's own
+ * network ([isLocalRepositoryHost]). Plain http is a
+ * local development repository (or one a device cannot verify) and neither goes up nor is offered
+ * from the account.
+ */
+internal fun isSyncableRepositoryUrl(url: String): Boolean =
+    isPortableRepositoryUrl(url) && url.startsWith("https://", ignoreCase = true) && isPlainRepositoryBase(url) &&
+        !isLocalRepositoryHost(url)
+
+private val INDEX_FILE_NAMES = setOf("index.json", "index.min.json", "repo.json")
+
+/**
+ * [url] is written as the base of a repository and nothing more: no query, fragment, credentials, index
+ * file name or trailing slash. The trust layer pins a repository by its base, so a URL that carries more
+ * would be pinned by what it is reduced to while all of it went up.
+ */
+private fun isPlainRepositoryBase(url: String): Boolean {
+    val rest = url.substringAfter("://")
+    return '?' !in url && '#' !in url && '@' !in rest.substringBefore('/') && !url.endsWith('/') &&
+        rest.substringAfterLast('/') !in INDEX_FILE_NAMES
+}
 
 internal sealed interface ApplyOutcome {
     data object Applied : ApplyOutcome
     data class Pending(val reason: String) : ApplyOutcome
 }
 
+@Suppress("LongParameterList") // What one projection reads: the merge of ADR-0015's checks and docs/architecture/0017's repository clocks.
 internal class SyncApplyContext(
     val identity: SyncIdentityResolver,
     /** Category uuid to local id, as stored in the category map. */
@@ -158,9 +188,18 @@ internal class SyncApplyContext(
     val dirtyFields: (kind: String, ref: String) -> Set<String>,
     val nowMillis: Long,
     val checks: ApplyChecks = ApplyChecks(),
+    /**
+     * The clock this device holds for [field] of the repository at [url] in its own wish (an edit
+     * made here, or what the account sent earlier); a field it holds a newer clock for than the
+     * account's is not overwritten.
+     */
+    val repositoryClock: (url: String, field: String) -> String? = { _, _ -> null },
 ) {
     val progressIsLive: (String) -> Boolean get() = checks.progressIsLive
     val categoryHasNewLinks: (String) -> Boolean get() = checks.categoryHasNewLinks
+
+    /** Local category ids a record may not be matched to by name (their bindings were lost, see [SyncV3Store.noAdoptCategories]). */
+    var noAdoptCategories: Set<Long> = emptySet()
 }
 
 /** What a removal asks the sync tables before it is projected (re-evaluated on every attempt, before the library is replaced). */
@@ -243,6 +282,7 @@ internal class SyncApplier(
             histories = histories,
             settings = settings,
             extensionRepositories = repositories,
+            categoryIdHighWater = maxOf(original.categoryIdHighWater, categories.maxOfOrNull { it.id } ?: 0L),
         )
         return SyncApplyResult(next, outcomes, newBindings, removedBindings, changed)
     }
@@ -252,7 +292,7 @@ internal class SyncApplier(
     private fun applyCategory(r: StoredRecord): ApplyOutcome {
         val st = r.state
         val isDefault = r.key == DEFAULT_CATEGORY_KEY
-        val localId = if (isDefault) Category.Default.id else bindings[r.key]
+        val localId = if (isDefault) Category.Default.id else boundCategory(r)
         val ref = localId?.let(::categoryRef)
         val dirty = ref?.let { ctx.dirtyFields(SyncKinds.CATEGORY, it) }.orEmpty()
         if (!st.isLive) return applyCategoryRemoval(r.key, isDefault, localId, dirty)
@@ -291,19 +331,31 @@ internal class SyncApplier(
         val name = st.fields["name"]?.value?.str()?.trim()?.takeIf { it.isNotEmpty() }
             ?: return ApplyOutcome.Pending("category_incomplete")
         val adopted = categories.firstOrNull {
-            it.id != Category.Default.id && it.name.trim().equals(name, ignoreCase = true) && it.id !in bindings.values
+            it.id != Category.Default.id && it.name.trim().equals(name, ignoreCase = true) && it.id !in bindings.values &&
+                it.id !in ctx.noAdoptCategories
         }
         if (adopted != null) {
             newBindings[r.key] = adopted.id
             updateCategory(adopted.id, null, st.fields["order"]?.value?.long()?.toInt(), st.fields["flags"]?.value?.long())
         } else {
-            val id = (categories.maxOfOrNull { it.id } ?: 0L).coerceAtLeast(0L) + 1L
+            val id = original.copy(categories = categories).nextCategoryId() // the one allocator of the local ones
             val sort = st.fields["order"]?.value?.long()?.toInt() ?: ((categories.maxOfOrNull { it.sort } ?: -1) + 1)
             categories = categories + Category(id = id, name = name, sort = sort, flags = st.fields["flags"]?.value?.long() ?: 0L)
             newBindings[r.key] = id
             changed = true
         }
         return ApplyOutcome.Applied
+    }
+
+    /**
+     * The local category the record is bound to, if the binding still stands for one. A binding to an id the snapshot no
+     * longer has (a resync that stopped after the category was deleted) is dropped: the record adds the category again and the
+     * new binding replaces the old row. Whether an id was given to another category since is settled before any edit is
+     * promoted ([SyncPuller.settlePruneJournal]), not here.
+     */
+    private fun boundCategory(r: StoredRecord): Long? {
+        val id = bindings[r.key]
+        return id.takeIf { bound -> categories.any { it.id == bound } }
     }
 
     private fun updateCategory(id: Long, name: String?, sort: Int?, flags: Long?) {
@@ -346,9 +398,10 @@ internal class SyncApplier(
         if (!r.state.isLive) return ApplyOutcome.Applied
         val index = repositories.indexOfFirst { it.baseUrl == url }
         if (index < 0) return ApplyOutcome.Applied
-        val dirty = ctx.dirtyFields(SyncKinds.REPOSITORY, repositoryRef(url))
-        fun field(name: String): JsonElement? =
-            r.state.fields[name]?.takeIf { !it.dirty && name !in dirty }?.value
+        // A field this device edited after the account's value was written is kept (and goes up).
+        fun field(name: String): JsonElement? = r.state.fields[name]?.takeUnless { remote ->
+            ctx.repositoryClock(url, name)?.let { LwwMerge.compare(it, remote.clock) > 0 } == true
+        }?.value
         val name = field("name")?.str()?.trim()?.takeIf { it.isNotEmpty() }?.truncated(MAX_REPOSITORY_NAME_CHARS)
         val fingerprint = (field("trustedPublishers") as? JsonArray)?.let { list ->
             list.firstOrNull()?.str()?.trim()?.takeIf { it.length <= MAX_FINGERPRINT_CHARS }.orEmpty()
@@ -429,7 +482,7 @@ internal class SyncApplier(
     }
 
     private fun createFromRecord(r: StoredRecord, addedAt: Long?, categoryIds: List<String>?): ApplyOutcome {
-        if (!r.key.matches(HASH)) return ApplyOutcome.Pending("local_content_missing")
+        if (!r.key.matches(HASH)) return ApplyOutcome.Pending(PENDING_LOCAL_CONTENT_MISSING)
         // A work that does not decode stays pending as "work_unknown".
         val work = r.workJson?.let { runCatching { SyncWireJson.decodeFromString(WireWork.serializer(), it) }.getOrNull() }
             ?: return ApplyOutcome.Pending("work_unknown")

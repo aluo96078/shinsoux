@@ -29,7 +29,8 @@ public class SqlDriverContentBlobStore private constructor(
         driver: SqlDriver,
         /** Null is retained only for isolated compatibility tests and legacy database migration. */
         blobDirectoryPath: String? = null,
-        maximumBlobSizeBytes: Long = InMemoryContentBlobStore.DEFAULT_MAXIMUM_BLOB_SIZE_BYTES,
+        /** Null: [FILE_BACKED_MAXIMUM_BLOB_SIZE_BYTES] with a [blobDirectoryPath] (bodies stream to files), else 64 MiB (bodies are SQLite columns). */
+        maximumBlobSizeBytes: Long? = null,
         blobIdFactory: () -> String = ::randomContentUuid,
         commitTokenFactory: () -> String = { "sql-content-${randomContentUuid()}" },
         storeInstanceIdFactory: () -> String = { "sql-store-${randomContentUuid()}" },
@@ -38,7 +39,11 @@ public class SqlDriverContentBlobStore private constructor(
         createPersistentDelegate(
             driver = driver,
             blobDirectoryPath = blobDirectoryPath,
-            maximumBlobSizeBytes = maximumBlobSizeBytes,
+            maximumBlobSizeBytes = maximumBlobSizeBytes ?: if (blobDirectoryPath != null) {
+                FILE_BACKED_MAXIMUM_BLOB_SIZE_BYTES
+            } else {
+                InMemoryContentBlobStore.DEFAULT_MAXIMUM_BLOB_SIZE_BYTES
+            },
             blobIdFactory = blobIdFactory,
             commitTokenFactory = commitTokenFactory,
             storeInstanceIdFactory = storeInstanceIdFactory,
@@ -47,6 +52,15 @@ public class SqlDriverContentBlobStore private constructor(
     )
 
     public val storeInstanceId: String get() = delegate.storeInstanceId
+
+    public companion object {
+        /**
+         * The largest blob a store with a blob directory takes: 1 TiB, a bound on what a corrupt reference may claim rather
+         * than a limit anyone meets (docs/architecture/0011 stage S5). The disk decides; every reader of a body in memory has
+         * its own bound ([ContentBlobStore.readBounded]).
+         */
+        public const val FILE_BACKED_MAXIMUM_BLOB_SIZE_BYTES: Long = 1L shl 40
+    }
     public val count: Int get() = delegate.count
     public val pendingReceiptCount: Int get() = delegate.pendingReceiptCount
     internal var beginStageCountForTesting: Int = 0

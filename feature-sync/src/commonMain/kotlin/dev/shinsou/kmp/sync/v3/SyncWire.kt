@@ -297,6 +297,8 @@ public data class WireChanges(
     val pullCursor: String? = null,
     /** The last page of a snapshot: the position the catch-up goes on from (the snapshot's upper bound); absent on a server that has no snapshot. */
     val pullCheckpoint: Long? = null,
+    /** The tombstone floor of the snapshot this page was read from (docs/architecture/0017); null from a server that does not say. */
+    val floor: Long? = null,
 )
 
 @Serializable

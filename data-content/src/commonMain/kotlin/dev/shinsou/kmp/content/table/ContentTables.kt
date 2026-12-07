@@ -1,6 +1,7 @@
 package dev.shinsou.kmp.content.table
 
 import dev.shinsou.kmp.content.schema.TABLE_ACQUISITIONS
+import dev.shinsou.kmp.content.schema.TABLE_SOURCE_EVIDENCE
 import dev.shinsou.kmp.content.schema.TABLE_ACQUISITION_RIGHTS
 import dev.shinsou.kmp.content.schema.TABLE_ATTACHMENTS
 import dev.shinsou.kmp.content.schema.TABLE_ATTACHMENT_REFS
@@ -42,6 +43,7 @@ internal class ContentTables(sql: ContentSqlOps) : ContentSqlOps by sql {
         execute("DELETE FROM $TABLE_ACQUISITION_RIGHTS", 0)
         execute("DELETE FROM $TABLE_UNITS", 0)
         execute("DELETE FROM $TABLE_WORK_LINKS", 0)
+        execute("DELETE FROM $TABLE_SOURCE_EVIDENCE", 0)
         execute("DELETE FROM $TABLE_ACQUISITIONS", 0)
         execute("DELETE FROM $TABLE_PUBLICATIONS", 0)
         execute("DELETE FROM $TABLE_ATTACHMENT_REFS", 0)
@@ -82,6 +84,7 @@ internal class ContentTables(sql: ContentSqlOps) : ContentSqlOps by sql {
             "DELETE FROM $TABLE_WORK_LINKS WHERE publication_id = ?",
             1,
         ) { bindString(0, publicationKey.value) }
+        execute("DELETE FROM $TABLE_SOURCE_EVIDENCE WHERE publication_id = ?", 1) { bindString(0, publicationKey.value) }
         execute(
             "DELETE FROM $TABLE_ACQUISITIONS WHERE publication_id = ?",
             1,

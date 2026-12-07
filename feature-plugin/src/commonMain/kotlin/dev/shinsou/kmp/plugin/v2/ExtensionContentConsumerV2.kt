@@ -1,5 +1,6 @@
 package dev.shinsou.kmp.plugin.v2
 
+import dev.shinsou.kmp.content.blob.readWithin
 import dev.shinsou.kmp.content.acquisition.ContentAcquisitionResult
 import dev.shinsou.kmp.content.acquisition.BoundedEpubArchiveExtractor
 import dev.shinsou.kmp.content.acquisition.ByteArrayEpubArchiveSource
@@ -276,7 +277,10 @@ internal class ExtensionContentConsumerV2(
      * New favorites persist a reversible binding directly and do not need this graph fallback.
      */
     public fun extensionLibraryBinding(publicationKey: PublicationKey): ExtensionLibraryBindingV2? {
-        val publication = foundation.publications.find(publicationKey) ?: return null
+        // The outline row says where a publication comes from. This runs for every typed local row, on
+        // opening a title and for every cover, so it must not read the units of a local book (a split
+        // text has hundreds, and a full read holds the content store's lock for as long as they decode).
+        val publication = foundation.publications.findOutline(publicationKey) ?: return null
         val bindings = publication.acquisitions.mapNotNull { acquisition ->
             (acquisition.origin as? AcquisitionOrigin.ExtensionSource)?.sourceBinding
         }.distinct()
@@ -649,7 +653,7 @@ internal class ExtensionContentConsumerV2(
                 access,
                 ContentOperation.DISPLAY,
             ) {
-                val bytes = foundation.blobStore.read(text.resource.blob)
+                val bytes = foundation.blobStore.readWithin(text.resource.blob, MAX_EXTENSION_TEXT_BODY_BYTES)
                     ?: error("The materialized extension text body is missing or corrupt")
                 bytes.decodeToString(throwOnInvalidSequence = true).also { decoded ->
                     require(decoded.length == text.canonicalUtf16Length) {
@@ -1361,6 +1365,9 @@ internal class ExtensionContentConsumerV2(
                 is ContentRepresentation.ImageSequence -> representation.pages.map(ImagePage::resource).map(ResourceRef::blob)
                 is ContentRepresentation.EpubSpine -> listOf(representation.packageGraph.archive) +
                     representation.packageGraph.resources.map { it.resource.blob }
+                // Only a local import keeps its metadata in blobs (docs/architecture/0011 section 6.2); an extension's never does.
+                is dev.shinsou.kmp.domain.content.ExternalEpubSpine ->
+                    throw IllegalArgumentException("An extension representation cannot be an external EPUB spine")
             }
         }).distinctBy { it.blobId }.fold(0L) { total, blob ->
             require(total <= Long.MAX_VALUE - blob.byteSize) { "Extension manifest size overflow" }
@@ -1414,6 +1421,7 @@ private fun ContentRepresentation.withRepresentationId(id: String): ContentRepre
     is ContentRepresentation.PlainText -> copy(representationId = id)
     is ContentRepresentation.ImageSequence -> copy(representationId = id)
     is ContentRepresentation.EpubSpine -> copy(representationId = id)
+    is dev.shinsou.kmp.domain.content.ExternalEpubSpine -> copy(representationId = id)
 }
 
 private fun ImageTransformPlanV2.toContentTransform(): ImageTransform = when (transformId) {
@@ -1450,6 +1458,9 @@ private const val EXTENSION_HOST_POLICY_ID: String = "extension-v2-host-policy"
 private const val WILDCARD_IMAGE_MEDIA_TYPE: String = "image/*"
 
 private const val MAX_GRAPH_COMMIT_ATTEMPTS: Int = 4
+
+/** The most of a materialized extension text read into memory to open it: 64 MiB, what a body could be before stores took larger blobs (docs/architecture/0011 stage S5). */
+private const val MAX_EXTENSION_TEXT_BODY_BYTES: Long = 64L * 1024L * 1024L
 
 private const val MAX_EXTENSION_EPUB_TOTAL_BYTES: Long = 512L * 1024L * 1024L
 

@@ -60,6 +60,7 @@ internal interface SessionKeyCleanup {
  * a value, an unavailable store is reported to the caller as a transient `secure_storage` error and nothing changes.
  * [onExpired] runs after the server rejected the refresh token.
  */
+@Suppress("LargeClass") // Every authenticated request goes through here: the session of ADR-0015 and the rebuilt request of docs/architecture/0017.
 internal class SyncSessionTokens(
     context: SyncV3Context,
     private val secrets: SyncSecretStore,
@@ -761,6 +762,38 @@ internal class SyncSessionTokens(
      * request's to use: it fails as unauthorized instead.
      */
     suspend fun forceRefresh(rejectedToken: String, rejectedGeneration: Long): String = obtain(rejectedToken, rejectedGeneration).first
+
+    /**
+     * [authed] for a request whose body must be made right before each try: [build] runs again for the
+     * retry that follows a 401, after the token was refreshed, and [send] only gets what the try just
+     * built (docs/architecture/0017 I1). No network round trip lies between [build] and [send]. Use
+     * [authed] only for requests that do not depend on state that can change while it is in flight.
+     */
+    suspend fun <R, T> authedRequest(build: suspend () -> R, send: suspend (token: String, request: R) -> T): T {
+        val (token, generation) = tokenWithGeneration()
+        return try {
+            send(token, build())
+        } catch (error: SyncApiException) {
+            if (!error.isUnauthorized) throw error
+            val refreshed = forceRefresh(token, generation)
+            send(refreshed, build())
+        }
+    }
+
+    /**
+     * [withSession] whose body is made right before each try (docs/architecture/0017 I1, as [authedRequest]): the server URL and the
+     * token come from one committed sign-in (ADR-0015 §11.14.1), and [build] runs again for the retry after a 401, under the same view.
+     */
+    suspend fun <R, T> withSessionRequest(build: suspend () -> R, send: suspend (url: String, token: String, request: R) -> T): T {
+        val view = session()
+        return try {
+            send(view.serverUrl, view.accessToken, build())
+        } catch (error: SyncApiException) {
+            if (!error.isUnauthorized) throw error
+            val refreshed = forceRefresh(view.accessToken, view.generation)
+            send(view.serverUrl, refreshed, build())
+        }
+    }
 
     /** [expectedGeneration]: the request belongs to that sign-in and is not sent under another (401 instead). */
     suspend fun <T> authed(expectedGeneration: Long? = null, block: suspend (String) -> T): T {

@@ -3,6 +3,7 @@ package dev.shinsou.kmp.app
 import dev.shinsou.kmp.annotation.ContentAnnotation
 import dev.shinsou.kmp.annotation.RightsEnforcedAnnotationService
 import dev.shinsou.kmp.content.ContentFoundationRuntime
+import dev.shinsou.kmp.content.PublicationUnitRead
 import dev.shinsou.kmp.contract.DerivedRightsCleanupResult
 import dev.shinsou.kmp.contract.RevokedContentCleanupResult
 import dev.shinsou.kmp.domain.content.ContentKind
@@ -14,6 +15,7 @@ import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.reader.EpubRenderRequestFactory
 import dev.shinsou.kmp.reader.EpubSemanticDocumentFactory
 import dev.shinsou.kmp.reader.ImageRenderPageFactory
+import dev.shinsou.kmp.reader.TextImagePageFactory
 import dev.shinsou.kmp.reader.asEpubIndexTextReader
 import dev.shinsou.kmp.rights.ContentOperation
 import dev.shinsou.kmp.rights.DerivedRightsCleanupTarget
@@ -30,8 +32,9 @@ import dev.shinsou.kmp.tts.PlatformTextToSpeechEngine
 import dev.shinsou.kmp.tts.RightsEnforcedTextToSpeechService
 import dev.shinsou.kmp.tts.UnavailablePlatformTextToSpeechEngine
 import dev.shinsou.kmp.ui.reader.ContentFeatures
-import dev.shinsou.kmp.domain.model.Publication
+import dev.shinsou.kmp.domain.model.AcquisitionOrigin
 import dev.shinsou.kmp.domain.model.PublicationKey
+import dev.shinsou.kmp.domain.model.UnitKey
 import kotlinx.coroutines.channels.Channel
 
 /** One host-owned M4 graph. It intentionally shares M1's hydrated rights authority and SQLite. */
@@ -44,18 +47,33 @@ public class ContentFeatureRuntime(
     /** Reader translation (ADR-0004); null where the platform has no offline engine. */
     override val translation: dev.shinsou.kmp.translation.ReaderTranslation? = null,
 ) : ContentFeatures {
+    /**
+     * Publications the library has retired, left out of the search index (docs/architecture/0009
+     * stage S6): a converted text's earlier version holds the text its replacement has too. Set by
+     * the host once the library exists; nothing is excluded until then.
+     */
+    public var searchExcludedPublications: () -> Set<PublicationKey> = { emptySet() }
+
     /** Read-only format metadata used by library chrome; bodies remain lazy and unopened. */
     override fun publicationContentKinds(
         publicationKeys: Set<PublicationKey>,
     ): Map<PublicationKey, Set<ContentKind>> {
         if (publicationKeys.isEmpty()) return emptyMap()
-        return foundation.publications.all().asSequence()
-            .filter { it.key in publicationKeys }
-            .associate { publication ->
-                publication.key to publication.units.flatMapTo(linkedSetOf()) { unit ->
+        // A local text or EPUB has one kind in every unit by construction, so its outline row says
+        // it: a book of thousands of chapters is not decoded for the library screen. Any other
+        // publication is read in full, as its units can differ.
+        return publicationKeys.mapNotNull { key ->
+            val outline = foundation.publications.findOutline(key) ?: return@mapNotNull null
+            val origin = outline.acquisitions.singleOrNull()?.origin
+            val kinds = when (origin) {
+                AcquisitionOrigin.LocalText -> setOf(ContentKind.PLAIN_TEXT)
+                AcquisitionOrigin.LocalEpub -> setOf(ContentKind.EPUB_SPINE)
+                else -> foundation.publications.find(key)?.units?.flatMapTo(linkedSetOf()) { unit ->
                     unit.latestManifest?.representations.orEmpty().map { it.kind }
-                }
+                } ?: return@mapNotNull null
             }
+            key to kinds
+        }.toMap()
     }
 
     private val speechEngine = platformTextToSpeechEngine ?: UnavailablePlatformTextToSpeechEngine()
@@ -72,6 +90,7 @@ public class ContentFeatureRuntime(
         operationGate = operationGate,
         index = searchIndex,
         epubText = EpubSemanticDocumentFactory(foundation.blobStore).asEpubIndexTextReader(),
+        excludedPublications = { searchExcludedPublications() },
     )
     override val annotations: RightsEnforcedAnnotationService = RightsEnforcedAnnotationService(
         operationGate = operationGate,
@@ -97,6 +116,8 @@ public class ContentFeatureRuntime(
         EpubSemanticDocumentFactory(foundation.blobStore)
     /** Reads only visible image bodies; opening a long comic never hydrates every page at once. */
     override val imageRenderPages: ImageRenderPageFactory = ImageRenderPageFactory(foundation.blobStore)
+    /** Reads the pictures of a rich text chapter one at a time (docs/architecture/0010). */
+    override val textImages: TextImagePageFactory = TextImagePageFactory(foundation.blobStore)
     override val speechCapability: PlatformSpeechCapability get() = speechEngine.capability
 
     /**
@@ -120,6 +141,7 @@ public class ContentFeatureRuntime(
             contentGeneration = foundation.contentGeneration,
             rightsRevision = foundation.rightsAuthority.policyRevision,
             indexRemovals = searchIndex.removalRevision,
+            excluded = searchExcludedPublications(),
         )
         if (inputs == lastCompleteReconcile) return null
         lastCompleteReconcile = null
@@ -134,6 +156,7 @@ public class ContentFeatureRuntime(
         val contentGeneration: Long,
         val rightsRevision: Long,
         val indexRemovals: Long,
+        val excluded: Set<PublicationKey>,
     )
 
     /** Called after foreground/resume and before presenting a typed content session. */
@@ -260,15 +283,17 @@ public class ContentFeatureRuntime(
     }
 
     /**
-     * Publications read on first use and kept for one cleanup. A full sweep used to decode the
-     * whole library (every chapter and manifest) up front, though only annotations consult it and
-     * most libraries have few or none: tens of seconds of CPU each time the app left the screen.
+     * Units read on first use and kept for one cleanup. A full sweep used to decode the whole
+     * library (every chapter and manifest) up front, though only annotations consult it and most
+     * libraries have few or none: tens of seconds of CPU each time the app left the screen. One
+     * unit is read, not its publication: a split text has hundreds of units, and the content
+     * store is locked for as long as they decode, which every chapter opened with an annotation paid.
      */
     private inner class PublicationLookup {
-        private val loaded = HashMap<PublicationKey, Publication?>()
+        private val loaded = HashMap<UnitKey, PublicationUnitRead?>()
 
-        operator fun get(key: PublicationKey): Publication? =
-            loaded.getOrPut(key) { foundation.publications.find(key) }
+        operator fun get(key: UnitKey): PublicationUnitRead? =
+            loaded.getOrPut(key) { foundation.publications.findUnit(key) }
     }
 
     private fun currentAnnotationAccess(
@@ -276,10 +301,9 @@ public class ContentFeatureRuntime(
         publications: PublicationLookup,
     ): ContentAccessRequest? {
         val scope = annotation.scope
-        val publication = publications[scope.publicationId] ?: return null
-        val acquisition = publication.acquisitions.singleOrNull { it.id == scope.acquisitionId }
-            ?: return null
-        val unit = acquisition.units.singleOrNull { it.key == scope.unitId } ?: return null
+        val read = publications[scope.unitId]?.takeIf { it.outline.key == scope.publicationId } ?: return null
+        val acquisition = read.acquisition.takeIf { it.id == scope.acquisitionId } ?: return null
+        val unit = read.unit
         val manifest = unit.manifestRevisions.singleOrNull {
             it.contentRevision == scope.contentRevision
         } ?: return null

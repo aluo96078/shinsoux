@@ -28,7 +28,7 @@ class SyncV3PruneRecoveryTest {
     private suspend fun accountWithAForgottenRecord(server: FakeSyncServer): Pair<TestDevice, String> {
         val a = syncedAccount(server)
         val forgotten = libraryKeys(server).first()
-        server.purgeRecord("alice", SyncKinds.LIBRARY, forgotten)
+        server.loseRecord("alice", SyncKinds.LIBRARY, forgotten)
         return a to forgotten
     }
 

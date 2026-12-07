@@ -133,7 +133,10 @@ internal class PruneLog(private val store: SyncV3Store, private val finishOwn: (
 
     private fun rollBack(now: StoredRecord, originalJson: String): Boolean {
         val original = runCatching { SyncWireJson.decodeFromString(PrunedRecord.serializer(), originalJson) }.getOrNull()?.toStored() ?: return false
-        store.saveRecord(rolledBack(original, now))
+        val rolled = rolledBack(original, now)
+        // Kept because of an edit made here while the prune ran (`local_edit`): the server forgot the record, so it goes out again whole, not
+        // only the edited fields (docs/architecture/0017, [SyncPuller.unheld]). A rollback for any other reason is pruned again next round.
+        store.saveRecord(if (now.pendingReason == "local_edit") SyncPuller.unheld(rolled) else rolled)
         // A category that stayed because a title was put into it after the prune chose it (`local_edit`): the server forgot it, so
         // it goes out again with its fields, in this very transaction (a second device restores the association).
         if (now.kind == SyncKinds.CATEGORY && now.pendingReason == "local_edit") store.markRecordDirty(now.kind, now.key)

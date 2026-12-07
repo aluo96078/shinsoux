@@ -1,7 +1,5 @@
 package dev.shinsou.kmp.sync.v3
 
-import app.cash.sqldelight.Query
-import app.cash.sqldelight.driver.jdbc.JdbcDriver
 import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.domain.model.Acquisition
@@ -32,9 +30,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.nio.file.Files
-import java.sql.Connection
-import java.sql.DriverManager
-import java.util.Properties
 
 /** The v2 extension source shared by every test device. */
 internal val TestSourceKey = SourceKey(packageId = "zh.test", sourceId = "zh.test.src")
@@ -113,6 +108,9 @@ internal class TestDevice(
     private val transitionTimings: dev.shinsou.kmp.sync.v3.e2ee.TransitionTimings = dev.shinsou.kmp.sync.v3.e2ee.TransitionTimings(),
     /** A real library on disk (the snapshot JSON and the hot rows): `null` keeps it in memory. */
     val libraryPersistence: TestLibraryPersistence? = null,
+    private val repositorySyncable: suspend (String) -> Boolean = { true },
+    private val repositoriesSyncable: (suspend (Set<String>) -> Set<String>)? = null,
+    private val withStorage: Boolean = false,
 ) {
     constructor(
         server: FakeSyncServer,
@@ -127,10 +125,14 @@ internal class TestDevice(
         installationIds: SyncInstallationIdStore = SyncInstallationIdStore.None,
         transitionTimings: dev.shinsou.kmp.sync.v3.e2ee.TransitionTimings = dev.shinsou.kmp.sync.v3.e2ee.TransitionTimings(),
         libraryPersistence: TestLibraryPersistence? = null,
+        repositorySyncable: suspend (String) -> Boolean = { true },
+        repositoriesSyncable: (suspend (Set<String>) -> Set<String>)? = null,
+        withStorage: Boolean = false,
     ) : this(
         server.baseUrl, name, server.client(), fixtures, legacy, initial, pushDebounceMillis,
         secureStorage = secureStorage, passkeyAuthenticator = passkeyAuthenticator, recheckWait = recheckWait,
         installationIds = installationIds, transitionTimings = transitionTimings, libraryPersistence = libraryPersistence,
+        repositorySyncable = repositorySyncable, repositoriesSyncable = repositoriesSyncable, withStorage = withStorage,
     )
 
     /** A clock the test controls (null: the default); it is read when the service is built. */
@@ -145,12 +147,28 @@ internal class TestDevice(
     /** What the installed packages say about their sources; empty means nothing is installed. */
     @Volatile var sources: Map<Pair<String, String>, SyncSourceInfo> = emptyMap()
 
+    /** Runs while the creatable source of a title the account holds is being resolved, as a source that takes a while to answer would. */
+    @Volatile var onResolveSource: (suspend () -> Unit)? = null
+
+    /**
+     * What a host name resolves to on this device: by default any name resolves to one public address. A test sets it to answer
+     * with the user's own network, to fail, or to wait.
+     */
+    @Volatile var resolveHost: suspend (String) -> List<String> = { listOf("93.184.216.34") }
+
     /** Whether the test source's package is installed, so titles from it can be created here. */
     @Volatile var sourceInstalled: Boolean = true
 
     private val file = Files.createTempFile("sync-v3-$name", ".db").toFile().also { it.deleteOnExit() }
-    val driver = FileSqliteDriver("jdbc:sqlite:${file.absolutePath}")
-    var repository: ShinsouRepository = libraryPersistence?.open(driver, initial) ?: ShinsouRepository(initial)
+    val driver = TestFileSqliteDriver("jdbc:sqlite:${file.absolutePath}")
+
+    /**
+     * Where the library snapshot is written, when the device has storage ([withStorage]): a test makes it fail or wait,
+     * as a disk does. Nothing is written before it is set to something.
+     */
+    @Volatile var onPersist: ((String) -> Unit)? = null
+    var repository: ShinsouRepository = libraryPersistence?.open(driver, initial)
+        ?: if (withStorage) ShinsouRepository(initial, persist = { json: String -> onPersist?.invoke(json) }) else ShinsouRepository(initial)
         private set
     val keyValues = InMemoryKeyValues()
 
@@ -197,6 +215,7 @@ internal class TestDevice(
         device = SyncDeviceInfo(name, "desktop", "test"),
         resolveLegacySource = { legacy[it] },
         resolveCreatableSource = { pkg, source ->
+            onResolveSource?.invoke()
             TestSourceKey.takeIf { sourceInstalled && it.packageId == pkg && it.sourceId == source }
         },
         nowMillis = {
@@ -216,6 +235,8 @@ internal class TestDevice(
         installationIds = installationIds,
         transitionTimings = transitionTimings,
         monotonicMillis = monotonic,
+        repositoriesSyncable = repositoriesSyncable ?: { urls -> urls.filterTo(HashSet()) { repositorySyncable(it) } },
+        resolveRepositoryHost = { host -> resolveHost(host) },
     )
 
     suspend fun signIn(register: Boolean = false, user: String = "alice", password: String = "password-123") {
@@ -296,53 +317,3 @@ internal fun TestDevice.openTransitionStage(): String? =
 
 /** Every journal row of this device (id to stage), finished ones included. */
 internal fun TestDevice.journalRows(): Map<String, String> = store.journalQueries.anyTransitions { id, stage -> id to stage }.executeAsList().toMap()
-
-/**
- * The file database of a test device, opened the way the desktop app opens its own (`DesktopSqliteDriver`): a connection per thread,
- * every transaction `BEGIN IMMEDIATE` (a deferred one that reads and then writes after another connection committed fails at once with
- * SQLITE_BUSY_SNAPSHOT) and a long busy timeout. The sync service writes from several threads (a cycle, the staging of a transition, the
- * test), as it does in the app.
- */
-internal class FileSqliteDriver(private val url: String) : JdbcDriver() {
-    private val properties = Properties().apply {
-        setProperty("busy_timeout", "10000")
-        setProperty("foreign_keys", "true")
-    }
-    private val connections = ThreadLocal<Connection>()
-    private val listeners = linkedMapOf<String, MutableSet<Query.Listener>>()
-
-    override fun getConnection(): Connection = connections.get() ?: DriverManager.getConnection(url, properties).also(connections::set)
-
-    override fun closeConnection(connection: Connection) {
-        if (transaction == null) {
-            connection.close()
-            connections.remove()
-        }
-    }
-
-    override fun Connection.beginTransaction() {
-        prepareStatement("BEGIN IMMEDIATE").use { it.execute() }
-    }
-
-    override fun Connection.endTransaction() {
-        prepareStatement("COMMIT").use { it.execute() }
-    }
-
-    override fun Connection.rollbackTransaction() {
-        prepareStatement("ROLLBACK").use { it.execute() }
-    }
-
-    override fun addListener(vararg queryKeys: String, listener: Query.Listener) {
-        synchronized(listeners) { queryKeys.forEach { listeners.getOrPut(it, ::linkedSetOf).add(listener) } }
-    }
-
-    override fun removeListener(vararg queryKeys: String, listener: Query.Listener) {
-        synchronized(listeners) { queryKeys.forEach { listeners[it]?.remove(listener) } }
-    }
-
-    override fun notifyListeners(vararg queryKeys: String) {
-        val notify = linkedSetOf<Query.Listener>()
-        synchronized(listeners) { queryKeys.forEach { listeners[it]?.let(notify::addAll) } }
-        notify.forEach(Query.Listener::queryResultsChanged)
-    }
-}

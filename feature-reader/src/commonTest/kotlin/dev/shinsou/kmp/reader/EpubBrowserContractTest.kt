@@ -319,6 +319,36 @@ class EpubBrowserContractTest {
     }
 
     @Test
+    fun middleTapZoneAlwaysTogglesChromeEvenWithSelectionOrWithoutDocument() {
+        val request = fixture().request
+        val config = EpubBrowserConfiguration(
+            readingMode = EpubBrowserReadingMode.PAGED_LEFT_TO_RIGHT,
+            animatePageTransitions = false,
+            fontSizeSp = 18f,
+            lineHeightMultiplier = 1.6f,
+            maxContentWidthDp = 720f,
+        )
+        val tap = epubBrowserTapScript(request, config, 0.5, 0.5)
+
+        // A selection decides the middle zone (toggle) instead of swallowing the tap.
+        val selectionCheck = tap.indexOf("selection.length>0")
+        assertTrue(selectionCheck >= 0)
+        assertTrue("center?'TOGGLE_CHROME':'IGNORED'" in tap)
+        // An anchor without an href is not a link.
+        assertTrue("node.hasAttribute('href')" in tap)
+        assertFalse("name==='a'||name==='area'||name==='button'" in tap)
+
+        // Without a document the middle zone is still decided natively; the sides are not guessed.
+        assertEquals(ReaderTapAction.TOGGLE_CHROME, epubBrowserFallbackTapAction(0.3))
+        assertEquals(ReaderTapAction.TOGGLE_CHROME, epubBrowserFallbackTapAction(0.5))
+        assertEquals(ReaderTapAction.TOGGLE_CHROME, epubBrowserFallbackTapAction(0.7))
+        assertNull(epubBrowserFallbackTapAction(0.29))
+        assertNull(epubBrowserFallbackTapAction(0.71))
+        assertNull(epubBrowserFallbackTapAction(0.0))
+        assertNull(epubBrowserFallbackTapAction(1.0))
+    }
+
+    @Test
     fun resolverSlotStagesPendingCachesAndClosesOnlyAtCommitOrRollback() {
         val fixture = fixture()
         val first = EpubPublicationResourceResolver(fixture.request)

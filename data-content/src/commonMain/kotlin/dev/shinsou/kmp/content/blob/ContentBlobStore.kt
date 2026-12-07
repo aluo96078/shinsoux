@@ -7,8 +7,15 @@ import kotlin.time.Clock
 import dev.shinsou.kmp.domain.content.BlobRef
 import dev.shinsou.kmp.domain.content.ContentManifest
 import dev.shinsou.kmp.domain.content.deepImmutableSnapshot
+import dev.shinsou.kmp.domain.content.isDeepImmutableSnapshot
 import dev.shinsou.kmp.content.transaction.AuxiliaryBlobAttachment
 import dev.shinsou.kmp.content.transaction.SharedContentTransactionStore
+
+/**
+ * The most [ContentBlobStore.read] holds in memory: 64 MiB, the largest blob any store took before file-backed stores took
+ * larger ones (docs/architecture/0011 stage S5). Raising a store's limit never raises this; a reader of larger bodies streams.
+ */
+public const val MAX_IN_MEMORY_BLOB_READ_BYTES: Long = 64L * 1024 * 1024
 
 /** Fail-closed errors raised by the blob boundary. */
 public sealed class ContentBlobStoreException(message: String) : IllegalArgumentException(message) {
@@ -20,6 +27,13 @@ public sealed class ContentBlobStoreException(message: String) : IllegalArgument
 
     public class SizeMismatch(public val expected: Long, public val actual: Long) :
         ContentBlobStoreException("Blob size mismatch: expected $expected, got $actual")
+
+    /**
+     * A caller asked for a body in memory that is larger than it can safely hold ([ContentBlobStore.readBounded]). The body is
+     * not read at all: the caller must stream it ([ContentBlobStore.openRead]) or tell the user it is too large for that action.
+     */
+    public class ReadBoundExceeded(public val actual: Long, public val bound: Long) :
+        ContentBlobStoreException("Blob size $actual exceeds the $bound bytes this reader may hold in memory")
 
     public class InvalidStage(message: String) : ContentBlobStoreException(message)
 
@@ -166,7 +180,7 @@ public data class BlobAttachment(
         get() = "${owner.scopeKey}/$manifestId/$contentRevision"
 
     internal fun deepImmutableSnapshot(): BlobAttachment =
-        BlobAttachment(owner, manifest.deepImmutableSnapshot())
+        if (manifest.isDeepImmutableSnapshot()) this else BlobAttachment(owner, manifest.deepImmutableSnapshot())
 }
 
 /**
@@ -192,7 +206,7 @@ public data class ManifestAttachment(
         BlobAttachment(owner, manifest.deepImmutableSnapshot())
 
     internal fun deepImmutableSnapshot(): ManifestAttachment =
-        ManifestAttachment(owner, manifest.deepImmutableSnapshot())
+        if (manifest.isDeepImmutableSnapshot()) this else ManifestAttachment(owner, manifest.deepImmutableSnapshot())
 }
 
 /** Explicit recovery input.  There is intentionally no default safety cutoff. */
@@ -290,6 +304,23 @@ public interface ContentBlobStore {
      */
     public fun releasePendingReceipts(receipts: List<BlobPublishReceipt>) {}
 
+    /**
+     * [releasePendingReceipts], and then removes the bodies of [receipts] that nothing references, at once: for an import that failed
+     * (ran out of memory, was refused at its commit), whose bodies are of no use to anyone and would otherwise wait for the age-gated
+     * orphan recovery. The guards are [deleteUnreferencedNow]'s: a body that is attached anywhere (a book imported earlier shares it),
+     * pinned by a reader, or held by another operation's receipt stays. Best effort and silent: what it cannot remove is the recovery's.
+     */
+    public fun discardPendingReceipts(receipts: List<BlobPublishReceipt>) {
+        releasePendingReceipts(receipts)
+        try {
+            deleteUnreferencedNow(receipts.map(BlobPublishReceipt::reference))
+        } catch (expected: ContentBlobStoreException) {
+            // The age-gated recovery collects what is left.
+        } catch (expected: IllegalStateException) {
+            // The same, for a store that is closing.
+        }
+    }
+
     public fun attached(
         owner: ContentManifestOwner,
         manifestId: String,
@@ -356,37 +387,35 @@ public interface ContentBlobStore {
 
     public fun openRead(reference: BlobRef): BlobReadLease?
 
-    public fun read(reference: BlobRef): ByteArray? {
+    /**
+     * A lease on [reference] that reads at any offset ([RandomAccessBlobReadLease]): the body is verified once, here, and
+     * not on each read, so a body of any size (an EPUB archive of gigabytes) can be read in parts. The default holds
+     * the body, which it can only for one of at most [MAX_IN_MEMORY_BLOB_READ_BYTES]; a store that keeps bodies in
+     * files gives a lease over the open, verified file. Null when the blob is missing.
+     */
+    public fun openRandomAccess(reference: BlobRef): RandomAccessBlobReadLease? =
+        readBounded(reference, MAX_IN_MEMORY_BLOB_READ_BYTES)?.let { ByteArrayRandomAccessLease(reference, it) }
+
+    /**
+     * The whole body of [reference], for a body small enough to hold: at most [MAX_IN_MEMORY_BLOB_READ_BYTES], which is what
+     * every store held before file-backed stores took larger blobs (docs/architecture/0011 stage S5). A larger body is
+     * [ContentBlobStoreException.ReadBoundExceeded], without being read. A caller that knows a tighter bound uses
+     * [readBounded]; one that may meet a larger body streams it with [openRead].
+     */
+    public fun read(reference: BlobRef): ByteArray? = readBounded(reference, MAX_IN_MEMORY_BLOB_READ_BYTES)
+
+    /**
+     * The whole body of [reference] when it is at most [maxBytes], read into one buffer of exactly its size (no chunk list
+     * and copy, so the peak is the body once). A larger body is [ContentBlobStoreException.ReadBoundExceeded], before anything
+     * is read, whatever limit the store itself has; null when the blob is missing.
+     */
+    public fun readBounded(reference: BlobRef, maxBytes: Long): ByteArray? {
+        require(maxBytes in 0..Int.MAX_VALUE.toLong()) { "A body held in memory is at most ${Int.MAX_VALUE} bytes" }
         reference.validate()
-        // Check the representable result bound before consulting the implementation's size
-        // policy.  A caller must never cause an implementation to allocate a ByteArray for a
-        // reference that cannot fit in one, even when a backend advertises a larger limit.
-        if (reference.byteSize > Int.MAX_VALUE.toLong()) {
-            throw ContentBlobStoreException.SizeLimitExceeded(reference.byteSize, Int.MAX_VALUE.toLong())
-        }
-        if (reference.byteSize > maximumBlobSizeBytes) {
-            throw ContentBlobStoreException.SizeLimitExceeded(reference.byteSize, maximumBlobSizeBytes)
-        }
+        requireReadableWithin(reference, maxBytes, maximumBlobSizeBytes)
         val reader = openRead(reference) ?: return null
         return try {
-            val chunks = ArrayList<ByteArray>()
-            var total = 0L
-            while (true) {
-                val chunk = reader.readChunk() ?: break
-                require(chunk.isNotEmpty()) { "Blob reader returned an empty chunk before EOF" }
-                total = checkedAdd(total, chunk.size.toLong())
-                if (total > maximumBlobSizeBytes) {
-                    throw ContentBlobStoreException.SizeLimitExceeded(total, maximumBlobSizeBytes)
-                }
-                if (total > Int.MAX_VALUE.toLong()) {
-                    throw ContentBlobStoreException.SizeLimitExceeded(total, Int.MAX_VALUE.toLong())
-                }
-                chunks += chunk.copyOf()
-            }
-            ByteArray(total.toInt()).also { output ->
-                var offset = 0
-                chunks.forEach { chunk -> chunk.copyInto(output, offset); offset += chunk.size }
-            }
+            reader.readExactly(reference)
         } finally {
             reader.close()
         }
@@ -397,9 +426,25 @@ public interface ContentBlobStore {
         reader.close()
         return true
     }
-    public fun verify(reference: BlobRef): Boolean = read(reference)?.let {
-        it.size.toLong() == reference.byteSize && Sha256.hex(it) == reference.plaintextDigest
-    } ?: false
+
+    /** Whether [reference]'s body is there and is what it declares; streamed, so a body of any size is checked in a bounded buffer. */
+    public fun verify(reference: BlobRef): Boolean {
+        reference.validate()
+        val reader = openRead(reference) ?: return false
+        return try {
+            val hash = Sha256.Incremental()
+            var total = 0L
+            while (true) {
+                val chunk = reader.readChunk() ?: break
+                require(chunk.isNotEmpty()) { "Blob reader returned an empty chunk before EOF" }
+                total = checkedAdd(total, chunk.size.toLong())
+                hash.update(chunk)
+            }
+            total == reference.byteSize && hash.finish().toLowerHex() == reference.plaintextDigest
+        } finally {
+            reader.close()
+        }
+    }
 
     /** Small-body helper; it still follows stage -> verify -> publish. */
     public fun put(bytes: ByteArray, mediaType: String = BlobRef.DEFAULT_MEDIA_TYPE): PublishedBlob {
@@ -561,6 +606,8 @@ internal interface ContentBlobDurability {
     }
     /** Returns a handle only after verifying this exact immutable incarnation's complete body. */
     fun openRead(blob: DurableContentBlob): DurableContentBlobReadHandle? = null
+    /** Like [openRead], for reading at any offset: the complete body is verified once, here, and the same open body is read. */
+    fun openRandomRead(blob: DurableContentBlob): DurableContentBlobRandomHandle? = null
     fun verifyPayload(blob: DurableContentBlob): Boolean = readPayload(blob)?.let { payload ->
         payload.size.toLong() == blob.reference.byteSize &&
             Sha256.hex(payload) == blob.reference.plaintextDigest
@@ -630,4 +677,44 @@ internal fun checkedAdd(first: Long, second: Long): Long {
     require(first >= 0 && second >= 0) { "Checked addition only accepts non-negative values" }
     if (second > Long.MAX_VALUE - first) throw ArithmeticException("Long overflow")
     return first + second
+}
+
+private fun ByteArray.toLowerHex(): String = joinToString("") { byte -> byte.toUByte().toString(16).padStart(2, '0') }
+
+/**
+ * The body of [reference] for a reader that holds at most [maxBytes] of one (docs/architecture/0011 stage S5): a larger reference is
+ * [ContentBlobStoreException.ReadBoundExceeded] before anything is opened. Within [MAX_IN_MEMORY_BLOB_READ_BYTES] the body is read
+ * with [ContentBlobStore.read] (what a store that decorates reads sees); a reader of larger bodies uses [ContentBlobStore.readBounded].
+ */
+public fun ContentBlobStore.readWithin(reference: BlobRef, maxBytes: Long): ByteArray? {
+    require(maxBytes >= 0) { "A bound cannot be negative" }
+    reference.validate()
+    if (reference.byteSize > maxBytes) throw ContentBlobStoreException.ReadBoundExceeded(reference.byteSize, maxBytes)
+    return if (maxBytes <= MAX_IN_MEMORY_BLOB_READ_BYTES) read(reference) else readBounded(reference, maxBytes)
+}
+
+/**
+ * Refuses a [reference] larger than a reader holds ([ContentBlobStoreException.ReadBoundExceeded], before anything is opened) or than
+ * the store takes ([ContentBlobStoreException.SizeLimitExceeded]).
+ */
+internal fun requireReadableWithin(reference: BlobRef, maxBytes: Long, storeMaximumBytes: Long) {
+    if (reference.byteSize > maxBytes) throw ContentBlobStoreException.ReadBoundExceeded(reference.byteSize, maxBytes)
+    if (reference.byteSize > storeMaximumBytes) throw ContentBlobStoreException.SizeLimitExceeded(reference.byteSize, storeMaximumBytes)
+}
+
+/** The whole body of [reference] from this lease, into one buffer of exactly its size; a body that is longer or shorter is [ContentBlobStoreException.SizeMismatch]. */
+internal fun BlobReadLease.readExactly(reference: BlobRef): ByteArray {
+    val output = ByteArray(reference.byteSize.toInt())
+    var offset = 0
+    while (true) {
+        val chunk = readChunk() ?: break
+        require(chunk.isNotEmpty()) { "Blob reader returned an empty chunk before EOF" }
+        if (chunk.size > output.size - offset) {
+            throw ContentBlobStoreException.SizeMismatch(reference.byteSize, offset.toLong() + chunk.size)
+        }
+        chunk.copyInto(output, offset)
+        offset += chunk.size
+    }
+    if (offset != output.size) throw ContentBlobStoreException.SizeMismatch(reference.byteSize, offset.toLong())
+    return output
 }

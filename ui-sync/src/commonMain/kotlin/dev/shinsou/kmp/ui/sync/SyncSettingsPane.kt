@@ -432,6 +432,8 @@ private fun SignedInSection(
     var syncBusy by remember { mutableStateOf(false) }
     var retryError by remember { mutableStateOf<String?>(null) }
     var features by remember { mutableStateOf<WireFeatures?>(null) }
+    // The notice is about one press: a cycle that starts or finishes afterwards (the deferred one tried again, a background one) ends it.
+    LaunchedEffect(state.syncing, state.lastSyncAt) { syncBusy = false }
 
     // The operator can turn sharing on or off at any time; ask again whenever this page opens.
     LaunchedEffect(state.serverUrl) { features = sync.refreshFeatures().getOrNull() }

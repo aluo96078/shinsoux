@@ -52,3 +52,9 @@ kotlin {
         }
     }
 }
+
+// docs/architecture/0010 stage R8: the scale tests run in a heap of their own size, e.g. SHINSOU_PERF_HEAP=256m
+// (a phone's heap) or 640m (the 400 MB archive of the baseline book and what an import adds to it); unset, the default.
+tasks.withType<Test>().configureEach {
+    providers.environmentVariable("SHINSOU_PERF_HEAP").orNull?.let { maxHeapSize = it }
+}

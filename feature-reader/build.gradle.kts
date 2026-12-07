@@ -47,3 +47,14 @@ kotlin {
         }
     }
 }
+
+// docs/architecture/0010 stage R8: the scale tests run in a heap of their own size, e.g. SHINSOU_PERF_HEAP=256m
+// (a phone's heap) or 520m (the 400 MB archive of the baseline book and what an import adds to it); unset, the default.
+tasks.withType<Test>().configureEach {
+    providers.environmentVariable("SHINSOU_PERF_HEAP").orNull?.let { maxHeapSize = it }
+    // docs/architecture/0012: the extreme-EPUB stress tests are chosen by the environment, so a change of it must run them again.
+    inputs.property("shinsouStressEnvironment", providers.environmentVariablesPrefixedBy("SHINSOU_STRESS_").map { it.toSortedMap().toString() }.orElse(""))
+    // The real-book batch test (RealBookBatchImportTest) is chosen by its environment too.
+    inputs.property("shinsouRealBooksEnvironment", providers.environmentVariablesPrefixedBy("SHINSOU_REAL_BOOKS_").map { it.toSortedMap().toString() }.orElse(""))
+    inputs.property("shinsouPerfExtreme", providers.environmentVariable("SHINSOU_PERF_EXTREME").orElse(""))
+}

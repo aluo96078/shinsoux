@@ -5,11 +5,13 @@ import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.concurrent.withLock
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.domain.model.Manga
+import dev.shinsou.kmp.content.acquisition.SyncedLocalSource
 import dev.shinsou.kmp.domain.model.Publication
 import dev.shinsou.kmp.domain.model.PublicationKey
 import dev.shinsou.kmp.domain.model.SourceKey
 import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.contract.AccountPackage
+import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.contract.AccountRepository
 import dev.shinsou.kmp.files.KeyValueStore
 import dev.shinsou.kmp.sync.v3.e2ee.DisclosureRequiredException
@@ -43,7 +45,8 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Clock
 
-private enum class CycleOutcome { Success, Transient, Permanent }
+/** [Deferred]: a replacement of the library is not on disk yet, so the cycle did nothing (section 9.22); neither a success nor a failure. */
+private enum class CycleOutcome { Success, Transient, Permanent, Deferred }
 
 /**
  * Sync v3 client: account and device management, dirty tracking, push, pull, realtime stream and
@@ -83,11 +86,25 @@ public class SyncV3Service internal constructor(
     transitionTimings: TransitionTimings = TransitionTimings(),
     /** A clock that keeps counting while the device sleeps (Android: `elapsedRealtime`; iOS: `CLOCK_MONOTONIC`); null: the default (the JVM's `nanoTime` on the desktop). */
     monotonicMillis: (() -> Long)? = null,
+    /**
+     * Whether this device's repository [String] may go to the account (the composition passes "pinned
+     * to a publisher"). https is required on top of whatever this says. Required, with no default: a
+     * default that admitted every https repository would let an unsigned one into the sync (section 9.35).
+     */
+    private val repositoriesSyncable: suspend (Set<String>) -> Set<String>,
+    /**
+     * The addresses a host name resolves to, from where this device is (the platform resolver the plugin network uses); a
+     * name that does not resolve is refused. The default resolves nothing, so no name may go up until the composition says how.
+     */
+    resolveRepositoryHost: suspend (host: String) -> List<String> = { emptyList() },
+    /** The identity of a repository under every spelling of its URL (its trust key); null when it has none. */
+    repositoryIdentityOf: (String) -> String? = ::defaultRepositoryIdentity,
 ) : SyncClient {
-    private val context = SyncV3Context(repository, store, identity, api, nowMillis).also {
+    private val context = SyncV3Context(repository, store, identity, api, nowMillis, repositoryIdentityOf = repositoryIdentityOf).also {
         it.credentialsUnprotected = { secrets.protection == SecretProtection.PlainFile }
         monotonicMillis?.let { clock -> it.monotonicMillis = clock }
     }
+    private val leaving = RepositoriesLeaving(repositoriesSyncable, RepositoryAddressGate(resolveRepositoryHost, nowMillis), context.gateMemory)
     private val publisher = SyncStatePublisher(context)
     override val state: StateFlow<SyncUiState> = publisher.state
 
@@ -104,7 +121,7 @@ public class SyncV3Service internal constructor(
     public val accountPackages: StateFlow<List<AccountPackage>> = publisher.accountPackages
 
     private val cycleMutex = Mutex()
-    private val clocks = SyncClockKeeper(store, nowMillis)
+    internal val clocks = SyncClockKeeper(store, nowMillis)
     private val timing = SyncCycleTiming()
     private val keyStore = E2eeKeyStore(secrets)
     private val tokens: SyncSessionTokens = SyncSessionTokens(
@@ -138,14 +155,19 @@ public class SyncV3Service internal constructor(
         publisher,
         SyncTriggerSettings(pushDebounceMillis, automaticIntervalMillis, timing) { runCycle(manual = false) },
     )
-    private val dirty = SyncDirtyTracker(context, clocks, triggers::signalDirty)
-    private val promoter = SyncPromoter(context) { dirty.installedPackages }
+    internal val dirty = SyncDirtyTracker(context, clocks, { dirtySignals++; triggers.signalDirty() }) { onMarksStored() }
+    internal val barrier = RemapBarrier(repository, store, dirty, scope) { runCycle(manual = false) }
+
+    private val promoter = SyncPromoter(context, { dirty.installedPackages }) { onBeforePromoteChunks() }
     private val journal = TransitionJournal(store, tokens, nowMillis)
     private val puller = SyncPuller(
         context, tokens, clocks,
-        SyncPullHooks(resolveCreatableSource, promoter::promoteAll, triggers::signalDirty, journal::finishOwn),
+        SyncPullHooks(
+            resolveCreatableSource, promoter::promoteAll, triggers::signalDirty, journal::finishOwn, promoter::pendingKeys,
+            SyncPullSeams({ onRemovalsWritten() }, { onEntitiesRemoved() }, { onProjectionPublished() }, { onBeforeProjectionPublish() }),
+        ),
     )
-    private val pusher = SyncPusher(context, tokens, puller, clocks)
+    private val pusher = SyncPusher(context, tokens, puller, clocks, leaving::mayLeave)
     private val social = SyncSocialClient(context, tokens)
     private val pendingAccepts = SyncPendingAccepts(context, tokens, clocks, puller)
 
@@ -195,6 +217,28 @@ public class SyncV3Service internal constructor(
     override val passkeys: SyncPasskeyServices =
         SyncPasskeyClient(passkeyAuthenticator, SyncPasskeyDeps(context, tokens, e2ee, scope, { deviceInfo().asPasskeyDevice() }, ::completeSignIn))
     @Volatile private var lastApplySources: String? = null
+
+    /** Runs after a resync has applied its download and before it removes what the account lost; a seam for tests, nothing otherwise. */
+    @Volatile internal var onRemovalsWritten: () -> Unit = {}
+
+    /** Runs when the marks of an edit are stored and its snapshot is not published yet; a seam for tests, nothing otherwise. */
+    /** Runs when a resync has deleted the local entities of a batch and not yet dropped their records; a seam for tests, nothing otherwise. */
+    @Volatile internal var onEntitiesRemoved: () -> Unit = {}
+
+    /** Runs after the promotion read its snapshot and before it reads marks; a seam for tests. */
+    @Volatile internal var onBeforePromoteChunks: () -> Unit = {}
+
+    /** How many times an edit asked for a cycle; a seam for tests. */
+    @Volatile internal var dirtySignals: Int = 0
+
+    /** Runs after a projection batch was worked out and before it is published; a seam for tests. */
+    @Volatile internal var onBeforeProjectionPublish: suspend () -> Unit = {}
+
+    /** Runs after a projection batch has been published and its bindings written; a seam for tests, nothing otherwise. */
+    @Volatile internal var onProjectionPublished: suspend () -> Unit = {}
+
+    @Volatile internal var onMarksStored: () -> Unit = {}
+
 
     // ---- startup ----------------------------------------------------------------------------
 
@@ -250,11 +294,22 @@ public class SyncV3Service internal constructor(
             .onFailure { Log.warn("Sync", it) { "Resuming the encryption change failed; it can be resumed or aborted from the encryption settings" } }
     }
 
+    /**
+     * True once the clock is installed, the library is seeded and the start's cleanup of an earlier process's journal worked
+     * (section 9.23); a step that fails leaves it false and the next cycle runs them all again, with the revision the file had.
+     */
+    @Volatile internal var sessionActive = false
+
     private suspend fun activateSession() {
+        sessionActive = false
         val deviceId = store.meta(META_SYNC_DEVICE_ID) ?: return
         clocks.install(deviceId)
-        dirty.ensureSeeded()
+        // The observer first (its cleanup of an earlier process's journal included): an edit made while the library is scanned is marked
+        // by it. A scan that an earlier process left half done is begun again from its first batch (it keeps no place), section 9.31.
+        dirty.migrateRepositories()
         dirty.installObserver()
+        dirty.ensureSeeded()
+        sessionActive = true
         if (store.meta(META_SIGNED_IN) != "1") return
         triggers.startDebounce()
         triggers.startStreamIfInForeground()
@@ -754,7 +809,7 @@ public class SyncV3Service internal constructor(
         val outcome = withTimeoutOrNull(BACKGROUND_SYNC_TIMEOUT_MILLIS) { runCycleOutcome(manual = true) }
         when (outcome) {
             CycleOutcome.Success -> SyncBackgroundResult.Completed
-            CycleOutcome.Transient, null -> SyncBackgroundResult.RetryLater // null: ran out of time
+            CycleOutcome.Transient, CycleOutcome.Deferred, null -> SyncBackgroundResult.RetryLater // null: ran out of time
             CycleOutcome.Permanent -> SyncBackgroundResult.Failed
         }
     }
@@ -776,7 +831,12 @@ public class SyncV3Service internal constructor(
             store.meta(META_SIGNED_IN) != "1" -> ManualSyncResult.Failed
             !lockForUser(owner) -> ManualSyncResult.InProgress
             else -> try {
-                if (lockedCycle(manual = true) == CycleOutcome.Success) ManualSyncResult.Synced else ManualSyncResult.Failed
+                // A deferred cycle did nothing and is not a failure either: the press reports what a cycle still running would, not "synced".
+                when (lockedCycle(manual = true)) {
+                    CycleOutcome.Success -> ManualSyncResult.Synced
+                    CycleOutcome.Deferred -> ManualSyncResult.InProgress
+                    else -> ManualSyncResult.Failed
+                }
             } finally {
                 cycleMutex.unlock(owner)
             }
@@ -804,6 +864,8 @@ public class SyncV3Service internal constructor(
      * installed): ask for an automatic cycle so titles waiting for a description get one.
      */
     override fun sourcesChanged() {
+        // A repository may have been pinned: the descriptors that wait for their repository are asked about again now, not after their backoff (section 9.28).
+        runCatching { store.makeOwedDue() }
         triggers.signalDirty()
     }
 
@@ -825,9 +887,31 @@ public class SyncV3Service internal constructor(
      * account has used", and removing here must not take it away from the other devices.
      */
     public fun packagesChanged(installed: List<AccountPackage>) {
+        // The latest list is kept first: every cycle compares it with the stored records again ([SyncDirtyTracker.ensureSeeded]).
         dirty.installedPackages = installed
-        if (store.meta(META_USER_ID) == null || !clocks.isInstalled()) return
-        dirty.markPackages()
+        try {
+            if (store.meta(META_USER_ID) == null || !clocks.isInstalled()) return
+            dirty.markPackages()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (logged: Throwable) {
+            // A write that failed must not end the caller's loop (the app's installed-sources collector): the next cycle marks what is
+            // missing, and one is asked for now (section 9.25).
+            Log.warn("Sync", logged) { "The installed packages could not be recorded; the next cycle tries again" }
+            runCatching { store.setMeta(META_ERROR, "recording the installed packages failed: ${logged.message}") }
+        }
+        triggers.signalDirty()
+    }
+
+    /**
+     * [forgetRepository] for every one of [urls], for every repository record the account holds (listed to the user or not,
+     * unfiltered) whose identity ([repositoryIdentityOf]) is [identity], and for the ones it will hold later: the wish is kept
+     * per identity until the repository is added again here, and every record of that identity that comes down is removed too.
+     * All in one transaction.
+     */
+    public suspend fun forgetRepositories(urls: Collection<String>, identity: String): Unit = offCaller {
+        if (store.meta(META_SIGNED_IN) != "1") return@offCaller
+        dirty.markRepositoriesForgotten(urls, identity)
         triggers.signalDirty()
     }
 
@@ -840,6 +924,23 @@ public class SyncV3Service internal constructor(
         if (store.meta(META_SIGNED_IN) != "1" || url.isBlank()) return@offCaller
         dirty.markRepositoryForgotten(url)
         triggers.signalDirty()
+    }
+
+    /**
+     * How the local texts the account's other devices hold were made, for the books this device has not imported yet ([SyncLocalSource]):
+     * importing the file under any name then makes the very publication they hold, and what sync parked for it is applied. Reads the
+     * sync tables, so not for the UI thread; empty when signed out.
+     */
+    public fun waitingLocalSources(): List<SyncedLocalSource> {
+        if (store.meta(META_SIGNED_IN) != "1") return emptyList()
+        return runCatching {
+            store.localLibraryWaitingForContent().mapNotNull { record ->
+                SyncLocalSource.parse(record.key, record.state.fields[SyncLocalSource.FIELD]?.value)
+            }
+        }.getOrElse {
+            Log.warn("Sync", it) { "Reading the books other devices hold failed" }
+            emptyList()
+        }
     }
 
     /** Re-evaluates server records that were waiting for a title, chapter or source (no network). */
@@ -874,6 +975,7 @@ public class SyncV3Service internal constructor(
 
     public fun close() {
         recheck.stop()
+        barrier.cancel()
         triggers.stopBackgroundWork()
     }
 
@@ -901,16 +1003,26 @@ public class SyncV3Service internal constructor(
         publisher.update { it.copy(syncing = true) }
         timing.lastCycleStartedAt = nowMillis()
         return try {
-            if (!clocks.isInstalledUnlocked()) activateSession() // a foreground sync can beat start()
-            // The cycle encrypts under the account state it read at its start; a 409 from another device's change restarts it once.
-            e2ee.withStateMismatchRestart(manual, ::cycleBody)
-            timing.consecutiveFailures = 0
-            timing.nextAutomaticAttemptAt = 0
-            store.setMeta(META_LAST_SYNC, nowMillis().toString())
-            store.setMeta(META_ERROR, null)
-            CycleOutcome.Success
+            if (!sessionActive || !clocks.isInstalledUnlocked()) activateSession() // a foreground sync can beat start()
+            if (barrier.stillWaiting()) {
+                barrier.defer()
+                CycleOutcome.Deferred
+            } else {
+                // The cycle encrypts under the account state it read at its start; a 409 from another device's change restarts it once.
+                e2ee.withStateMismatchRestart(manual, ::cycleBody)
+                barrier.proceeded()
+                timing.consecutiveFailures = 0
+                timing.nextAutomaticAttemptAt = 0
+                store.setMeta(META_LAST_SYNC, nowMillis().toString())
+                store.setMeta(META_ERROR, null)
+                CycleOutcome.Success
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: RemapPendingException) {
+            // A replacement came in while the cycle ran: what it had written stays as it is, and the cycle is tried again.
+            barrier.defer()
+            CycleOutcome.Deferred
         } catch (paused: E2eeSyncPausedException) {
             // Locked or set-up pending: nothing is sent or read, and nothing to retry soon.
             store.setMeta(META_ERROR, paused.state.pausedMessage())
@@ -939,12 +1051,21 @@ public class SyncV3Service internal constructor(
         store.setMeta(META_ERROR, message)
     }
 
+    /** Every pushable record: the other kinds first, then the repositories in a request of their own. */
+    private suspend fun pushEverything(): Int = pusher.pushAll() + pusher.pushRepositories(leaving::readGate)
+
+    private suspend fun requireSeeded() {
+        if (!dirty.ensureSeeded()) throw RemapPendingException()
+    }
+
+    @Suppress("CyclomaticComplexMethod", "ComplexCondition") // The order of a cycle; each step is one line and a rule of ADR-0015 or docs/architecture/0017.
     private suspend fun cycleBody(force: Boolean) {
         // Before anything reads or writes the sync tables: a projection that was interrupted is brought up to what its library reached on
         // disk, then a prune that was interrupted between its two phases is finished or rolled back (ADR-0015 §11.14.10).
         puller.recoverPrune()
         legacyKeys.refresh(repository.currentSnapshot.mangas.mapTo(HashSet()) { it.source }, resolveLegacySource)
-        dirty.ensureSeeded()
+        // A scan that a request for another one stopped ends the cycle here: nothing is promoted from a library that is being scanned again.
+        requireSeeded()
         // Read every cycle: installing a package later is what makes its titles describable.
         identity.sources = try {
             sourceInfo()
@@ -955,26 +1076,35 @@ public class SyncV3Service internal constructor(
             emptyMap()
         }
         val described = pusher.sourcesFingerprint(identity.sources)
+        // An unfinished removal of a resync is cleaned up before an edit is promoted (a new category may have taken a freed id).
+        puller.settlePruneJournal()
         promoter.promoteAll()
         // E2EE gate: a locked or set-up-pending account stops here, before anything leaves the device.
         // A catch-up the server refused (an old server's 410): the cycle goes on with what it can do, but it does not end as a success (ADR-0015 §11.18.4).
         // The flag of an earlier round is dropped first; what the reconciliation inside beforeSync meets belongs to this round (§11.19.5).
         e2ee.takeRefusedCatchUp()
+        // A device that synced before it had a repository mirror (an older version, or a mirror flag cleared) owes the download of the whole
+        // account a reconciliation is: it builds the mirror and prunes what the account lost meanwhile (docs/architecture/0017 I8).
+        if (!store.repositoryMirrorComplete() && context.cursor > 0L) e2ee.requestMirrorReconcile()
         e2ee.beforeSync(force)
         var refused = e2ee.takeRefusedCatchUp()
-        refused = pullJudgingGone() || refused
+        // A repository mirror that no download of the whole account built yet (the first sync of an account, or a reconciliation that was deferred
+        // or kept everything, docs/architecture/0017 I8) is built by a download from the start; it judges only the mirror, never the other kinds
+        // (those are the reconciliation's, ADR-0015 §11.14.3).
+        refused = (if (store.repositoryMirrorComplete()) pullJudgingGone() else pullForMirrorJudgingGone()) || refused
         // After the pull: the clock may only come down to what the server is known to hold, and a
         // push whose answer was lost is only known about once it has been pulled.
-        clocks.rebaseClockIfAhead {
-            val outcome = puller.pullAll(fromZero = true)
-            refused = refused || outcome == PullOutcome.Refused
-            outcome == PullOutcome.Complete
-        }
+        // The download of the whole account that establishes the floor is a reconciliation: it prunes as a resync does (docs/architecture/0017).
+        clocks.rebaseClockIfAhead { e2ee.reconcileForClockCorrection() }
         // After the pull: accepted shares waiting for their library record are written knowing what the account already holds.
         pendingAccepts.complete()
         val pushed = pushJudgingGone()
         // Checked after the pull: a title that arrived without its source reopens the question.
-        if (described != null && store.meta(META_DESCRIPTORS) != described && !context.e2ee.blinded) pusher.refreshDescriptors(described)
+        if (described != null && !context.e2ee.blinded &&
+            (store.meta(META_DESCRIPTORS) != described || store.owedEntries().values.any { it.nextAt <= nowMillis() })
+        ) {
+            pusher.refreshDescriptors(described)
+        }
         // A 410 after the push is judged like the first one (the push itself went through); it never fails the cycle that already pushed.
         if (pushed > 0) refused = pullJudgingGone() || refused
         // A package installed since the last attempt can make titles waiting for their source
@@ -985,13 +1115,24 @@ public class SyncV3Service internal constructor(
         if (refused || e2ee.takeRefusedCatchUp()) throw SyncApiException(0, "pull_refused", "The server refused the catch-up of the full pull; trying again later")
     }
 
-    /** The push; a 410 is judged first and the push goes again (the answer's own content decides what the account is now). */
+    /**
+     * The push of every pushable record: the other kinds first, then the repositories in a request of their own (docs/architecture/0017); a 410
+     * is judged first and the push goes again (the answer's own content decides what the account is now).
+     */
     private suspend fun pushJudgingGone(): Int = try {
-        pusher.pushAll()
+        pushEverything()
     } catch (error: SyncApiException) {
         if (!error.isResyncRequired) throw error
         resyncUnlessNewEpoch(error)
-        pusher.pushAll()
+        pushEverything()
+    }
+
+    /** [pullJudgingGone] for a download of the whole account that builds the repository mirror ([SyncPuller.pullForRepositoryMirror]). */
+    private suspend fun pullForMirrorJudgingGone(): Boolean = try {
+        puller.pullForRepositoryMirror() == PullOutcome.Refused
+    } catch (error: SyncApiException) {
+        if (error.isResyncRequired) resyncUnlessNewEpoch(error) else throw error
+        false
     }
 
     /** One ordinary pull; a 410 is judged ([resyncUnlessNewEpoch]), any other failure is the cycle's. True when the server refused the catch-up of a full pull. */
@@ -1043,7 +1184,23 @@ public class SyncV3Service internal constructor(
         internal const val META_SEEDED_KINDS = "seeded_kinds"
         internal const val SEEDED_KINDS_VERSION = "4"
         internal const val META_LOGIN_GENERATION = "login_generation"
+
+        /** `revision:session` of the newest whole replacement of the library the sync recorded; a promotion made from an older snapshot does not use up marks. */
+        internal const val META_REMAP_REV = "remap_rev"
+
+        /** The journal of what whole replacements (and the edits of the categories behind them) will do to the sync tables once their snapshot is on disk; see [RemapJournal]. */
+        internal const val META_PENDING_REMAP = "pending_remap"
+
+        /** Set once a download from the start built the account's copy of the repository records (docs/architecture/0017 I8). */
+        internal const val META_REPO_MIRROR_COMPLETE = "repo_mirror_complete"
+
+        /** The format of the repository intents on this device; see [RepositoryIntentMigration]. */
+        internal const val META_REPO_INTENT_VERSION = "repo_intent_version"
+        internal const val REPO_INTENT_VERSION = "1"
         internal const val META_DESCRIPTORS = "descriptors"
+
+        /** The fingerprint of a full description of the works that gave up some owed entries and is not done (section 9.29). */
+        internal const val META_DESCRIPTORS_SCAN = "descriptors_scan"
         internal const val DESCRIPTORS_VERSION = "3"
         internal const val DESCRIPTOR_CHUNK = 200
         internal const val META_SHARING = "sharing_enabled"
@@ -1070,7 +1227,13 @@ public class SyncV3Service internal constructor(
         internal const val PUSH_DEBOUNCE_MILLIS = 2_000L
         internal const val MIN_AUTOMATIC_INTERVAL_MILLIS = 5_000L
         internal const val MAX_PUSH_RECORDS = 500
+
+        /** How many downloads of the whole account in a row may be started over because a purge moved the floor between two pages. */
+        internal const val MAX_DOWNLOAD_ATTEMPTS = 3
         internal const val MAX_PUSH_CHARS = 800_000
+
+        /** What a request of repository records may hold, in UTF-8 bytes: under the 1 MiB the server accepts, with room for the rest of the body. */
+        internal const val MAX_PUSH_BYTES = 800_000
         internal const val PROMOTE_CHUNK = 500
         internal const val APPLY_CHUNK = 500
         internal const val APPLY_ATTEMPTS = 5
@@ -1102,6 +1265,7 @@ public class SyncV3Service internal constructor(
             publications: (PublicationKey) -> Publication?,
             resolveLegacySource: suspend (Long) -> SourceKey?,
             resolveCreatableSource: suspend (String, String) -> SourceKey?,
+            repositoriesSyncable: suspend (Set<String>) -> Set<String>,
             pushDebounceMillis: Long = PUSH_DEBOUNCE_MILLIS,
             sourceInfo: suspend () -> Map<Pair<String, String>, SyncSourceInfo> = { emptyMap() },
             secureStorage: SecureStorageCapability = SecureStorageCapability.Supported,
@@ -1111,6 +1275,8 @@ public class SyncV3Service internal constructor(
             refreshHttp: io.ktor.client.HttpClient? = null,
             /** A clock that counts the time the device sleeps (see the constructor); null uses the default. */
             monotonicMillis: (() -> Long)? = null,
+            resolveRepositoryHost: suspend (host: String) -> List<String> = { emptyList() },
+            repositoryIdentityOf: (String) -> String? = ::defaultRepositoryIdentity,
         ): SyncV3Service {
             val legacy = LegacySourceKeyCache()
             return SyncV3Service(
@@ -1130,6 +1296,9 @@ public class SyncV3Service internal constructor(
                 passkeyAuthenticator = passkeyAuthenticator,
                 installationIds = installationIds,
                 monotonicMillis = monotonicMillis,
+                repositoriesSyncable = repositoriesSyncable,
+                resolveRepositoryHost = resolveRepositoryHost,
+                repositoryIdentityOf = repositoryIdentityOf,
             )
         }
     }

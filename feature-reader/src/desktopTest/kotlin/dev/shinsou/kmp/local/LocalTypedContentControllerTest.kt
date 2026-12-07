@@ -19,6 +19,7 @@ import dev.shinsou.kmp.content.blob.ManifestAttachment
 import dev.shinsou.kmp.domain.model.RightsGrantRef
 import dev.shinsou.kmp.content.transaction.ContentSyncMode
 import dev.shinsou.kmp.content.transaction.LegacyOutboxDraft
+import dev.shinsou.kmp.data.SnapshotChange
 import dev.shinsou.kmp.data.SnapshotReplacementOrigin
 import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.domain.model.Category
@@ -236,7 +237,7 @@ class LocalTypedContentControllerTest {
 
     @Test
     fun aNovelWithMoreParagraphsThanAStoredManifestHoldsIsImportedAndRead() = runTest {
-        withTypedManager { manager, _ ->
+        withTypedManager { _, _, foundation ->
             // One block for each of these paragraphs would be a manifest too large to store.
             val source = buildString {
                 repeat(120) { chapter ->
@@ -244,9 +245,12 @@ class LocalTypedContentControllerTest {
                     repeat(500) { paragraph -> append("段落 ").append(chapter).append('-').append(paragraph).append("\r\n\r\n") }
                 }
             }.encodeToByteArray()
-            val imported = manager.importLocalDocuments(listOf(ImportedDocument("長篇.txt", source))).single()
+            // Imported as the one unit it is without a chapter split (the manager splits it by default).
+            val controller = LocalTypedContentController(foundation, null, { 12_345 })
+            val prepared = controller.prepare(ImportedDocument("長篇.txt", source))
+            assertTrue(prepared.commit())
 
-            val session = assertNotNull(manager.loadReaderChapter(imported.mangaId, imported.chapterId).typedSession)
+            val session = assertNotNull(controller.load(prepared.content.chapterUrl))
             val text = assertNotNull(session.canonicalText)
             val navigation = assertIs<dev.shinsou.kmp.domain.content.PlainTextNavigation>(session.content.navigation)
             assertTrue(navigation.itemCount in 20_000..36_000, "Got ${navigation.itemCount} blocks")
@@ -529,7 +533,7 @@ class LocalTypedContentControllerTest {
             val unit = acquisition.units.single()
             val manifest = assertNotNull(unit.latestManifest)
             val owner = ContentManifestOwner(publication.key, acquisition.id, unit.key)
-            repository.commitSnapshotMutationAtomically(repository.currentSnapshot, SnapshotReplacementOrigin.DIRECT) { _, _, journal ->
+            repository.commitSnapshotMutationAtomically(repository.currentSnapshot, SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, journal ->
                 journal()
                 foundation.transactions.commit(
                     ContentCommitBatch<LegacyOutboxDraft>(
@@ -632,6 +636,23 @@ class LocalTypedContentControllerTest {
                 AcquisitionAvailability.PARTIAL,
                 foundation.publications.all().single().acquisitions.single().availability,
             )
+        }
+    }
+
+    @Test
+    fun aTitleRestoredWithoutItsBodyIsToldToNeedItsFileAgainUntilTheFileIsImported() = runTest {
+        // docs/architecture/0011 stage S8: a backup that left the text out must not leave a title that looks normal and opens nothing.
+        withTypedManager { manager, repository, foundation ->
+            val document = ImportedDocument("story.txt", "Chapter 1\n\nText".encodeToByteArray())
+            val imported = manager.importLocalDocuments(listOf(document)).single()
+            assertFalse(manager.localBookNeedsReimport(imported.mangaId), "a book with its text needs nothing")
+
+            foundation.restoreWithoutBodies(repository, foundation.publications.all().single(), foundation.rightsGrants.all())
+            assertTrue(manager.localBookNeedsReimport(imported.mangaId), "the title is there, its text is not")
+
+            manager.importLocalDocuments(listOf(document))
+            assertFalse(manager.localBookNeedsReimport(imported.mangaId), "importing the original file gives the text back")
+            assertEquals("Chapter 1\n\nText", manager.loadReaderChapter(imported.mangaId, imported.chapterId).typedSession?.canonicalText)
         }
     }
 
@@ -1231,6 +1252,7 @@ class LocalTypedContentControllerTest {
         repository.commitSnapshotMutationAtomically(
             repository.currentSnapshot,
             SnapshotReplacementOrigin.DIRECT,
+            SnapshotChange.EDIT,
         ) { _, _, commitSyncJournal ->
             commitSyncJournal()
             transactions.commit(
@@ -1261,7 +1283,7 @@ class LocalTypedContentControllerTest {
         snapshot: AppSnapshot = repository.currentSnapshot,
     ) {
         // As the restore coordinator does: the publication graph and the snapshot in one step.
-        repository.commitSnapshotMutationAtomically(snapshot, SnapshotReplacementOrigin.DIRECT) { _, _, commitSyncJournal ->
+        repository.commitSnapshotMutationAtomically(snapshot, SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, commitSyncJournal ->
             commitSyncJournal()
             transactions.commit(
                 ContentCommitBatch<LegacyOutboxDraft>(

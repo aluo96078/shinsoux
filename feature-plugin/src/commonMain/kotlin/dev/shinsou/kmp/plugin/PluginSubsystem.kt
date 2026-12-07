@@ -42,6 +42,9 @@ import kotlinx.coroutines.launch
 import kotlin.time.Clock
 import dev.shinsou.kmp.plugin.browse.PluginBrowseAdapter
 import dev.shinsou.kmp.plugin.browse.RepositoryPluginCoordinator
+import dev.shinsou.kmp.plugin.browse.normalizeRepositoryUrlInput
+import dev.shinsou.kmp.plugin.browse.repositoriesMaySync
+import dev.shinsou.kmp.plugin.repository.ExtensionRepositoryException
 import dev.shinsou.kmp.plugin.browser.PluginBrowserSessionTransport
 import dev.shinsou.kmp.plugin.browser.createPlatformReviewedImageTransport
 import dev.shinsou.kmp.plugin.manager.PluginLifecycleObserver
@@ -61,6 +64,7 @@ import dev.shinsou.kmp.plugin.network.PluginRequestBuilder
 import dev.shinsou.kmp.plugin.network.PluginUserAgentProvider
 import dev.shinsou.kmp.plugin.network.createPlatformPinnedPluginHttpTransport
 import dev.shinsou.kmp.plugin.network.createPlatformPluginHostResolver
+import dev.shinsou.kmp.plugin.network.createPlatformSyncHostResolver
 import dev.shinsou.kmp.plugin.network.inspectPlatformPluginNetwork
 import dev.shinsou.kmp.plugin.repository.ExtensionRepositoryClient
 import dev.shinsou.kmp.plugin.repository.KeyValueExtensionRepositoryStore
@@ -141,6 +145,7 @@ public class PluginSubsystem private constructor(
         contentFoundation?.let { BiliMangaStandaloneLibraryMigration(repository, it) }
     private val pluginHttpClient = platform.httpClient.config { followRedirects = false }
     private val platformPluginHostResolver = createPlatformPluginHostResolver()
+    private val platformSyncHostResolver = createPlatformSyncHostResolver()
     private val platformPinnedPluginTransport = createPlatformPinnedPluginHttpTransport()
     private val pluginStorage = MigratingPluginStorage(
         delegate = KeyValuePluginStorage(keyValueStore),
@@ -160,7 +165,7 @@ public class PluginSubsystem private constructor(
         PublisherRevocationStore(keyValueStore, publisherTrustStore, repositorySecurityState)
 
     /** ADR-0002 D5: the user's own block list, device-local. */
-    private val pluginBlocklist: LocalPluginBlocklist = LocalPluginBlocklist(keyValueStore)
+    private val pluginBlocklist: LocalPluginBlocklist = LocalPluginBlocklist(keyValueStore, commitGuard = publisherTrustStore)
 
     /** ADR-0002 §8.1: device-local developer mode for loading unsigned packages from a dev server. */
     private val pluginDeveloperMode: PluginDeveloperModeStore = PluginDeveloperModeStore(keyValueStore)
@@ -358,6 +363,31 @@ public class PluginSubsystem private constructor(
     /** Network scope for the inline images of chapters [sourceKey] provided. */
     public suspend fun contentNetworkScope(sourceKey: SourceKey): ReaderRemoteImageFetcher? =
         pluginManager.contentNetworkScopeForSource(sourceKey)
+
+    /**
+     * Which of the repositories [baseUrls] the account may carry: https, pinned to a publisher (the user
+     * finished signing it), and written as the trust layer keys it (nothing is dropped from it on the way: a
+     * query, a fragment, an index file name or a trailing slash would be carried to the account as it stands).
+     * Local, developer-mode and unsigned repositories stay on this device. One call judges all of them by one
+     * snapshot of the pins, under the publisher store's own short lock, never the trust-commit lock.
+     */
+    public suspend fun syncableRepositories(baseUrls: Set<String>): Set<String> =
+        repositoriesMaySync(baseUrls, repositoryClient, publisherTrustStore)
+
+    /** The addresses [host] resolves to, for the sync's check of where a repository name points (the plugin network's own resolver). */
+    public suspend fun resolveHostForSync(host: String): List<String> = platformSyncHostResolver.resolve(host)
+
+    /** The identity of a repository under every spelling of its URL (the key trust files it under); null when it has none. */
+    public fun repositoryIdentityOf(url: String): String {
+        val base = normalizeRepositoryUrlInput(url)
+        return try {
+            repositoryClient.canonicalBaseUrl(base)
+        } catch (_: ExtensionRepositoryException.InvalidUrl) {
+            base
+        } catch (_: IllegalArgumentException) {
+            base // a malformed percent-encoding in the path
+        }
+    }
 
     /** The exact source a legacy numeric source id stands for, for sync. */
     public suspend fun exactSourceKeyForLegacyId(sourceId: Long): SourceKey? =

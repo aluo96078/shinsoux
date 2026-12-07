@@ -9,7 +9,7 @@ import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.APPLY_CHUNK
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.APPLY_ORDER
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_CURSOR
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_FULL_PULL
-import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_DESCRIPTORS
+import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_REPO_MIRROR_COMPLETE
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_USER_ID
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_SERVER_URL
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeGate
@@ -33,6 +33,18 @@ private const val HTTP_BAD_REQUEST = 400
 /** The `409` codes of the account's encryption state: the position of a full pull does not survive them. */
 private val STATE_CODES = setOf("e2ee_state_mismatch", "e2ee_setup_required", "e2ee_client_required")
 
+/** Moments of a prune and of a projection at which a test may act; every one does nothing in production. */
+internal class SyncPullSeams(
+    /** After a reconciliation's download is applied and before it starts removing what the account no longer holds. */
+    val beforeRemovalsAreChecked: () -> Unit = {},
+    /** When the removals of a prune are projected onto the library and flushed, and their records are not dropped yet. */
+    val afterEntitiesRemoved: () -> Unit = {},
+    /** After a projection batch is published, its bindings with it. */
+    val afterProjectionPublished: suspend () -> Unit = {},
+    /** After a projection batch was worked out and before it is published. */
+    val beforeProjectionPublish: suspend () -> Unit = {},
+)
+
 /** How [SyncPuller] reaches beyond the sync tables. */
 internal class SyncPullHooks(
     val resolveCreatableSource: suspend (packageId: String, sourceId: String) -> SourceKey?,
@@ -42,6 +54,10 @@ internal class SyncPullHooks(
     val signalDirty: () -> Unit,
     /** Ends the transition this device committed once its reconciliation is done (in the transaction that completes it, ADR-0015 §11.14.3). */
     val finishOwn: (ReconcileDue) -> Unit = {},
+    /** The records the marks of local edits are for, as seen from a snapshot; nothing is promoted or taken ([SyncPromoter.pendingKeys]). */
+    val pendingEdits: (AppSnapshot) -> Set<Pair<String, String>> = { emptySet() },
+    /** Moments of a prune and a projection a test can act at; nothing in production. */
+    val seams: SyncPullSeams = SyncPullSeams(),
 )
 
 /** Where a test makes the app "stop" in the middle of a prune ([SyncPuller.pruneFault]). */
@@ -92,6 +108,8 @@ internal class SyncPuller(
     private val promote = hooks.promote
     private val pruneLog = PruneLog(store, hooks.finishOwn)
     private val applyJournal = SyncApplyJournal(store, nowMillis)
+    private val pendingEdits = hooks.pendingEdits
+    private val seams = hooks.seams
     @Volatile private var lastApplyRevision = -1L
 
     /** Test hook: throws to play the app being stopped at an [ApplyPoint]. */
@@ -159,6 +177,8 @@ internal class SyncPuller(
         val legacy: Boolean = false,
         /** This scan has met a clock it could not read (§11.18.3): kept with the position, so a resumed pull knows. A v2 position has no such evidence and is dropped. */
         val unreadable: Boolean = false,
+        /** The tombstone floor the first snapshot page stated (docs/architecture/0017): a later page with a higher one means a purge in between. */
+        val floor: Long? = null,
     ) {
         companion object {
             fun parse(text: String?): FullPull? = text?.let { runCatching { SyncWireJson.decodeFromString(serializer(), it) }.getOrNull() }
@@ -168,6 +188,12 @@ internal class SyncPuller(
 
     private class PullRestart : Exception("The full pull starts over")
 
+    private fun FullPull.withFloor(floor: Long?): FullPull =
+        if (floor == null || phase != PHASE_SNAPSHOT) this else FullPull(phase, since, cursor, epoch, v, legacy, unreadable, floor)
+
+    /** The tombstone floor a page states is above the one the snapshot started with: something was purged in between. */
+    private fun floorRose(start: Long?, now: Long?): Boolean = start != null && now != null && now > start
+
     private class PullUnsafe : Exception("The server gave no range that is safe to judge absence in")
 
     private fun save(position: FullPull) {
@@ -175,6 +201,7 @@ internal class SyncPuller(
     }
 
     /** True when the whole pull was a snapshot with a checkpoint and its catch-up (a range safe to judge absence in). */
+    @Suppress("CyclomaticComplexMethod") // The snapshot and its catch-up, one loop each; each check is one of the restart rules of §11.16.3 and docs/architecture/0017.
     private suspend fun fullPages(url: String, gate: E2eeGate, seen: MutableSet<String>?, start: FullPull): PullOutcome {
         var position = start
         // Trust in the clock floor comes back only when the pull has finished (see [finishPull]) and nothing of the scan was unreadable; whether it was is part of
@@ -183,9 +210,13 @@ internal class SyncPuller(
         // A scan from nothing is a new scan: the keys it flags are told apart from those of an earlier one (they leave the set when it completes).
         if (position.phase == PHASE_SNAPSHOT && position.since == 0L) store.startScan()
         while (position.phase == PHASE_SNAPSHOT) {
-            val page = fetchPage(url, gate, position.since, position.cursor.takeIf { position.since > 0 }, position.legacy)
+            val page = fetchPage(url, gate, position.since, position.cursor.takeIf { position.since > 0 }, position.legacy, fullDownload = true)
+            // A purge between two pages of a snapshot the server pages without a pull cursor (the floor rose): what the first pages listed may be gone
+            // since, so the pull starts over (docs/architecture/0017). A snapshot read under a pull cursor is bounded by its start; its catch-up's 410 tells.
+            val floor = position.floor ?: page.floor
+            if (position.cursor == null && floorRose(floor, page.floor)) throw PullRestart()
             unreadable = ingest(page.records, page.nextSince, seen, gate, fullPull = true) || unreadable
-            position = nextPosition(page, position, gate.epoch, unreadable)
+            position = nextPosition(page, position, gate.epoch, unreadable).withFloor(floor)
             save(position)
         }
         var since = position.since
@@ -231,8 +262,9 @@ internal class SyncPuller(
      * promise a range, the same `410` ends the pull as unsafe instead); another epoch's `410` and the `409`s clear the position and go to the existing flows;
      * anything else keeps the position.
      */
-    private suspend fun fetchPage(url: String, gate: E2eeGate, since: Long, pull: String?, legacy: Boolean): WireChanges = try {
-        tokens.authed { api.changes(url, it, since, gate.epochState, pull) }
+    @Suppress("LongParameterList") // One page of a full pull: its position (since, pull cursor, legacy) and whether it is a full download.
+    private suspend fun fetchPage(url: String, gate: E2eeGate, since: Long, pull: String?, legacy: Boolean, fullDownload: Boolean = false): WireChanges = try {
+        tokens.authed { api.changes(url, it, since, gate.epochState, pull, fullDownload) }
     } catch (error: SyncApiException) {
         when {
             error.status == HTTP_BAD_REQUEST && pull != null -> throw PullRestart()
@@ -296,7 +328,7 @@ internal class SyncPuller(
         val remoteClocks = ArrayList<String>()
         // The clocks the server states in the clear, for every record it sent, also one that cannot be opened or named (§11.17.2): they bound the floor.
         wireRecords.forEach { collectStatedClocks(it, remoteClocks) }
-        var undescribed = false
+        val undescribed = HashSet<String>()
         store.transaction {
             if (unreadable.isNotEmpty()) store.markAcknowledgedFloorUntrusted()
             store.updateUnverified(flagged, inbound.records.map { it.kind to it.key })
@@ -306,11 +338,16 @@ internal class SyncPuller(
                     .onFailure { Log.warn("Sync", it) { "A remote sync record could not be read; skipping it" } }
                     .getOrNull() ?: continue
                 val merged = keepUnreadable(LwwMerge.applyRemote(previous?.state, remote), previous, inbound.corruptNames[wr.kind to wr.key])
-                if (saveMerged(wr, previous, merged, inbound)) undescribed = true
+                saveMerged(wr, previous, merged, inbound)?.let(undescribed::add)
+                if (wr.kind == SyncKinds.REPOSITORY) {
+                    RepositoryIntents.noteAccountRecord(store, wr.key, remote)
+                    extendForgetScope(wr.key, merged)
+                }
             }
             store.addToMetaCounter(E2eeRuntime.META_CORRUPT_FIELDS, inbound.corruptFields)
             store.addToMetaCounter(E2eeRuntime.META_SKIPPED_RECORDS, inbound.skippedRecords)
-            if (undescribed) store.setMeta(META_DESCRIPTORS, null)
+            // A title another device described with less than this one knows is owed its descriptor (docs/architecture/0017 section 9.28).
+            store.addOwedDescriptors(undescribed, nowMillis())
             // A full pull's position is written by the pull itself (with the server's pull cursor); only an ordinary pull moves the cursor page by page.
             if (!fullPull) cursorAfter?.let { store.setMeta(META_CURSOR, it.toString()) }
             // With the cursor: a cursor that moved past records whose clocks are not in the
@@ -350,11 +387,14 @@ internal class SyncPuller(
         return (work.sourceName == null && known.sourceName != null) || (work.repositoryUrl == null && known.repositoryUrl != null)
     }
 
-    /** Stores one merged record (inside the ingest transaction). True when another device described this title with less than this one knows (the descriptors are sent again). */
-    private fun saveMerged(wr: WireRecord, previous: StoredRecord?, merged: LwwMerge.LocalState, inbound: dev.shinsou.kmp.sync.v3.e2ee.InboundRecords): Boolean {
+    /**
+     * Stores one merged record (inside the ingest transaction). The hash of its work when another device described this title with less than this one
+     * knows (its descriptor is owed), else null.
+     */
+    private fun saveMerged(wr: WireRecord, previous: StoredRecord?, merged: LwwMerge.LocalState, inbound: dev.shinsou.kmp.sync.v3.e2ee.InboundRecords): String? {
         val needsProjection = previous == null || previous.unapplied || projectionDiffers(previous.state, merged)
         // Another device synced this title without knowing its source or repository, and this one knows.
-        val undescribed = knowsMoreThan(wr.work)
+        val undescribed = wr.work?.takeIf { knowsMoreThan(it) }?.hash
         store.saveRecord(
             StoredRecord(
                 kind = wr.kind,
@@ -376,6 +416,53 @@ internal class SyncPuller(
         store.releaseLocalOnly(wr.kind, wr.key)
         store.releaseUnconfirmed(wr.kind, wr.key)
         return undescribed
+    }
+
+    /**
+     * A repository the user removed from the account is removed under every spelling of it, also one the mirror only learns of
+     * now (the account held it as "…/index.json" and this device had not downloaded that yet): a live record whose identity is in
+     * a forget scope, and that is not newer than the user's wish, gets the removal wished for it too (docs/architecture/0017).
+     */
+    private fun extendForgetScope(key: String, state: LwwMerge.LocalState) {
+        val scopes = if (state.isLive) store.forgetScopes() else emptyMap()
+        val scope = context.repositoryIdentityOf(key)?.let(scopes::get)
+        val registered = state.deleted?.clock
+        val newerAdd = registered != null && scope != null && LwwMerge.compare(registered, scope) >= 0
+        val intent = store.repoIntent(key)
+        val wanted = intent == null || intent.want == RepoWant.None || (scope != null && LwwMerge.compare(intent.wantClock, scope) < 0)
+        if (scope != null && !newerAdd && wanted) store.saveRepoIntent(RepositoryIntents.forgotten(intent, key, scope))
+    }
+
+    /**
+     * A download of the whole account for the repository mirror alone (docs/architecture/0017 I8: a first download, or a mirror an older
+     * version left that may not be the account's copy). Nothing but the repository mirror is judged by it: the other kinds are pruned only
+     * by a reconciliation (ADR-0015 §11.14.3). Returns how the pull ended.
+     */
+    suspend fun pullForRepositoryMirror(): PullOutcome {
+        val seen = HashSet<String>()
+        val outcome = pullAll(fromZero = true, seen = seen, resume = false)
+        if (outcome == PullOutcome.Complete) completeRepositoryMirror(seen)
+        return outcome
+    }
+
+    /**
+     * The whole account was listed ([seen], a complete range): the repository records of the mirror it did not list are gone from it. A
+     * record the account no longer holds (removed by another device, its tombstone purged before this one ever saw it) counts as removed:
+     * the intent's floor rises to the newest clock the mirror showed, so only a re-add made after that goes up again. A blinded account that
+     * holds live records this device cannot identify proves nothing absent: the mirror is left as it is (and stays incomplete).
+     */
+    private fun completeRepositoryMirror(seen: Set<String>) {
+        if (UNIDENTIFIED_LIVE in seen) return
+        store.transaction {
+            val gone = store.recordKeys(SyncKinds.REPOSITORY).filterNot { seenKey(SyncKinds.REPOSITORY, it) in seen || heldByServerBlinded(SyncKinds.REPOSITORY, it, seen) }
+            for (key in gone) {
+                val record = store.loadRecord(SyncKinds.REPOSITORY, key)
+                store.deleteRecord(SyncKinds.REPOSITORY, key)
+                // An intent left with nothing is dropped by the save.
+                store.repoIntent(key)?.let { store.saveRepoIntent(record?.let { r -> RepositoryIntents.lostFromAccount(it, r.state) } ?: it) }
+            }
+            store.setMeta(META_REPO_MIRROR_COMPLETE, "1")
+        }
     }
 
     /** Adds the clocks [wr] states without decryption (field clocks, the removal register, the removal floor); false when one of them cannot be read. */
@@ -446,6 +533,9 @@ internal class SyncPuller(
         recoverPrune()
         // Edits observed but not yet turned into records count as unpushed: they are promoted first and checked again per record.
         promote()
+        seams.beforeRemovalsAreChecked()
+        // The repository records are only a mirror of the account (never applied as removals): the listing completes the mirror instead.
+        completeRepositoryMirror(seen)
         // A key whose server version could not be verified is never a candidate (§11.20).
         val protectedKeys = protect + store.clockUnverifiedKeys()
         val enabled = context.enabledKinds()
@@ -462,11 +552,15 @@ internal class SyncPuller(
             runId = Uuid.random().toString(), serverUrl = context.baseUrl, userId = store.meta(META_USER_ID).orEmpty(),
             epoch = context.e2ee.serverEpoch, change = finish?.reason?.name.orEmpty(), startedAt = nowMillis(), reconcile = finish,
         )
+        // A replacement of the library that waits for its remap (docs/architecture/0017) changes what the candidates were judged on: nothing is
+        // decided from that snapshot, and no run is journaled; the obligation stays for the next cycle.
+        requireNoRemapWaiting()
         pruneLog.begin(run, marks, drops)
         pruneFault?.invoke(PrunePoint.AfterMark)
         projectedChunks = 0
         applyUnappliedInternal(force = true)
         pruneFault?.invoke(PrunePoint.AfterProjection)
+        seams.afterEntitiesRemoved()
         return pruneLog.finish(run.runId)
     }
 
@@ -474,16 +568,29 @@ internal class SyncPuller(
      * What the server no longer has and this device may drop: records not [seen] and not [protect]ed, without an edit made since the last sync (those
      * are pushed again). A category a title was just put into on this device is not removed under that association: it goes out again with it.
      */
-    private fun pruneCandidates(seen: Set<String>, protect: Set<Pair<String, String>>, newCategoryLinks: Set<String>): List<StoredRecord> =
-        APPLY_ORDER.flatMap { kind ->
+    private fun pruneCandidates(seen: Set<String>, protect: Set<Pair<String, String>>, newCategoryLinks: Set<String>): List<StoredRecord> {
+        // Marks of edits that could not be promoted into records yet (docs/architecture/0017): their records are kept too.
+        val pending = pendingEdits(repository.currentSnapshot)
+        return APPLY_ORDER.filter { it != SyncKinds.REPOSITORY }.flatMap { kind ->
             store.recordKeys(kind)
                 .filterNot { seenKey(kind, it) in seen || (kind to it) in protect || heldByServerBlinded(kind, it, seen) }
-                .mapNotNull { key -> store.loadRecord(kind, key)?.takeUnless { it.state.hasDirty() } }
+                .mapNotNull { key -> store.loadRecord(kind, key)?.let { keptForEdits(it, pending) } }
         }.filter { record ->
             val keepForNewLink = record.kind == SyncKinds.CATEGORY && record.key in newCategoryLinks
             if (keepForNewLink) store.markRecordDirty(record.kind, record.key)
             !keepForNewLink
         }
+    }
+
+    /**
+     * [record] when it stands to be removed; null when it holds an edit not sent yet (a dirty field, or a mark in `sync3_dirty` for it): such a
+     * record is kept and made ready to go up again whole ([unheld], docs/architecture/0017), as the account no longer holds the rest of it.
+     */
+    private fun keptForEdits(record: StoredRecord, pending: Set<Pair<String, String>>): StoredRecord? {
+        if (!record.state.hasDirty() && (record.kind to record.key) !in pending) return record
+        if (record.seq != 0L) store.saveRecord(unheld(record))
+        return null
+    }
 
     /**
      * Categories (record keys) that a library record carries in a field edited here and not pushed yet: a title was moved into the category
@@ -634,6 +741,9 @@ internal class SyncPuller(
         repository.flushPersistence()
         applyFault?.invoke(ApplyPoint.AfterFlush(upTo))
         store.transaction {
+            // A whole replacement recorded since the chunks were published: their bindings may name ids it gave to other categories. Nothing is
+            // committed; the intents stay for the recovery to judge against the library on disk (docs/architecture/0017 section 9.22).
+            requireNoRemapWaiting()
             applyJournal.commit(pass.uncommitted)
             pass.uncommitted.forEach { applyJournal.delete(it.passId, it.chunk) }
         }
@@ -648,6 +758,7 @@ internal class SyncPuller(
         val creatable = if (chunk.first().kind == SyncKinds.LIBRARY) creatableFor(chunk, baseIndex) else emptyMap()
         val n = pass.chunks + 1
         repeat(APPLY_ATTEMPTS) {
+            requireNoRemapWaiting()
             val snapshot = repository.currentSnapshot
             identity.resetCache()
             val index = HashMap(baseIndex)
@@ -667,7 +778,8 @@ internal class SyncPuller(
                     progressIsLive = { key -> store.loadRecord(SyncKinds.PROGRESS, key)?.state?.isLive == true },
                     categoryHasNewLinks = { key -> key in newLinks },
                 ),
-            )
+                repositoryClock = { url, field -> store.repoIntent(url)?.let { RepositoryIntents.clockOf(it, field) } },
+            ).also { ctx -> ctx.noAdoptCategories = store.noAdoptCategories() }
             val result = SyncApplier(snapshot, context, index).apply(chunk)
             val intent = ApplyIntent(
                 passId = pass.passId,
@@ -675,7 +787,7 @@ internal class SyncPuller(
                 outcomes = chunk.map { record ->
                     IntentOutcome(record.kind, record.key, (result.outcomes[record.kind to record.key] as? ApplyOutcome.Pending)?.reason)
                 },
-                bindings = IntentBindings(result.newBindings, result.removedBindings.toList()),
+                bindings = IntentBindings(result.newBindings, result.removedBindings.toList(), addedWritten = true),
                 works = chunk.mapNotNull { record ->
                     if (record.kind == SyncKinds.LIBRARY && result.outcomes[record.kind to record.key] == ApplyOutcome.Applied) {
                         index[record.key]?.let { IntentWork(it, record.key) }
@@ -684,14 +796,29 @@ internal class SyncPuller(
                     }
                 },
             )
-            if (result.changed) {
+            // A batch that only binds (a category adopted by name, the snapshot as it was) goes through the same revision check: a binding
+            // written for an id that a whole replacement has given to another category since would be that category's (docs/architecture/0017).
+            val bindsOnly = result.newBindings.isNotEmpty() || result.removedBindings.any { uuid -> uuid in context.categoryBindings }
+            seams.beforeProjectionPublish()
+            if (result.changed || bindsOnly) {
                 // Written before the library can reach the disk: a library that has this chunk always has its intent.
                 store.transaction { applyJournal.put(intent) }
                 applyFault?.invoke(ApplyPoint.AfterIntent(n))
-                val published = repository.replaceSnapshotFromSyncIfRevision(snapshot.revision, result.snapshot.withSyncApplyMarker(pass.passId, n))
+                // Published in the repository's critical section only while no whole replacement waits for its snapshot (section 9.22 of 0017).
+                // The bindings of the categories this chunk created are written with the snapshot, in the repository's critical section: a whole
+                // replacement that comes in between sees them (or the chunk is refused and made again), so a category it removes or gives another
+                // name is judged by its uuid (docs/architecture/0017). The rest of the chunk is committed from its intent as before (ADR-0015); a
+                // binding left by a chunk that never reached the disk names an id the file does not have, and goes as a dangling one.
+                val published = repository.replaceSnapshotFromSyncIfRevision(snapshot.revision, result.snapshot.withSyncApplyMarker(pass.passId, n)) {
+                    store.transaction {
+                        requireNoRemapWaiting()
+                        result.newBindings.forEach { (uuid, localId) -> store.bindCategory(localId, uuid) }
+                    }
+                }
                 if (published == null) return@repeat // a local edit won the race: recompute against the newer snapshot
                 applyFault?.invoke(ApplyPoint.AfterPublish(n))
             }
+            seams.afterProjectionPublished()
             pass.chunks = n
             pass.uncommitted += intent
             pass.added.putAll(result.newBindings)
@@ -703,6 +830,37 @@ internal class SyncPuller(
         }
         store.transaction { applyJournal.delete(pass.passId, n) }
         return false
+    }
+
+    /**
+     * Nothing is projected while a whole replacement waits for its snapshot, or while the library is to be scanned again (docs/architecture/0017
+     * sections 9.22 and 9.27): the cycle ends deferred ([RemapPendingException]), and the next one scans first.
+     */
+    private fun requireNoRemapWaiting() {
+        if (store.meta(SyncV3Service.META_PENDING_REMAP) != null || store.meta(SyncV3Service.META_INITIAL_DONE) != "1") throw RemapPendingException()
+    }
+
+    /**
+     * The start of a cycle, before any local edit is promoted: what a resync of a build of docs/architecture/0017 wrote in its journal
+     * (`sync3_prune_pending`) and did not finish. Category ids are never given out twice, so an id that has no category any more can only be the one
+     * that was removed: with the snapshot flushed, its record and binding go. Everything else only loses its row. Nothing is written back and no
+     * tombstone is made; it can be run again. (This build prunes through [prune], whose own journal is `sync3_prune`.)
+     */
+    suspend fun settlePruneJournal() {
+        val rows = store.prunePendings()
+        if (rows.isEmpty()) return
+        repository.flushPersistence()
+        val categories = repository.currentSnapshot.categories.mapTo(HashSet()) { it.id }
+        store.transaction {
+            for (row in rows) {
+                val localId = row.localId
+                if (row.kind == SyncKinds.CATEGORY && localId != null && localId !in categories) {
+                    store.deleteRecord(row.kind, row.key)
+                    if (store.categoryLocalId(row.key) == localId) store.unbindCategory(localId)
+                }
+                store.deletePrunePending(row.kind, row.key)
+            }
+        }
     }
 
     private suspend fun creatableFor(chunk: List<StoredRecord>, index: Map<String, Long>): Map<String, SourceKey> {
@@ -722,4 +880,23 @@ internal class SyncPuller(
         runCatchingCancellable { resolveCreatableSource(work.packageId, work.sourceId) }
             .onFailure { Log.warn("Sync", it) { "Resolving an installed source for a synced work failed" } }
             .getOrNull()
+
+    internal companion object {
+        /**
+         * [record], which has edits to send, once the account no longer holds it: without its sequence, and,
+         * when live, with every field and its live mark to send again at the clocks they have. Otherwise only
+         * the edited fields would go up and the account would hold a record without the rest of them.
+         */
+        fun unheld(record: StoredRecord): StoredRecord {
+            val state = record.state
+            if (!state.isLive) return record.copy(seq = 0L)
+            return record.copy(
+                seq = 0L,
+                state = state.copy(
+                    fields = state.fields.mapValues { (_, field) -> field.copy(dirty = true) },
+                    deleted = state.deleted?.copy(dirty = true),
+                ),
+            )
+        }
+    }
 }

@@ -18,6 +18,7 @@ import dev.shinsou.kmp.contract.ContentCallbacks
 import dev.shinsou.kmp.contract.DEFAULT_IMPORTED_DOCUMENT_LIMITS
 import dev.shinsou.kmp.contract.ImportedDocument
 import dev.shinsou.kmp.contract.ImportedDocumentLimits
+import dev.shinsou.kmp.contract.PickedDocument
 import dev.shinsou.kmp.ui.reader.ContentFeatures
 import dev.shinsou.kmp.ui.reader.ReaderVolumeKeyEvent
 import dev.shinsou.kmp.ui.settings.BinaryDocumentExportSource
@@ -75,6 +76,16 @@ public interface DocumentHost {
         acceptedExtensions: Set<String>,
         limits: ImportedDocumentLimits = DEFAULT_IMPORTED_DOCUMENT_LIMITS,
     ): List<ImportedDocument> = emptyList()
+
+    /**
+     * [pickLocalFiles], file by file: a file that cannot be read (over its size limit, gone, unreadable) is a [PickedDocument.Rejected] with its
+     * reason instead of an exception that takes the files that could be read with it. The import tells the user about the rejected ones with the
+     * rest of its summary. A host that reads files overrides this; one that does not gives what [pickLocalFiles] gives.
+     */
+    public suspend fun pickLocalFileResults(
+        acceptedExtensions: Set<String>,
+        limits: ImportedDocumentLimits = DEFAULT_IMPORTED_DOCUMENT_LIMITS,
+    ): List<PickedDocument> = pickLocalFiles(acceptedExtensions, limits).map(PickedDocument::Read)
 }
 
 /** URLs and events the platform application received. Part of [ShinsouAppServices] (R4-2, docs/architecture/0006). */
@@ -202,8 +213,27 @@ public interface ExternalNavigationHost {
     }
 }
 
+/**
+ * What the platform does for a long local work (an import of a large book, docs/architecture/0011 section 3.8): the screen tells the user
+ * what to expect from it.
+ */
+public enum class LongWorkHosting {
+    /** Nothing special: the work runs while the app runs (desktop). */
+    PLAIN,
+
+    /** It goes on when the user leaves the app, and a notification shows its progress (an Android foreground service). */
+    CONTINUES_IN_BACKGROUND,
+
+    /** It needs the app in the foreground; an interrupted one is continued by importing the same file again (iOS). */
+    NEEDS_FOREGROUND,
+}
+
 /** Notifications and background-work restrictions. Part of [ShinsouAppServices] (R4-2, docs/architecture/0006). */
 public interface BackgroundWorkHost {
+    /** What the platform does for a long local work; the screen says so while one runs. */
+    public val longWorkHosting: LongWorkHosting
+        get() = LongWorkHosting.PLAIN
+
     public fun requestNotificationPermission(): Unit = Unit
 
     /** True when a platform setting the user can change (Android battery optimization) may stop background downloads. */
@@ -238,6 +268,10 @@ public interface ShinsouAppServices :
 
     /** Null only in previews/tests or a host that has not supplied the shared SQLite foundation. */
     public val contentFeatures: ContentFeatures?
+        get() = null
+
+    /** The background upkeep of the local library (converting TXT titles to chapters); null where the host has none. */
+    public val localLibraryMaintenance: dev.shinsou.kmp.contract.LocalLibraryMaintenance?
         get() = null
 
     /** Checks GitHub for a newer version of the app; null where the host offers no checks. */

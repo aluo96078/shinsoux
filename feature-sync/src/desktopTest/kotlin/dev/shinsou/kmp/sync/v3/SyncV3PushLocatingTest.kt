@@ -115,7 +115,7 @@ class SyncV3PushLocatingTest {
         val second = a.repository.currentSnapshot.mangas.last { it.favorite }.id
         a.repository.setMangaCategories(first, listOf(category.id))
         assertTrue(a.sync())
-        server.purgeRecord("alice", SyncKinds.CATEGORY, checkNotNull(a.store.categoryUuid(category.id)))
+        server.loseRecord("alice", SyncKinds.CATEGORY, checkNotNull(a.store.categoryUuid(category.id)))
         return Triple(a, category.id, second)
     }
 

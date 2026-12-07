@@ -141,7 +141,7 @@ class SyncV3SnapshotDurabilityTest {
             assertEquals(3, a.libraryHashes().size)
             // The server forgot one title (a purged tombstone); an obligation of the same epoch is owed, so this device prunes what it lost.
             val forgotten = libraryKeys(server).first()
-            server.purgeRecord("alice", SyncKinds.LIBRARY, forgotten)
+            server.loseRecord("alice", SyncKinds.LIBRARY, forgotten)
             a.oweReconciliation(ReconcileReason.None)
             if (point == "AfterPublish(not written)") persistence.snapshotFile.hold = CountDownLatch(1)
             a.stopAt(point)
@@ -336,7 +336,7 @@ class SyncV3SnapshotDurabilityTest {
             a.signIn(register = true)
             repeat(3) { a.favorite(it) }
             assertTrue(a.sync())
-            server.purgeRecord("alice", SyncKinds.LIBRARY, libraryKeys(server).first())
+            server.loseRecord("alice", SyncKinds.LIBRARY, libraryKeys(server).first())
             a.stopAt("AfterPublish(written)")
             currentPersistence = persistence
             a.service.pullerForTest.pruneFault = null

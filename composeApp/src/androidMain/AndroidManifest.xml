@@ -36,6 +36,12 @@
             android:name="dev.shinsou.kmp.AndroidDownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- A long local import or book maintenance (docs/architecture/0011 section 3.8): keeps it running while the user is away,
+             with a notification that shows its progress and cancels it. dataSync, as above; Android 15 ends it with onTimeout. -->
+        <service
+            android:name="dev.shinsou.kmp.AndroidLocalWorkService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <!-- Android 14+: user-initiated data transfer job for background downloads. Older versions
              never schedule it, so the class is never loaded there. -->
         <service

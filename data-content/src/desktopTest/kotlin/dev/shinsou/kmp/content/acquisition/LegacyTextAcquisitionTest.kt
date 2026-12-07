@@ -204,6 +204,41 @@ class LegacyTextAcquisitionTest {
         }
     }
 
+    @Test
+    fun aNovelSizedGb18030FileWithAnAsciiDeclarationLineIsDecodedConfidentlyWithItsHeadings() {
+        val sentence = "他抬起头，望着远处的山峦，心中暗暗想着接下来该如何是好。"
+        val novel = buildString {
+            append("声明：本书由网友上传(txt8080.com)，仅供试读。\r\n")
+            for (chapter in 1..120) {
+                append("第${chapter}章 山中岁月$chapter\r\n\r\n")
+                repeat(12) { append("    ").append(sentence).append("\r\n") }
+            }
+        }
+        val bytes = novel.toByteArray(charset("GB18030"))
+        val outcome = assertIs<TextDecodingOutcome.Legacy>(decodeTextSource(bytes))
+
+        assertTrue(outcome.confident, "a novel's right reading has a clear lead")
+        assertEquals(SourceTextEncoding.GB18030, outcome.decoded.sourceEncoding)
+        assertEquals(novel.replace("\r\n", "\n"), outcome.decoded.text)
+        assertEquals(
+            SourceTextEncoding.GB18030,
+            decodeTextSourceOfferingEveryReading(bytes).decoded.sourceEncoding,
+        )
+        assertEquals(120, detectTextOutline(outcome.decoded.text).entries.count { it.source == TextOutlineEntrySource.HEADING })
+    }
+
+    @Test
+    fun gb18030BytesAlreadyMisreadAsCyrillicAndSavedAsUtf8StayTheirMisreading() {
+        // A file that was decoded as KOI8 and saved as UTF-8 holds no GB18030 bytes any more: it
+        // has one valid reading, which is the (wrong) text it holds, and no reading offers a fix.
+        val misread = String("声明：本书由网友上传(txt8080.com)".toByteArray(charset("GB18030")), charset("KOI8-U"))
+        val outcome = decodeTextSource(misread.encodeToByteArray())
+
+        assertEquals(SourceTextEncoding.UTF_8, outcome.decoded.sourceEncoding)
+        assertEquals(misread, outcome.decoded.text)
+        assertFalse(outcome is TextDecodingOutcome.Legacy && outcome.candidates.size > 1)
+    }
+
     private fun target(): LocalAcquisitionTarget = LocalAcquisitionTarget(
         publicationKey = PublicationKey("11111111-1111-4111-8111-111111111111"),
         publicationTitle = "Book",

@@ -296,7 +296,7 @@ internal fun rememberNovelTranslation(
             from = settings.from,
             to = settings.to,
             // Illustration markers are not prose.
-            keep = { line -> parseNovelReaderSegments(line).any { it is NovelReaderSegment.Image } },
+            keep = ::novelLineIsNotTranslated,
             // A rights check that fails means "not exportable", the safe answer.
             exportable = runCatchingCancellable { exportable() }.getOrDefault(false),
             labels = latestLabels,

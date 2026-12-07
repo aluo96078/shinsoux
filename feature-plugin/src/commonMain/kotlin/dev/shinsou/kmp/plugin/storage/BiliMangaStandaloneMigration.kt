@@ -3,6 +3,7 @@ package dev.shinsou.kmp.plugin.storage
 import dev.shinsou.kmp.content.ContentFoundationRuntime
 import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.data.ShinsouRepository
+import dev.shinsou.kmp.data.SnapshotChange
 import dev.shinsou.kmp.domain.model.Manga
 import dev.shinsou.kmp.domain.model.Publication
 import dev.shinsou.kmp.domain.model.SourceKey
@@ -35,7 +36,7 @@ internal class BiliMangaStandaloneLibraryMigration(
             val migrated = migrateBiliMangaStandaloneSnapshot(current, foundation.publications.all())
             if (migrated.snapshot === current) return migrated.result
             if (
-                repository.replaceSnapshotIfRevision(current.revision, migrated.snapshot) != null
+                repository.replaceSnapshotIfRevision(current.revision, migrated.snapshot, SnapshotChange.EDIT) != null
             ) {
                 return migrated.result
             }

@@ -98,10 +98,24 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
         epochState = epochState,
     )
 
-    /** [pull]: the server's full-pull cursor (only with `since > 0`): the page is then read without the GC floor. */
-    suspend fun changes(baseUrl: String, token: String, since: Long, epochState: String, pull: String? = null): WireChanges =
+    /**
+     * [pull]: the server's full-pull cursor (only with `since > 0`): the page is then read without the GC floor (ADR-0015 §11.16).
+     * [fullDownload] marks a page of a download that began at `since=0` (docs/architecture/0017): the server then skips its 410 floor
+     * check, and the page says its tombstone floor ([WireChanges.floor]) so a purge between two pages is seen. A server that does not
+     * know either parameter ignores it.
+     */
+    @Suppress("LongParameterList") // The query of a page: cursor, encryption state, pull cursor (ADR-0015) and the full download flag (docs/architecture/0017).
+    suspend fun changes(
+        baseUrl: String,
+        token: String,
+        since: Long,
+        epochState: String,
+        pull: String? = null,
+        fullDownload: Boolean = false,
+    ): WireChanges =
         call<Unit, WireChanges>(
-            baseUrl, HttpMethod.Get, "/api/v1/sync/changes?since=$since&limit=$PAGE_SIZE" + pull.orEmpty().let { if (it.isEmpty()) "" else "&pull=${it.encodeURLParameter()}" },
+            baseUrl, HttpMethod.Get, "/api/v1/sync/changes?since=$since&limit=$PAGE_SIZE" +
+                pull.orEmpty().let { if (it.isEmpty()) "" else "&pull=${it.encodeURLParameter()}" } + (if (fullDownload) "&full=1" else ""),
             token, null, null, WireChanges.serializer(), epochState = epochState,
         )
 

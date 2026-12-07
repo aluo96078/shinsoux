@@ -34,6 +34,8 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -59,6 +61,9 @@ import dev.shinsou.kmp.ui.i18n.text
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.async
@@ -89,6 +94,18 @@ internal fun MigrationPane(
         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        val rebindable = rebindableTitleCount(migrations, sources)
+        if (rebindable > 0) {
+            item(key = "rebind-banner") {
+                Card(Modifier.fillMaxWidth()) {
+                    Text(
+                        strings.text(StringKey.REBIND_TITLES_TO_NEW_SOURCE_X, rebindable.toString()),
+                        modifier = Modifier.padding(14.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+        }
         items(migrations, key = { it.mangaId }) { candidate ->
             MigrationCandidateCard(candidate, sources, catalog, publications, onMigrate)
         }
@@ -114,14 +131,21 @@ private fun MigrationCandidateCard(
     }
     val sourceByIdentity = remember(targetSources) { targetSources.associateBy(BrowseSource::identityKey) }
     // Null searches every source of the same kind at once, by the title as it stands.
-    var selectedSourceKey by remember(candidate.mangaId, targetSources) { mutableStateOf<String?>(null) }
+    // The suggestion preselects only until the user picks; a changed or withdrawn suggestion
+    // follows the candidate, a manual pick (including "all sources") stays.
+    var manualChoice by remember(candidate.mangaId) { mutableStateOf<ManualTargetChoice?>(null) }
+    val selectedSourceKey = effectiveTargetKey(manualChoice, candidate.suggestedTarget, sourceByIdentity.keys)
     val selectedSource = selectedSourceKey?.let(sourceByIdentity::get)
+    // A picked source that went away (disabled, removed, other kind) is reported, never widened
+    // into a search of every source.
+    val manualTargetGone = manualTargetUnavailable(manualChoice, sourceByIdentity.keys)
     var sourceMenuVisible by remember(candidate.mangaId) { mutableStateOf(false) }
     var searchQuery by remember(candidate.mangaId) { mutableStateOf(candidate.title) }
-    fun BrowseManga.migrationSource(): BrowseSource? =
-        targetSources.firstOrNull { source ->
-            if (sourceKey != null) source.sourceKey == sourceKey else source.sourceKey == null && source.id == sourceId
-        }
+    fun BrowseManga.migrationSource(): BrowseSource? = offeredMigrationSource(this, targetSources)
+    // A search outlives the composition that started it: it checks these, never what it captured.
+    val latestTargetSources by rememberUpdatedState(targetSources)
+    val latestSelectedSourceKey by rememberUpdatedState(selectedSourceKey)
+    val latestManualTargetGone by rememberUpdatedState(manualTargetGone)
     var searchResults by remember(candidate.mangaId, selectedSourceKey, candidate.suggestions) {
         mutableStateOf(
             rankBrowseResults(
@@ -135,6 +159,24 @@ private fun MigrationCandidateCard(
     var searchLoading by remember(candidate.mangaId) { mutableStateOf(false) }
     var searchError by remember(candidate.mangaId) { mutableStateOf<String?>(null) }
     var pendingTarget by remember(candidate.mangaId) { mutableStateOf<BrowseManga?>(null) }
+    var searchJob by remember(candidate.mangaId) { mutableStateOf<Job?>(null) }
+    // Results and an open confirmation only ever name sources the card can still offer; a search
+    // started for another choice of sources is dropped.
+    LaunchedEffect(targetSources, selectedSourceKey, manualTargetGone) {
+        searchJob?.let { running ->
+            running.cancel()
+            searchJob = null
+            searchLoading = false
+        }
+        if (manualTargetGone) {
+            searchResults = emptyList()
+            pendingTarget = null
+            searchError = null
+        } else {
+            searchResults = searchResults.filter { it.migrationSource() != null }
+            if (pendingTarget?.migrationSource() == null) pendingTarget = null
+        }
+    }
 
     suspend fun searchOne(source: BrowseSource, query: String): List<BrowseManga> {
         val key = source.sourceKey
@@ -146,41 +188,59 @@ private fun MigrationCandidateCard(
     }
 
     fun searchSelectedSource() {
+        if (manualTargetGone) return
         val searched = selectedSource?.let(::listOf) ?: targetSources
         val submittedQuery = searchQuery.trim()
         if (searched.isEmpty() || submittedQuery.isEmpty() || searchLoading) return
         searchLoading = true
         searchError = null
-        scope.launch {
-            withFrameNanos { }
-            val outcomes = withContext(workDispatcher) {
-                val permits = Semaphore(MIGRATION_SEARCH_PARALLELISM)
-                searched.map { source ->
-                    async {
-                        permits.withPermit {
-                            try {
-                                searchOne(source, submittedQuery) to null
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (error: Throwable) {
-                                emptyList<BrowseManga>() to (
-                                    error.localizedSourceFailure(strings)
-                                        ?: error.message ?: strings.text(StringKey.UNABLE_TO_SEARCH_X, source.name)
-                                    )
+        val searchedKey = selectedSourceKey
+        searchJob = scope.launch {
+            val self = coroutineContext.job
+            try {
+                withFrameNanos { }
+                val outcomes = withContext(workDispatcher) {
+                    val permits = Semaphore(MIGRATION_SEARCH_PARALLELISM)
+                    searched.map { source ->
+                        async {
+                            permits.withPermit {
+                                try {
+                                    searchOne(source, submittedQuery) to null
+                                } catch (cancelled: CancellationException) {
+                                    // This search being cancelled ends it; a source that only threw
+                                    // a cancellation of its own (an internal timeout) failed.
+                                    ensureActive()
+                                    emptyList<BrowseManga>() to (
+                                        cancelled.message ?: strings.text(StringKey.UNABLE_TO_SEARCH_X, source.name)
+                                        )
+                                } catch (error: Throwable) {
+                                    emptyList<BrowseManga>() to (
+                                        error.localizedSourceFailure(strings)
+                                            ?: error.message ?: strings.text(StringKey.UNABLE_TO_SEARCH_X, source.name)
+                                        )
+                                }
                             }
                         }
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+                }
+                // The sources may have changed while the search ran: nothing is written for a choice
+                // that is no longer the card's, and only still-offered sources' results are kept.
+                if (latestManualTargetGone || latestSelectedSourceKey != searchedKey) return@launch
+                val found = outcomes.flatMap { it.first }.filter { offeredMigrationSource(it, latestTargetSources) != null }
+                val failures = outcomes.mapNotNull { it.second }
+                searchResults = rankBrowseResults(submittedQuery, found)
+                searchError = when {
+                    failures.isEmpty() -> null
+                    found.isEmpty() && failures.size == searched.size -> failures.first()
+                    else -> strings.text(StringKey.X_OF_X_SOURCES_COULD_NOT_BE, failures.size.toString(), searched.size.toString())
+                }
+            } finally {
+                // However it ended, this search no longer loads; a newer search keeps its own state.
+                if (searchJob === self) {
+                    searchLoading = false
+                    searchJob = null
+                }
             }
-            val found = outcomes.flatMap { it.first }
-            val failures = outcomes.mapNotNull { it.second }
-            searchResults = rankBrowseResults(submittedQuery, found)
-            searchError = when {
-                failures.isEmpty() -> null
-                found.isEmpty() && failures.size == searched.size -> failures.first()
-                else -> strings.text(StringKey.X_OF_X_SOURCES_COULD_NOT_BE, failures.size.toString(), searched.size.toString())
-            }
-            searchLoading = false
         }
     }
 
@@ -193,6 +253,14 @@ private fun MigrationCandidateCard(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            val suggested = candidate.suggestedTarget
+            if (manualChoice == null && suggested != null && selectedSource?.identityKey == suggested.sourceIdentityKey) {
+                Text(
+                    strings.text(StringKey.SUGGESTED_TARGET_SOURCE_PRESELECTED, suggested.publisherIdSuffix),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
             if (candidate.contentType == PluginContentType.BOTH) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(strings.text(StringKey.THIS_TITLE_IS_A), style = MaterialTheme.typography.bodySmall)
@@ -204,6 +272,14 @@ private fun MigrationCandidateCard(
                         )
                     }
                 }
+            }
+            // Outside the branches below: also shown when the picked source was the last one offered.
+            if (manualTargetGone) {
+                Text(
+                    strings.text(StringKey.SELECTED_TARGET_SOURCE_UNAVAILABLE),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             if (targetSources.isEmpty()) {
                 Text(
@@ -220,7 +296,8 @@ private fun MigrationCandidateCard(
                         Spacer(Modifier.width(6.dp))
                         Text(
                             selectedSource?.name
-                                ?: strings.text(StringKey.ALL_X_SOURCES_X, chosenType.migrationLabel(strings), targetSources.size.toString()),
+                                ?: if (manualTargetGone) strings.text(StringKey.TARGET_SOURCE_UNAVAILABLE)
+                                else strings.text(StringKey.ALL_X_SOURCES_X, chosenType.migrationLabel(strings), targetSources.size.toString()),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -232,7 +309,7 @@ private fun MigrationCandidateCard(
                         DropdownMenuItem(
                             text = { Text(strings.text(StringKey.ALL_X_SOURCES_X, chosenType.migrationLabel(strings), targetSources.size.toString())) },
                             onClick = {
-                                selectedSourceKey = null
+                                manualChoice = ManualTargetChoice(null)
                                 sourceMenuVisible = false
                                 searchError = null
                             },
@@ -241,7 +318,7 @@ private fun MigrationCandidateCard(
                             DropdownMenuItem(
                                 text = { Text("${source.name} · ${source.language.uppercase()}") },
                                 onClick = {
-                                    selectedSourceKey = source.identityKey
+                                    manualChoice = ManualTargetChoice(source.identityKey)
                                     sourceMenuVisible = false
                                     searchError = null
                                 },
@@ -263,7 +340,7 @@ private fun MigrationCandidateCard(
                     )
                     Button(
                         onClick = ::searchSelectedSource,
-                        enabled = searchQuery.isNotBlank() && !searchLoading,
+                        enabled = searchQuery.isNotBlank() && !searchLoading && !manualTargetGone,
                     ) {
                         if (searchLoading) {
                             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -275,7 +352,8 @@ private fun MigrationCandidateCard(
                 searchError?.let { error ->
                     Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
-                if (!searchLoading && searchResults.isEmpty() && searchError == null) {
+                val showSearchHint = !searchLoading && searchResults.isEmpty() && searchError == null
+                if (showSearchHint && !manualTargetGone) {
                     Text(
                         strings.text(StringKey.CHOOSE_A_TARGET_SOURCE_ADJUST_THE_TITLE),
                         style = MaterialTheme.typography.bodySmall,
@@ -285,7 +363,7 @@ private fun MigrationCandidateCard(
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(searchResults.take(MIGRATION_RESULT_LIMIT), key = { "migration:${it.identityKey}" }) { target ->
                             Column(Modifier.width(112.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                BrowseResultCard(target, onClick = { pendingTarget = target })
+                                BrowseResultCard(target, onClick = { if (target.migrationSource() != null) pendingTarget = target })
                                 target.migrationSource()?.let { source ->
                                     Text(
                                         source.name,
@@ -322,7 +400,8 @@ private fun MigrationCandidateCard(
                 TextButton(
                     onClick = {
                         pendingTarget = null
-                        onMigrate(candidate, target)
+                        // Checked again at the moment of confirmation: the source must still be offered.
+                        if (!manualTargetGone && target.migrationSource() != null) onMigrate(candidate, target)
                     },
                 ) { Text(strings.migration, color = MaterialTheme.colorScheme.error) }
             },

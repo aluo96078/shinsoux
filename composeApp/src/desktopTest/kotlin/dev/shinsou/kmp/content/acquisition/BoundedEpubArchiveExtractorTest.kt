@@ -150,6 +150,53 @@ class BoundedEpubArchiveExtractorTest {
         }
     }
 
+    @Test
+    fun deflatedEmptyDirectoryEntriesAreAccepted() {
+        val archive = zip(
+            linkedMapOf(
+                "META-INF/" to ByteArray(0),
+                "OPS/" to ByteArray(0),
+                "OPS/Text/" to ByteArray(0),
+                "OPS/Text/chapter.xhtml" to CHAPTER.encodeToByteArray(),
+            ),
+        )
+        // Java writes directories as an empty DEFLATE stream: two compressed bytes, nothing expanded.
+        assertTrue(centralCompressedSizeOf(archive, "META-INF/") > 0)
+        val extracted = BoundedEpubArchiveExtractor().extract(archive, EpubArchiveLimits())
+        assertEquals(listOf("OPS/Text/chapter.xhtml"), extracted.map { it.path })
+    }
+
+    @Test
+    fun directoryEntryWithExpandedBodyIsRejected() {
+        val archive = zip(
+            linkedMapOf("OPS/" to ByteArray(0), "chapter.xhtml" to CHAPTER.encodeToByteArray()),
+        ).copyOf()
+        // Central record of "OPS/": uncompressed size field is at +24 of the central header.
+        val central = centralOffsetOf(archive, "OPS/")
+        archive[central + 24] = 5
+        assertFailsWith<EpubAcquisitionException.InvalidArchive> {
+            BoundedEpubArchiveExtractor().extract(archive, EpubArchiveLimits())
+        }
+    }
+
+    private fun centralOffsetOf(archive: ByteArray, name: String): Int {
+        val needle = name.encodeToByteArray()
+        var i = 0
+        while (i + 46 + needle.size <= archive.size) {
+            if (archive[i] == 0x50.toByte() && archive[i + 1] == 0x4b.toByte() &&
+                archive[i + 2] == 1.toByte() && archive[i + 3] == 2.toByte() &&
+                archive.copyOfRange(i + 46, i + 46 + needle.size).contentEquals(needle)
+            ) {
+                return i
+            }
+            i++
+        }
+        error("central record not found: $name")
+    }
+
+    private fun centralCompressedSizeOf(archive: ByteArray, name: String): Int =
+        archive[centralOffsetOf(archive, name) + 20].toInt() and 0xff
+
     private fun target(): LocalAcquisitionTarget = LocalAcquisitionTarget(
         publicationKey = PublicationKey("11111111-1111-4111-8111-111111111111"),
         publicationTitle = "Production EPUB",

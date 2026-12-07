@@ -1,6 +1,7 @@
 package dev.shinsou.kmp.reader
 
 import dev.shinsou.kmp.domain.content.BlobRef
+import dev.shinsou.kmp.content.acquisition.EPUB_RENDERER_MAX_DOCUMENT_BYTES
 import dev.shinsou.kmp.content.blob.ContentBlobStore
 import dev.shinsou.kmp.domain.content.EpubResource
 import dev.shinsou.kmp.concurrent.SynchronousLock
@@ -108,7 +109,8 @@ public data class EpubRenderMemoryPolicy(
 
     public companion object {
         public const val DEFAULT_MAXIMUM_RESOLVED_RESOURCE_BYTES: Int = 32 * 1024 * 1024
-        public const val DEFAULT_MAXIMUM_DOCUMENT_BYTES: Int = 8 * 1024 * 1024
+        /** What an import checks the documents of a book against ([dev.shinsou.kmp.content.acquisition.EPUB_RENDERER_MAX_DOCUMENT_BYTES]), so that no book imports with a document this does not open. */
+        public const val DEFAULT_MAXIMUM_DOCUMENT_BYTES: Int = EPUB_RENDERER_MAX_DOCUMENT_BYTES.toInt()
         public const val DEFAULT_MAXIMUM_CACHE_BYTES: Int = 8 * 1024 * 1024
         public const val DEFAULT_MAXIMUM_CACHED_RESOURCE_BYTES: Int = 2 * 1024 * 1024
         public const val DEFAULT_READ_CHUNK_BYTES: Int = 64 * 1024

@@ -5,6 +5,7 @@ import dev.shinsou.kmp.crypto.Sha256
 import dev.shinsou.kmp.crypto.SodiumPrimitives
 import dev.shinsou.kmp.crypto.canonicalJson
 import dev.shinsou.kmp.files.KeyValueStore
+import dev.shinsou.kmp.logging.Log
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
@@ -65,6 +66,33 @@ public fun interface RepositoryTrustPolicy {
     public suspend fun decisionFor(normalizedBaseUrl: String): RepositoryTrustDecision
 }
 
+/**
+ * Implemented by a [RepositoryTrustPolicy] whose decisions can change at run time from signed
+ * documents (a publisher key rotation or revocation). [ExtensionRepositoryClient] re-reads the
+ * decision and commits an index (the shared watermark and the install capability) inside
+ * [withTrustCommitLock], and every write that changes a decision takes the same lock: so an index
+ * verified under a key is either committed while that key is still current, or refused — never
+ * committed after the key was rotated away between the check and the commit.
+ *
+ * Lock order: the client's own index-commit lock, then this lock, then the trust stores' internal
+ * locks. [block] may read decisions (which take the stores' locks) but must not call back into
+ * anything that takes this lock. An install also commits under this lock
+ * ([PluginExecutionTierGate.withInstallableCommit]) while holding the plugin manager's package lock,
+ * so nothing may take that package lock (a re-evaluation of installed packages) while holding this one.
+ */
+internal interface RepositoryTrustCommitGuard {
+    suspend fun <T> withTrustCommitLock(block: suspend () -> T): T
+
+    /**
+     * Called inside [withTrustCommitLock], after the decision was re-read, before a document of
+     * [normalizedBaseUrl] is committed, and before an artifact of it is checked or recorded against
+     * its downgrade watermark (with or without that lock held: it must not take it): throws [TrustStateUnavailableException] while a trust change
+     * that may replace the decision's key is known but not yet applied (a journaled key rotation),
+     * so nothing the old key signed is adopted meanwhile. A decision that cannot change has none.
+     */
+    suspend fun requireNoPendingTrustChange(normalizedBaseUrl: String) {}
+}
+
 /** Exact-URL trust roots. An unlisted URL fails closed. */
 internal class PinnedRepositoryTrustPolicy(
     roots: Map<String, RepositoryTrustRoot>,
@@ -88,18 +116,6 @@ public object RepositoryTrustPolicies {
         RepositoryTrustDecision.UnsignedDeveloperCompatibility
     }
 }
-
-/**
- * Canonical base URL of the project's own repository. It carries no trust: it is kept only as an
- * identity (packages installed from it keep their bare install key, see `PluginInstallKeys`), and
- * the repository is trusted like any other, through its publisher-signed documents.
- */
-internal const val OFFICIAL_SHINSOU_REPOSITORY_BASE_URL: String =
-    "https://raw.githubusercontent.com/aluo96078/shinsou_plugin/refs/heads/master"
-
-/** User-facing canonical index location; repository trust is keyed by its normalized base URL. */
-internal const val OFFICIAL_SHINSOU_REPOSITORY_INDEX_URL: String =
-    "$OFFICIAL_SHINSOU_REPOSITORY_BASE_URL/index.json"
 
 /** Durable configuration boundary for an out-of-band or user-confirmed author key. */
 internal interface RepositoryTrustRootStore {
@@ -216,6 +232,11 @@ public sealed class RepositoryTrustException(message: String, cause: Throwable? 
 
     public class KeySubstitution : RepositoryTrustException("Repository signing key does not match its pinned trust root")
     public class InvalidSignature : RepositoryTrustException("Invalid repository author signature")
+
+    /** The pinned key changed (a publisher rotation) while a document verified with the old one was in flight. */
+    public class KeyRotatedDuringFetch : RepositoryTrustException(
+        "The repository's signing key changed while its index was being fetched; refresh again",
+    )
     public class UnauthenticatedArtifact(packageId: String) :
         RepositoryTrustException("Plugin '$packageId' was not selected from the current authenticated repository index")
     public class Replay(type: RepositorySignedDocumentType, received: Long, highest: Long) :
@@ -230,6 +251,79 @@ public sealed class RepositoryTrustException(message: String, cause: Throwable? 
     public class DurableSecurityStateRequired : RepositoryTrustException(
         "Pinned repository trust requires a durable replay and downgrade security-state store",
     )
+}
+
+/**
+ * Local trust state could not be consulted (a storage read failed, or what is stored no longer
+ * decodes). Deliberately not an [IllegalArgumentException] like [RepositoryTrustException]: it is no
+ * verdict on the document being checked, so whoever applies publisher documents treats it as
+ * unresolved (fail closed) rather than as a rejected document it may ignore.
+ */
+internal class TrustStateUnavailableException(message: String, cause: Throwable? = null) :
+    IllegalStateException(message, cause)
+
+/**
+ * A read of local trust state (watermarks, publisher records, withdrawals, the block list). Whatever
+ * the store throws becomes [TrustStateUnavailableException]: a store reporting a failed read as an
+ * [IllegalArgumentException] must not pass for a rejected document.
+ */
+internal suspend fun KeyValueStore.readTrustState(key: String, label: String): String? =
+    runCatchingCancellable { getString(key) }
+        .getOrElse { throw TrustStateUnavailableException("$label could not be read", it) }
+
+/**
+ * Writes local trust state and reads it back. A failed write, a failed read-back or a read-back that
+ * differs is [TrustStateUnavailableException]: the write may or may not have reached storage, which
+ * is no verdict on any document, so whoever applies one treats it as unresolved.
+ */
+internal suspend fun KeyValueStore.writeTrustStateVerified(key: String, value: String, label: String) {
+    runCatchingCancellable { putString(key, value) }
+        .getOrElse { throw TrustStateUnavailableException("$label could not be written", it) }
+    if (readTrustState(key, label) != value) throw TrustStateUnavailableException("Could not verify the $label write")
+}
+
+/** Removes local trust state and checks it is gone; failures as in [writeTrustStateVerified]. */
+internal suspend fun KeyValueStore.removeTrustStateVerified(key: String, label: String) {
+    runCatchingCancellable { remove(key) }
+        .getOrElse { throw TrustStateUnavailableException("$label could not be removed", it) }
+    if (readTrustState(key, label) != null) throw TrustStateUnavailableException("Could not verify the $label removal")
+}
+
+/**
+ * The one way out of a document watermark that no longer decodes. Such an entry fails every
+ * document of its type closed, forever: nothing can be compared with it. It is never replaced by
+ * whatever verified document arrives next (the lost sequence is unknown, so that could roll the
+ * scope back to anything an attacker kept); it is only discarded when the user explicitly removes
+ * the repository ([PublisherTrustStore.forgetRepository]). Re-adding it then starts that one
+ * document type from what a fresh install would see, which is the trust the user chose to give
+ * again; every watermark that still decodes is kept, so nothing goes back below a known value.
+ */
+internal interface RepositorySecurityStateRecovery {
+    /** True when an undecodable watermark was present and is now gone. */
+    suspend fun discardUndecodableDocumentWatermark(
+        stateScope: String,
+        type: RepositorySignedDocumentType,
+        documentId: String,
+    ): Boolean
+
+    /**
+     * Every document watermark recorded for [stateScope] (fixed names and sidecars alike, each by
+     * its document path), as far as it is known: watermarks are listed from the moment this build
+     * admits or reads them.
+     */
+    suspend fun documentWatermarks(stateScope: String): List<RepositoryDocumentRef>
+
+    /**
+     * [discardUndecodableDocumentWatermark] for every watermark [documentWatermarks] lists; a listing
+     * that no longer decodes is itself discarded. Returns how many watermarks were discarded.
+     */
+    suspend fun discardUndecodableDocumentWatermarks(stateScope: String): Int
+}
+
+/** One signed document's watermark within a scope: its type and its document id (path). */
+@Serializable
+internal data class RepositoryDocumentRef(val type: String, val documentId: String) {
+    val documentType: RepositorySignedDocumentType? get() = RepositorySignedDocumentType.entries.firstOrNull { it.wireValue == type }
 }
 
 /** Durable replay and package rollback boundary. */
@@ -372,7 +466,7 @@ internal fun RepositorySecurityStateStore.isConfigured(): Boolean =
 internal class KeyValueRepositorySecurityStateStore(
     private val keyValueStore: KeyValueStore,
     private val json: kotlinx.serialization.json.Json = PluginJson,
-) : RepositorySecurityStateStore {
+) : RepositorySecurityStateStore, RepositorySecurityStateRecovery {
     private val mutex = Mutex()
     override val isDurable: Boolean = true
 
@@ -384,11 +478,28 @@ internal class KeyValueRepositorySecurityStateStore(
         authenticatedPayloadSha256: String,
     ): Unit = mutex.withLock {
         validateDocumentWatermark(
-            read(documentKey(normalizedBaseUrl, type, documentId)),
+            readListingFailure(normalizedBaseUrl, type, documentId),
             type,
             sequence,
             authenticatedPayloadSha256,
         )
+    }
+
+    /**
+     * The watermark, as [read]; one that no longer decodes is first added to the scope's listing
+     * (best effort: the read fails either way), so a watermark an earlier build wrote unlisted can
+     * still be found by [discardUndecodableDocumentWatermarks].
+     */
+    private suspend fun readListingFailure(
+        stateScope: String,
+        type: RepositorySignedDocumentType,
+        documentId: String,
+    ): DocumentWatermark? {
+        val stored = keyValueStore.readTrustState(documentKey(stateScope, type, documentId), STATE_LABEL)
+        return runCatching { decodeStored<DocumentWatermark>(stored) }.getOrElse { error ->
+            runCatchingCancellable { listDocument(stateScope, type, documentId) }
+            throw error
+        }
     }
 
     override suspend fun admitDocument(
@@ -401,11 +512,42 @@ internal class KeyValueRepositorySecurityStateStore(
         require(sequence >= 0) { "Repository sequence must be non-negative" }
         require(documentId.isNotBlank() && documentId.length <= 512) { "Invalid repository document id" }
         val key = documentKey(normalizedBaseUrl, type, documentId)
-        val current = read<DocumentWatermark>(key)
+        val current = readListingFailure(normalizedBaseUrl, type, documentId)
         validateDocumentWatermark(current, type, sequence, authenticatedPayloadSha256)
         if (current?.sequence == sequence) return@withLock
+        // Listed before it is written: every watermark this build writes can be enumerated.
+        listDocument(normalizedBaseUrl, type, documentId)
         writeVerified(key, DocumentWatermark(sequence, authenticatedPayloadSha256))
     }
+
+    /**
+     * Adds the document to its scope's listing (see [documentWatermarks]); a full listing — by count,
+     * or by the size [decodeListing] accepts back — stays as it is: a listing written past that size
+     * could never be read again, and every document of the scope would be refused from then on.
+     */
+    private suspend fun listDocument(stateScope: String, type: RepositorySignedDocumentType, documentId: String) {
+        val ref = RepositoryDocumentRef(type.wireValue, documentId)
+        val listing = readListing(stateScope)
+        if (ref in listing) return
+        val encoded = if (listing.size < MAX_LISTED_DOCUMENTS) json.encodeToString(listing + ref) else null
+        if (encoded == null || pluginUtf8ByteCountAtMost(encoded, MAX_LISTING_BYTES) == null) {
+            Log.warn("Plugin") { "The repository watermark listing is full; a further watermark stays unlisted" }
+            return
+        }
+        keyValueStore.writeTrustStateVerified(listingKey(stateScope), encoded, STATE_LABEL)
+    }
+
+    /** The scope's listing; one that cannot be read or decoded is [TrustStateUnavailableException]. */
+    private suspend fun readListing(stateScope: String): List<RepositoryDocumentRef> =
+        decodeListing(keyValueStore.readTrustState(listingKey(stateScope), STATE_LABEL))
+
+    private fun decodeListing(encoded: String?): List<RepositoryDocumentRef> = encoded?.let {
+        if (pluginUtf8ByteCountAtMost(it, MAX_LISTING_BYTES) == null) {
+            throw TrustStateUnavailableException("Persisted repository watermark listing exceeds its size limit")
+        }
+        runCatching { json.decodeFromString<List<RepositoryDocumentRef>>(it) }
+            .getOrElse { error -> throw TrustStateUnavailableException("Invalid persisted repository watermark listing", error) }
+    }.orEmpty()
 
     private fun validateDocumentWatermark(
         current: DocumentWatermark?,
@@ -461,22 +603,67 @@ internal class KeyValueRepositorySecurityStateStore(
         }
     }
 
-    private suspend inline fun <reified T> read(key: String): T? = keyValueStore.getString(key)?.let { encoded ->
-        if (pluginUtf8ByteCountAtMost(encoded, MAX_REPOSITORY_SECURITY_STATE_BYTES) == null) {
-            throw RepositoryTrustException.Malformed("Persisted repository security state exceeds its size limit")
+    /**
+     * A stored watermark. Every failure — the read, the size bound, the decode — is
+     * [TrustStateUnavailableException]: a watermark that cannot be consulted is no verdict on the
+     * document being checked, so it must neither pass for a rejection nor for "nothing stored".
+     */
+    private suspend inline fun <reified T> read(key: String): T? = decodeStored<T>(keyValueStore.readTrustState(key, STATE_LABEL))
+
+    private inline fun <reified T> decodeStored(encoded: String?): T? = encoded?.let {
+        if (pluginUtf8ByteCountAtMost(it, MAX_REPOSITORY_SECURITY_STATE_BYTES) == null) {
+            throw TrustStateUnavailableException("Persisted repository security state exceeds its size limit")
         }
-        runCatchingCancellable { json.decodeFromString<T>(encoded) }
-            .getOrElse { throw RepositoryTrustException.Malformed("Invalid persisted repository security state", it) }
+        // Pure decoding: nothing here suspends, so no cancellation can be swallowed.
+        runCatching { json.decodeFromString<T>(it) }
+            .getOrElse { error -> throw TrustStateUnavailableException("Invalid persisted repository security state", error) }
     }
 
     private suspend inline fun <reified T> writeVerified(key: String, value: T) {
-        val encoded = json.encodeToString(value)
-        keyValueStore.putString(key, encoded)
-        check(keyValueStore.getString(key) == encoded) { "Could not verify repository security state write" }
+        keyValueStore.writeTrustStateVerified(key, json.encodeToString(value), STATE_LABEL)
+    }
+
+    /**
+     * Recovery from a watermark that no longer decodes (see [RepositorySecurityStateRecovery]). Only
+     * an entry that is present and unreadable as a watermark is removed; a readable one is kept
+     * whatever it says, and a store that cannot be read at all removes nothing.
+     */
+    override suspend fun discardUndecodableDocumentWatermark(
+        stateScope: String,
+        type: RepositorySignedDocumentType,
+        documentId: String,
+    ): Boolean = mutex.withLock {
+        val key = documentKey(stateScope, type, documentId)
+        val stored = keyValueStore.readTrustState(key, STATE_LABEL) ?: return@withLock false
+        val decodable = runCatching { decodeStored<DocumentWatermark>(stored) }.isSuccess
+        if (decodable) return@withLock false
+        keyValueStore.removeTrustStateVerified(key, STATE_LABEL)
+        true
+    }
+
+    override suspend fun documentWatermarks(stateScope: String): List<RepositoryDocumentRef> = mutex.withLock { readListing(stateScope) }
+
+    override suspend fun discardUndecodableDocumentWatermarks(stateScope: String): Int {
+        val listing = mutex.withLock {
+            // A listing that cannot be read at all removes nothing (the read failure propagates).
+            val encoded = keyValueStore.readTrustState(listingKey(stateScope), STATE_LABEL)
+            runCatching { decodeListing(encoded) }.getOrElse {
+                // Only an index of watermarks: one that no longer decodes would fail every later
+                // admission in the scope, and discarding it rolls no watermark back.
+                keyValueStore.removeTrustStateVerified(listingKey(stateScope), STATE_LABEL)
+                emptyList()
+            }
+        }
+        return listing.count { ref ->
+            val type = ref.documentType ?: return@count false
+            discardUndecodableDocumentWatermark(stateScope, type, ref.documentId)
+        }
     }
 
     private fun documentKey(baseUrl: String, type: RepositorySignedDocumentType, documentId: String): String =
         "$STATE_PREFIX.document.${stableKey(baseUrl)}.${type.wireValue}.${stableKey(documentId)}"
+
+    private fun listingKey(stateScope: String): String = "$STATE_PREFIX.documents.${stableKey(stateScope)}"
 
     private fun artifactKey(baseUrl: String, packageId: String): String =
         "$STATE_PREFIX.artifact.${stableKey(baseUrl)}.${stableKey(packageId)}"
@@ -491,7 +678,10 @@ internal class KeyValueRepositorySecurityStateStore(
 
     private companion object {
         const val STATE_PREFIX = "plugin.repository.security.v1"
+        const val STATE_LABEL = "Repository security state"
         const val MAX_REPOSITORY_SECURITY_STATE_BYTES: Int = 4 * 1_024
+        const val MAX_LISTING_BYTES: Int = 1_024 * 1_024
+        const val MAX_LISTED_DOCUMENTS: Int = 4_096
         val SHA256_HEX = Regex("^[0-9a-f]{64}$")
     }
 }
@@ -597,14 +787,10 @@ internal class RepositorySignedDocumentVerifier(
                 payloadSha,
                 wireFingerprint,
             )
-            stateStore.requireDocumentNotReplayed(
-                admission.normalizedBaseUrl,
-                admission.type,
-                admission.documentId,
-                admission.sequence,
-                admission.payloadSha256,
-            )
+            requireNotReplayed(admission)
             return VerifiedRepositoryPayload(payload, admission)
+        } catch (error: TrustStateUnavailableException) {
+            throw error
         } catch (error: RepositoryTrustException) {
             throw error
         } catch (error: kotlinx.coroutines.CancellationException) {
@@ -614,15 +800,49 @@ internal class RepositorySignedDocumentVerifier(
         }
     }
 
+    /**
+     * The watermark check, kept apart from the document checks: only a replay or an equivocation is
+     * a verdict on the document. Anything else the state store throws (a read that failed, state that
+     * no longer decodes) says nothing about the document, so it must not reach callers as a rejection
+     * ([RepositoryTrustException] is an [IllegalArgumentException]): a publisher document "rejected"
+     * that way would be skipped as if it were invalid, and a valid rotation with it.
+     */
+    private suspend fun requireNotReplayed(admission: RepositoryDocumentAdmission) {
+        runCatchingCancellable {
+            stateStore.requireDocumentNotReplayed(
+                admission.normalizedBaseUrl,
+                admission.type,
+                admission.documentId,
+                admission.sequence,
+                admission.payloadSha256,
+            )
+        }.onFailure { error -> throw classifyStateFailure(error, "The replay watermark could not be read") }
+    }
+
+    /**
+     * Advances the watermark. As in [requireNotReplayed], only a replay or an equivocation is a verdict
+     * on the document; a store failure (which may or may not have reached storage) is
+     * [TrustStateUnavailableException], so it never reads as a rejected document, nor as a document
+     * error that would let an index fetch fall back to the unsigned legacy index.
+     */
     suspend fun commit(admission: RepositoryDocumentAdmission?) {
         if (admission == null) return
-        stateStore.admitDocument(
-            admission.normalizedBaseUrl,
-            admission.type,
-            admission.documentId,
-            admission.sequence,
-            admission.payloadSha256,
-        )
+        runCatchingCancellable {
+            stateStore.admitDocument(
+                admission.normalizedBaseUrl,
+                admission.type,
+                admission.documentId,
+                admission.sequence,
+                admission.payloadSha256,
+            )
+        }.onFailure { error -> throw classifyStateFailure(error, "The replay watermark could not be advanced") }
+    }
+
+    /** A verdict (or an already classified state failure) passes unchanged; anything else is a state failure. */
+    private fun classifyStateFailure(error: Throwable, message: String): Throwable {
+        val classified = error is RepositoryTrustException.Replay || error is RepositoryTrustException.Equivocation ||
+            error is RepositoryTrustException.DurableSecurityStateRequired || error is TrustStateUnavailableException
+        return if (classified) error else TrustStateUnavailableException(message, error)
     }
 
     private fun canonicalBase64Url(value: String, expectedBytes: Int): ByteArray =

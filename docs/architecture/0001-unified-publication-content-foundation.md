@@ -2,7 +2,7 @@
 
 - 狀態：Accepted
 - 日期：2026-08-21
-- 適用專案：[Shinsou X KMP](https://github.com/aluo96078/shinsoux)、[Shinsou extension repository](https://github.com/aluo96078/shinsou_plugin)、[ShuYue](https://github.com/aluo96078/shuyue) migration
+- 適用專案：[Shinsou X KMP](https://github.com/aluo96078/shinsoux)、[Shinsou extension 範例庫](https://github.com/aluo96078/shinsou_plugin_example)、[ShuYue](https://github.com/aluo96078/shuyue) migration
 - 決策範圍：M0 contracts/foundation；後續 reader、search、TTS、annotation、DRM 與 blob sync 必須遵守
 
 ## 背景

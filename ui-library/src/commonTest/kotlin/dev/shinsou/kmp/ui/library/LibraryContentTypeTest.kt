@@ -100,6 +100,18 @@ class LibraryContentTypeTest {
     }
 
     @Test
+    fun aTypedLocalTitleIsRecognisedByItsPublicationUrlAndNotByTheOldAcquisitionForm() {
+        val publicationKey = PublicationKey("25b77e54-2989-5a11-b91a-fdb4cf33d3df")
+        val kinds = { key: PublicationKey -> setOf(ContentKind.PLAIN_TEXT).takeIf { key == publicationKey } }
+        val current = Manga(source = LOCAL_SOURCE_ID, url = encodeTypedLocalPublicationUrl(publicationKey))
+        // The URL a title had before docs/architecture/0009 stage S2: the first chapter's URL without its unit.
+        val old = current.copy(url = "${current.url}/6b0a8f06-7c2d-4b8e-9f3a-1c2d3e4f5a6b")
+
+        assertEquals(LibraryContentType.NOVEL, libraryContentType(current, emptyMap(), typedPublicationKinds = kinds))
+        assertEquals(LibraryContentType.UNKNOWN, libraryContentType(old, emptyMap(), typedPublicationKinds = kinds))
+    }
+
+    @Test
     fun legacyLocalImageImportIsMangaWithoutOpeningItsFiles() {
         assertEquals(
             LibraryContentType.MANGA,

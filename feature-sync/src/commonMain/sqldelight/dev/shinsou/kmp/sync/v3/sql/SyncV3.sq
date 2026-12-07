@@ -1,4 +1,4 @@
--- The sync_v3 table group (C4 of docs/architecture/0007). Its format version (1) and any upgrade
+-- The sync_v3 table group (C4 of docs/architecture/0007). Its format version (6) and any upgrade
 -- steps stay with SyncV3Schema's SchemaComponent; this DDL is its create step and must stay safe to
 -- run on tables that are already there. Statements whose text depends on the call (the kinds a
 -- device leaves out) are written in SyncV3Store.
@@ -29,6 +29,35 @@ CREATE TABLE IF NOT EXISTS sync3_dirty(
   kind TEXT NOT NULL, ref TEXT NOT NULL, field TEXT NOT NULL, clock TEXT NOT NULL,
   aux TEXT, tomb_key TEXT, tomb_work TEXT, tomb_unit TEXT,
   PRIMARY KEY(kind, ref, field)
+) WITHOUT ROWID;
+
+-- What this device wants for each repository URL, and what it knows of its fields (docs/architecture/0017).
+-- The account's copy of the record stays in sync3_record (never with unpushed edits); whether anything is
+-- sent is worked out from the two each time (SyncRepositoryPlan.kt), never stored.
+CREATE TABLE IF NOT EXISTS sync3_repo_intent(
+  url TEXT NOT NULL PRIMARY KEY,
+  want TEXT NOT NULL,
+  want_clock TEXT NOT NULL,
+  name TEXT, name_clock TEXT,
+  fp TEXT, fp_clock TEXT,
+  url_clock TEXT,
+  removed_floor TEXT,
+  reject_reason TEXT, reject_at INTEGER,
+  last_gate INTEGER
+) WITHOUT ROWID;
+
+-- What a resync is about to remove locally (kind, key, and for a category the local id it was bound to): written before the
+-- library snapshot is replaced, dropped with the records once the snapshot is on disk (SyncPuller). It holds no content.
+-- A removal "from the account" reaches every spelling of a repository (its identity), also the ones the mirror only learns later:
+-- the clock of the user's wish, per identity, until the repository is added again here (docs/architecture/0017 section 9.18).
+CREATE TABLE IF NOT EXISTS sync3_repo_forget_scope(
+  identity TEXT NOT NULL PRIMARY KEY,
+  want_clock TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sync3_prune_pending(
+  kind TEXT NOT NULL, key TEXT NOT NULL, local_id INTEGER,
+  PRIMARY KEY(kind, key)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS sync3_category(local_id INTEGER NOT NULL PRIMARY KEY, uuid TEXT NOT NULL UNIQUE);
@@ -224,6 +253,53 @@ SELECT key FROM sync3_record WHERE kind = ?;
 dirtyFieldValues:
 SELECT value FROM sync3_field WHERE kind = ? AND field = ? AND dirty = 1;
 
+-- ---- repository intents ---------------------------------------------------------------------
+
+repoIntent:
+SELECT * FROM sync3_repo_intent WHERE url = ?;
+
+repoIntents:
+SELECT * FROM sync3_repo_intent ORDER BY url;
+
+putRepoIntent:
+INSERT OR REPLACE INTO sync3_repo_intent(url, want, want_clock, name, name_clock, fp, fp_clock, url_clock,
+  removed_floor, reject_reason, reject_at, last_gate)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+deleteRepoIntent:
+DELETE FROM sync3_repo_intent WHERE url = ?;
+
+setRepoLastGate:
+UPDATE sync3_repo_intent SET last_gate = ? WHERE url = ?;
+
+-- ---- forget scope ---------------------------------------------------------------------------
+
+forgetScopes:
+SELECT identity, want_clock FROM sync3_repo_forget_scope;
+
+putForgetScope:
+INSERT OR REPLACE INTO sync3_repo_forget_scope(identity, want_clock) VALUES (?, ?);
+
+deleteForgetScope:
+DELETE FROM sync3_repo_forget_scope WHERE identity = ?;
+
+clearForgetScopes:
+DELETE FROM sync3_repo_forget_scope;
+
+-- ---- prune journal --------------------------------------------------------------------------
+
+putPrunePending:
+INSERT OR REPLACE INTO sync3_prune_pending(kind, key, local_id) VALUES (?, ?, ?);
+
+prunePendings:
+SELECT kind, key, local_id FROM sync3_prune_pending ORDER BY kind, key;
+
+deletePrunePending:
+DELETE FROM sync3_prune_pending WHERE kind = ? AND key = ?;
+
+clearPrunePendings:
+DELETE FROM sync3_prune_pending;
+
 -- ---- category uuid map ----------------------------------------------------------------------
 
 categoryUuid:
@@ -262,6 +338,9 @@ DELETE FROM sync3_field;
 
 clearRecords:
 DELETE FROM sync3_record;
+
+clearRepoIntents:
+DELETE FROM sync3_repo_intent;
 
 clearCategories:
 DELETE FROM sync3_category;

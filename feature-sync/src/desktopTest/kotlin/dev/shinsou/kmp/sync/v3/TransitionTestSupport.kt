@@ -149,3 +149,14 @@ internal suspend fun CoroutineScope.stopAppDuring(
 
 internal fun transitionRequest(label: String, suffix: String? = null): Boolean =
     "/me/e2ee/transitions" in label && (suffix == null || label.endsWith(suffix))
+
+/**
+ * A download of the whole account that is still owed (merge of ADR-0015 and 0017): an owed reconciliation, or a full pull with its
+ * position kept. Stands in for 0017's `sync.resync` marker, which the reconcile obligation replaced.
+ */
+internal fun TestDevice.resyncOwed(): Boolean =
+    store.meta(ReconcileMeta.KEY) != null || store.meta(SyncV3Service.META_FULL_PULL) != null
+
+/** A prune that is journaled and not finished: ADR-0015's two-phase run (meta `prune.run`), or a row 0017's journal left (the merge settles those). */
+internal fun TestDevice.pruneJournaled(): Boolean =
+    store.prunePendings().isNotEmpty() || store.meta(PruneLog.META_PRUNE_RUN) != null

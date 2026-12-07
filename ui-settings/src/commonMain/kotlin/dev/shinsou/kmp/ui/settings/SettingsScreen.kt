@@ -96,6 +96,7 @@ import dev.shinsou.kmp.ui.components.ChoiceSetting
 import dev.shinsou.kmp.ui.components.SettingDescription
 import dev.shinsou.kmp.ui.components.SettingsList
 import dev.shinsou.kmp.ui.components.CategoryNameDialog
+import dev.shinsou.kmp.ui.components.CategoryNameDraft
 
 private enum class SettingsSection(val icon: ImageVector) {
     General(Icons.Outlined.Settings),
@@ -118,14 +119,16 @@ public fun SettingsScreen(
     wideLayout: Boolean,
     onBack: () -> Unit,
     onChange: (SettingsEdit<AppSettings>) -> Unit,
-    onCreateCategory: (String) -> Unit,
-    onRenameCategory: (Category, String) -> Unit,
+    onCreateCategory: suspend (String) -> Boolean,
+    onRenameCategory: suspend (Category, String) -> Boolean,
     onDeleteCategory: (Long) -> Unit,
     onReorderCategories: (List<Long>) -> Unit,
     authenticate: suspend (String) -> Boolean,
     systemBackRequest: Long = 0L,
     backGestureProgress: Float = 0f,
     onBackAvailabilityChanged: (Boolean) -> Unit = {},
+    /** The extension developer mode switch of the Developer page; null where the app has no extensions. */
+    pluginDeveloper: PluginDeveloperSettingsControls? = null,
     modifier: Modifier = Modifier,
 ) {
     var selected by remember { mutableStateOf<SettingsSection?>(if (wideLayout) SettingsSection.General else null) }
@@ -169,6 +172,7 @@ public fun SettingsScreen(
                 onDeleteCategory = onDeleteCategory,
                 onReorderCategories = onReorderCategories,
                 authenticate = authenticate,
+                pluginDeveloper = pluginDeveloper,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -200,6 +204,7 @@ public fun SettingsScreen(
                         onDeleteCategory = onDeleteCategory,
                         onReorderCategories = onReorderCategories,
                         authenticate = authenticate,
+                        pluginDeveloper = pluginDeveloper,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -255,11 +260,12 @@ private fun SettingsDetail(
     securityCapabilities: PlatformSecurityCapabilities,
     onBack: (() -> Unit)?,
     onChange: (SettingsEdit<AppSettings>) -> Unit,
-    onCreateCategory: (String) -> Unit,
-    onRenameCategory: (Category, String) -> Unit,
+    onCreateCategory: suspend (String) -> Boolean,
+    onRenameCategory: suspend (Category, String) -> Boolean,
     onDeleteCategory: (Long) -> Unit,
     onReorderCategories: (List<Long>) -> Unit,
     authenticate: suspend (String) -> Boolean,
+    pluginDeveloper: PluginDeveloperSettingsControls?,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalShinsouStrings.current
@@ -293,7 +299,7 @@ private fun SettingsDetail(
                 authenticate = authenticate,
             )
             SettingsSection.Advanced -> AdvancedSettingsPane(settings, onChange)
-            SettingsSection.Developer -> DeveloperSettingsPane(settings, onChange)
+            SettingsSection.Developer -> DeveloperSettingsPane(settings, onChange, pluginDeveloper)
         }
     }
 }
@@ -503,8 +509,8 @@ private fun LibrarySettingsPane(
     settings: AppSettings,
     categories: List<Category>,
     onChange: (SettingsEdit<AppSettings>) -> Unit,
-    onCreateCategory: (String) -> Unit,
-    onRenameCategory: (Category, String) -> Unit,
+    onCreateCategory: suspend (String) -> Boolean,
+    onRenameCategory: suspend (Category, String) -> Boolean,
     onDeleteCategory: (Long) -> Unit,
     onReorderCategories: (List<Long>) -> Unit,
 ) {
@@ -751,7 +757,11 @@ private fun SecuritySettingsPane(
 }
 
 @Composable
-private fun DeveloperSettingsPane(settings: AppSettings, onChange: (SettingsEdit<AppSettings>) -> Unit) {
+private fun DeveloperSettingsPane(
+    settings: AppSettings,
+    onChange: (SettingsEdit<AppSettings>) -> Unit,
+    pluginDeveloper: PluginDeveloperSettingsControls?,
+) {
     val strings = LocalShinsouStrings.current
     val developer = settings.developer
     SettingsList {
@@ -778,6 +788,8 @@ private fun DeveloperSettingsPane(settings: AppSettings, onChange: (SettingsEdit
                 enabled = developer.enabled,
             ) { onChange { current -> current.copy(developer = current.developer.copy(showImageRequests = it)) } }
         }
+        // Its own switch with its own device-local store, not tied to the app developer mode above.
+        pluginDeveloper?.let { pluginDeveloperGroup(it) }
     }
 }
 
@@ -872,8 +884,8 @@ private fun CategoryManageRow(
 @Composable
 private fun CategoryManagementSetting(
     categories: List<Category>,
-    onCreate: (String) -> Unit,
-    onRename: (Category, String) -> Unit,
+    onCreate: suspend (String) -> Boolean,
+    onRename: suspend (Category, String) -> Boolean,
     onDelete: (Long) -> Unit,
     onReorder: (List<Long>) -> Unit,
 ) {
@@ -881,7 +893,8 @@ private fun CategoryManagementSetting(
     var creating by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Category?>(null) }
     var deleting by remember { mutableStateOf<Category?>(null) }
-    var name by remember { mutableStateOf("") }
+    val draft = remember { CategoryNameDraft() }
+    val scope = rememberCoroutineScope()
 
     fun move(categoryId: Long, delta: Int) {
         val ids = categories.map { it.id }.toMutableList()
@@ -911,7 +924,7 @@ private fun CategoryManagementSetting(
                 }
                 IconButton(
                     onClick = {
-                        name = ""
+                        draft.start("")
                         creating = true
                     },
                 ) { Icon(Icons.Outlined.Add, strings.text(StringKey.ADD_CATEGORY)) }
@@ -932,7 +945,7 @@ private fun CategoryManagementSetting(
                         canMoveDown = index < categories.lastIndex,
                         onMove = { delta -> move(category.id, delta) },
                         onRename = {
-                            name = category.name
+                            draft.start(category.name)
                             editing = category
                         },
                         onDelete = { deleting = category },
@@ -945,25 +958,24 @@ private fun CategoryManagementSetting(
     if (creating) {
         CategoryNameDialog(
             title = strings.text(StringKey.NEW_CATEGORY),
-            value = name,
-            onValueChange = { name = it },
+            value = draft.name,
+            onValueChange = draft::edit,
             onDismiss = { creating = false },
-            onConfirm = {
-                onCreate(name.trim())
-                creating = false
-            },
+            // Closed only once the commit went through: a refused one keeps what was typed (section 9.25).
+            onConfirm = { scope.launch { if (draft.submit { onCreate(it) }) creating = false } },
+            failed = draft.failed,
+            busy = draft.committing,
         )
     }
     editing?.let { category ->
         CategoryNameDialog(
             title = strings.text(StringKey.RENAME_CATEGORY),
-            value = name,
-            onValueChange = { name = it },
+            value = draft.name,
+            onValueChange = draft::edit,
             onDismiss = { editing = null },
-            onConfirm = {
-                onRename(category, name.trim())
-                editing = null
-            },
+            onConfirm = { scope.launch { if (draft.submit { onRename(category, it) }) editing = null } },
+            failed = draft.failed,
+            busy = draft.committing,
         )
     }
     deleting?.let { category ->
@@ -986,7 +998,7 @@ private fun CategoryManagementSetting(
 }
 
 @Composable
-private fun ToggleSetting(
+internal fun ToggleSetting(
     title: String,
     summary: String?,
     checked: Boolean,

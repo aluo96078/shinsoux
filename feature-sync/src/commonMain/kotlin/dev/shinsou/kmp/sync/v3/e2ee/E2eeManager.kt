@@ -19,6 +19,7 @@ import dev.shinsou.kmp.sync.v3.GoneEvidence
 import dev.shinsou.kmp.sync.v3.OwnCommit
 import dev.shinsou.kmp.sync.v3.ReconcileOps
 import dev.shinsou.kmp.sync.v3.ReconcileOutcome
+import dev.shinsou.kmp.sync.v3.ReconcileReason
 import dev.shinsou.kmp.sync.v3.SyncReconciler
 import dev.shinsou.kmp.sync.v3.SyncBinding
 import dev.shinsou.kmp.sync.v3.UnverifiedRange
@@ -388,6 +389,28 @@ public class E2eeManager internal constructor(
             hooks.publishState()
         }
         reconciler.completedSince(mark).isNotEmpty()
+    }
+
+    /**
+     * A reconciliation of the epoch this device has applied, as a same-epoch 410 asks for (docs/architecture/0017 I8 merged into ADR-0015): the
+     * repository mirror of a device that synced before it had one is built by the download of the whole account that a reconciliation is, and what the
+     * account no longer holds is pruned as after a 410 (a purged tombstone behind an old cursor is otherwise never told). Nothing when one is owed already.
+     */
+    internal fun requestMirrorReconcile() {
+        if (reconciler.load() == null) reconciler.request(appliedEpoch())
+    }
+
+    /**
+     * The download of the whole account a clock correction needs (§11.17), done as a reconciliation of the applied epoch so that it prunes what the
+     * account lost as a resync does (docs/architecture/0017): the cursor it leaves is past any 410 that would have told. True only when a pruning
+     * reconciliation ran to its end (a complete range); a deferred or refused one leaves the clock as it is.
+     */
+    internal suspend fun reconcileForClockCorrection(): Boolean {
+        val mark = reconciler.completionMark()
+        requestMirrorReconcile()
+        reconciler.runDue()
+        afterReconcile()
+        return reconciler.completedSince(mark).any { it.reason == ReconcileReason.None || it.reason == ReconcileReason.Commit || it.reason == ReconcileReason.CommitKeepUnseen }
     }
 
     /** True once when a reconciliation's catch-up was refused (an old server's 410) since this was last asked. */

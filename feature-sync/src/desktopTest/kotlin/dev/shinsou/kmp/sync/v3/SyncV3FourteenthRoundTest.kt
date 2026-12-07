@@ -34,7 +34,7 @@ class SyncV3FourteenthRoundTest {
         val local = a.store.recordKeys(SyncKinds.LIBRARY)
         val wireOf = local.associateWith { checkNotNull(a.store.remoteKey(SyncKinds.LIBRARY, it)).remoteKey }
         server.tamperField("alice", SyncKinds.LIBRARY, wireOf.getValue(local[1]), SyncCipher.IDENT_FIELD)
-        server.purgeRecord("alice", SyncKinds.LIBRARY, wireOf.getValue(local[2]))
+        server.loseRecord("alice", SyncKinds.LIBRARY, wireOf.getValue(local[2]))
         a.store.clearRemoteKeys()
         a.oweReconciliation(ReconcileReason.Commit)
         a.sync()
@@ -88,7 +88,7 @@ class SyncV3FourteenthRoundTest {
         try {
             val favourites = a.favorites()
             server.pullCursorsEnabled = false
-            server.purgeRecord("alice", SyncKinds.LIBRARY, libraryKeys(server).first()) // the server lost one: absence must not be taken as a deletion
+            server.loseRecord("alice", SyncKinds.LIBRARY, libraryKeys(server).first()) // the server lost one: absence must not be taken as a deletion
             server.pullRequests.clear()
             a.oweReconciliation(ReconcileReason.Commit)
 
@@ -114,7 +114,7 @@ class SyncV3FourteenthRoundTest {
             server.pullCursorsEnabled = false
             // The newest record goes away with its tombstone: the account's seq is above every record that is left, and the floor follows it.
             val newest = server.accountRecords("alice").keys.maxBy { key -> server.recordSeqForTest("alice", key) }
-            server.purgeRecord("alice", newest.first, newest.second)
+            server.loseRecord("alice", newest.first, newest.second)
             server.raiseFloor("alice")
             a.oweReconciliation(ReconcileReason.Commit)
 
@@ -133,7 +133,7 @@ class SyncV3FourteenthRoundTest {
     fun aPruneInterruptedBeforeAndDuringKeepsTheHoldsAndTheObligation() = runBlocking<Unit> {
         val d = deferred()
         try {
-            d.server.purgeRecord("alice", SyncKinds.LIBRARY, d.unidentifiedWire) // nothing unidentifiable is left: the next round prunes
+            d.server.loseRecord("alice", SyncKinds.LIBRARY, d.unidentifiedWire) // nothing unidentifiable is left: the next round prunes
 
             // Before: the pull fails.
             d.server.beforePage = { throw java.io.IOException("the connection dropped") }
@@ -273,6 +273,7 @@ class SyncV3FourteenthRoundTest {
             val favourites = a.favorites()
             server.pageLimit = 3
             server.legacyFullPull = true // an old server: 410 without an epoch, no checkpoint
+            server.legacyFloorServer = true // nor the `full` parameter of docs/architecture/0017: the floor check stands for every page
             server.pullCursorsEnabled = false
             server.raiseFloor("alice")
             a.store.setMeta(SyncV3Service.META_CURSOR, "1") // the cursor is below the floor: the incremental pull meets the 410
@@ -316,7 +317,7 @@ class SyncV3FourteenthRoundTest {
             val second = a.repository.currentSnapshot.mangas.last { it.favorite }.id
             a.repository.setMangaCategories(first, listOf(category.id))
             assertTrue(a.sync())
-            server.purgeRecord("alice", SyncKinds.CATEGORY, checkNotNull(a.store.categoryUuid(category.id)))
+            server.loseRecord("alice", SyncKinds.CATEGORY, checkNotNull(a.store.categoryUuid(category.id)))
             a.oweReconciliation(ReconcileReason.None)
             // A title is put into the category after the prune chose its candidates: that removal is rolled back.
             a.service.pullerForTest.pruneFault = { point ->

@@ -37,7 +37,7 @@ class SchemaMigratorTest {
         assertEquals(5, singleton("content_transaction_schema"))
         assertEquals(2, shared("content_blobs"))
         assertEquals(1, shared("content_annotations"))
-        assertEquals(5, shared("sync_v3"))
+        assertEquals(6, shared("sync_v3"))
         assertEquals(1, shared("legacy_hot_state"))
         assertEquals(TranslationMemorySchema.VERSION, shared("translation_memory"))
         assertEquals(2, singleton("content_search_v2_schema"))
@@ -53,7 +53,11 @@ class SchemaMigratorTest {
         assertEquals("42", text("SELECT v FROM sync3_meta WHERE k = 'cursor'"))
     }
 
-    /** The sync tables as format 2 left them: no transition journal, the unfinished transition kept in meta `e2ee.transition`. */
+    /**
+     * The sync tables as an ADR-0015 development build recorded its format 2 (before the merge with docs/architecture/0017, where that number
+     * meant sync3_remote_key): no transition journal, the unfinished transition kept in meta `e2ee.transition`. After the merge 2 is 0017's
+     * format, so such a database runs the steps from 3 on; every one is safe on what is there, and it still ends with every table.
+     */
     private fun writeSyncFormat2(old: SqlDriver, transition: String?) {
         SyncV3Schema.create(old)
         listOf(
@@ -75,7 +79,7 @@ class SchemaMigratorTest {
 
             SyncV3Schema.create(old)
 
-            assertEquals(5, shared("sync_v3", old))
+            assertEquals(6, shared("sync_v3", old))
             listOf("sync3_e2ee_transition", "sync3_e2ee_consent", "sync3_e2ee_omission", "sync3_local_only", "sync3_prune")
                 .forEach { assertTrue(tableExists(old, it), "$it exists") }
             assertEquals("t-1|https://sync.example|u-1|device-1|none|e2ee|0|1|committing|1|1|1", text(
@@ -94,13 +98,13 @@ class SchemaMigratorTest {
         JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { old ->
             writeSyncFormat2(old, null)
             SyncV3Schema.create(old)
-            assertEquals(5, shared("sync_v3", old))
+            assertEquals(6, shared("sync_v3", old))
             assertEquals("0", text("SELECT COUNT(*) FROM sync3_e2ee_transition", old))
         }
         JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { old ->
             writeSyncFormat2(old, "not json")
             SyncV3Schema.create(old)
-            assertEquals(5, shared("sync_v3", old))
+            assertEquals(6, shared("sync_v3", old))
             assertEquals("0", text("SELECT COUNT(*) FROM sync3_e2ee_transition", old))
             assertNull(text("SELECT v FROM sync3_meta WHERE k = 'e2ee.transition'", old))
         }
@@ -113,12 +117,12 @@ class SchemaMigratorTest {
             exec("DELETE FROM shinsou_schema_versions WHERE component = 'sync_v3'", old)
             // Format 2 had sync3_remote_key and no journal: it is read as format 2, then upgraded (the create step is safe on what is there).
             SyncV3Schema.create(old)
-            assertEquals(5, shared("sync_v3", old))
+            assertEquals(6, shared("sync_v3", old))
             assertTrue(tableExists(old, "sync3_e2ee_transition"))
         }
     }
 
-    /** The sync tables as format 3 left them (the development devices): the journal without `legacy_ledger` and `rounds_spent`, none of the format 4 tables. */
+    /** The sync tables as an ADR-0015 development build recorded its format 3 (the development devices): the journal without `legacy_ledger` and `rounds_spent`, none of the format 4 tables. */
     private fun writeSyncFormat3(old: SqlDriver) {
         SyncV3Schema.create(old)
         listOf("sync3_apply_intent", "sync3_e2ee_rejection", "sync3_e2ee_deferred", "sync3_push_deferred", "sync3_e2ee_transition").forEach { exec("DROP TABLE $it", old) }
@@ -189,7 +193,7 @@ class SchemaMigratorTest {
 
             SyncV3Schema.create(old)
 
-            assertEquals(5, shared("sync_v3", old))
+            assertEquals(6, shared("sync_v3", old))
             listOf("sync3_apply_intent", "sync3_e2ee_rejection", "sync3_e2ee_deferred", "sync3_push_deferred").forEach { assertTrue(tableExists(old, it), "$it exists") }
             assertEquals("missing", text("SELECT legacy_ledger FROM sync3_e2ee_transition", old), "the ledger was dropped by the development format")
             assertNull(text("SELECT v FROM sync3_meta WHERE k = 'resync'", old), "the general flag is gone")
@@ -199,9 +203,62 @@ class SchemaMigratorTest {
             // The step is safe to repeat (an upgrade that was cut short): the same result.
             val query = "SELECT legacy_ledger || '|' || (SELECT v FROM sync3_meta WHERE k = 'sync.reconcile') FROM sync3_e2ee_transition"
             val before = text(query, old)
-            SyncV3Schema.component.steps.getValue(4L)(old)
+            SyncV3Schema.component.steps.getValue(5L)(old)
             assertEquals(before, text(query, old))
             assertEquals("1", text("SELECT COUNT(*) FROM sync3_e2ee_transition", old))
+        }
+    }
+
+    /** Every table of the sync group: the ones of docs/architecture/0017 (format 2) and of ADR-0015 (formats 3 to 6). */
+    private val syncTables = listOf(
+        "sync3_repo_intent", "sync3_repo_forget_scope", "sync3_prune_pending", "sync3_remote_key", "sync3_e2ee_transition", "sync3_e2ee_consent",
+        "sync3_e2ee_omission", "sync3_local_only", "sync3_prune", "sync3_apply_intent", "sync3_e2ee_rejection", "sync3_e2ee_deferred",
+        "sync3_push_deferred", "sync3_unconfirmed",
+    )
+
+    @Test
+    fun syncFormatOneOfMasterUpgradesThroughBothSetsOfSteps() {
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { old ->
+            SyncV3Schema.create(old)
+            syncTables.forEach { exec("DROP TABLE $it", old) }
+            exec("INSERT OR REPLACE INTO shinsou_schema_versions(component, version) VALUES ('sync_v3', 1)", old)
+            exec("INSERT INTO sync3_meta(k, v) VALUES ('cursor', '42')", old)
+
+            SyncV3Schema.create(old)
+
+            assertEquals(6, shared("sync_v3", old))
+            syncTables.forEach { assertTrue(tableExists(old, it), "$it exists") }
+            assertEquals("42", text("SELECT v FROM sync3_meta WHERE k = 'cursor'", old))
+        }
+    }
+
+    @Test
+    fun syncFormatTwoOfTheRepositoryIntentsKeepsItsRowsAndGainsTheE2eeTables() {
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { old ->
+            SyncV3Schema.create(old)
+            syncTables.drop(3).forEach { exec("DROP TABLE $it", old) }
+            exec("INSERT OR REPLACE INTO shinsou_schema_versions(component, version) VALUES ('sync_v3', 2)", old)
+            exec("INSERT INTO sync3_repo_intent(url, want, want_clock) VALUES ('https://repo.example/index.json', 'Live', 'c')", old)
+
+            SyncV3Schema.create(old)
+
+            assertEquals(6, shared("sync_v3", old))
+            syncTables.forEach { assertTrue(tableExists(old, it), "$it exists") }
+            assertEquals("Live", text("SELECT want FROM sync3_repo_intent", old))
+        }
+    }
+
+    @Test
+    fun aDatabaseAnE2eeDevelopmentBuildRecordedAsFiveGainsTheRepositoryTables() {
+        JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY).use { old ->
+            SyncV3Schema.create(old)
+            syncTables.take(3).forEach { exec("DROP TABLE $it", old) }
+            exec("INSERT OR REPLACE INTO shinsou_schema_versions(component, version) VALUES ('sync_v3', 5)", old)
+
+            SyncV3Schema.create(old)
+
+            assertEquals(6, shared("sync_v3", old))
+            syncTables.forEach { assertTrue(tableExists(old, it), "$it exists") }
         }
     }
 
@@ -231,8 +288,28 @@ class SchemaMigratorTest {
         assertEquals("content", found?.component)
         assertEquals(9, found?.found)
         val thrown = assertFailsWith<SchemaTooNewException> { ContentTransactionSchema.create(driver) }
-        assertEquals(5, thrown.supported)
+        // Format 6 is the one a database is marked with when it holds a manifest kept in a metadata blob (docs/architecture/0011 section 6.2), format 7
+        // when it holds an acquisition with source evidence (docs/reports/0013 section 9.G): this version reads up to the newer.
+        assertEquals(ContentTransactionSchema.SOURCE_EVIDENCE_VERSION, thrown.supported)
         assertEquals(9, singleton("content_transaction_schema"))
+    }
+
+    @Test
+    fun theFormatOfMetadataBlobsOpensAsItIsAndStaysMarked() {
+        createAll()
+        exec("UPDATE content_transaction_schema SET format_version = 6 WHERE singleton_id = 1")
+        assertNull(SchemaMigrator.tooNew(driver, contentSchemaComponents()))
+        ContentTransactionSchema.create(driver)
+        assertEquals(6, singleton("content_transaction_schema"))
+    }
+
+    @Test
+    fun theFormatOfSourceEvidenceOpensAsItIsAndStaysMarked() {
+        createAll()
+        exec("UPDATE content_transaction_schema SET format_version = 7 WHERE singleton_id = 1")
+        assertNull(SchemaMigrator.tooNew(driver, contentSchemaComponents()))
+        ContentTransactionSchema.create(driver)
+        assertEquals(7, singleton("content_transaction_schema"))
     }
 
     @Test

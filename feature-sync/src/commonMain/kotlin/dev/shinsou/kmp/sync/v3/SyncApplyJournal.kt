@@ -29,7 +29,15 @@ internal fun AppSnapshot.syncApplyChunk(passId: String): Int? =
 internal data class IntentOutcome(val kind: String, val key: String, val pending: String? = null)
 
 @Serializable
-internal data class IntentBindings(val added: Map<String, Long> = emptyMap(), val removed: List<String> = emptyList())
+internal data class IntentBindings(
+    val added: Map<String, Long> = emptyMap(),
+    val removed: List<String> = emptyList(),
+    /**
+     * [added] was written with the snapshot, in the repository's critical section (docs/architecture/0017): the commit does not write it again, or
+     * it would bind an id that a whole replacement made since gave to another category. False for an intent of a build before that.
+     */
+    val addedWritten: Boolean = false,
+)
 
 /** `rememberWork(localId, key, hash)`：[hash] 是 [key]（本機匯入的 `local:` 鍵沒有）。 */
 @Serializable
@@ -85,7 +93,7 @@ internal class SyncApplyJournal(private val store: SyncV3Store, private val nowM
         for (intent in intents) {
             for (outcome in intent.outcomes) store.setApplied(outcome.kind, outcome.key, outcome.pending)
             intent.works.forEach { work -> store.rememberWork(work.localId, work.key, work.key.takeIf { !it.startsWith("local:") }) }
-            intent.bindings.added.forEach { (uuid, localId) -> store.bindCategory(localId, uuid) }
+            if (!intent.bindings.addedWritten) intent.bindings.added.forEach { (uuid, localId) -> store.bindCategory(localId, uuid) }
             intent.bindings.removed.forEach { uuid -> store.categoryLocalId(uuid)?.let(store::unbindCategory) }
         }
     }

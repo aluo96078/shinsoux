@@ -43,3 +43,8 @@ kotlin {
         }
     }
 }
+
+// docs/architecture/0011: the large-blob tests run in a heap of their own size, e.g. SHINSOU_PERF_HEAP=64m (a phone's); unset, the default.
+tasks.withType<Test>().configureEach {
+    providers.environmentVariable("SHINSOU_PERF_HEAP").orNull?.let { maxHeapSize = it }
+}

@@ -226,7 +226,12 @@ public class RightsEnforcedTextToSpeechService(
         require(maxSegmentChars in MIN_SEGMENT_CHARS..MAX_PLATFORM_UTTERANCE_CHARS) {
             "Speech segment size is invalid"
         }
-        val ranges = splitText(document.text, startUtf16, maxSegmentChars)
+        // What a rich text puts where a picture is (docs/architecture/0010 section 3.5) is not spoken: a segment left
+        // with nothing to say is skipped, and the others keep their place in the canonical text.
+        val ranges = splitText(document.text, startUtf16, maxSegmentChars).filterNot { range ->
+            val chars = (range.first..range.last).map { document.text[it] }
+            OBJECT_CHARACTER in chars && chars.all { it == OBJECT_CHARACTER || it.isWhitespace() }
+        }
         return ranges.mapIndexed { index, range ->
             val exact = document.text.substring(range.first, range.last + 1)
             val absoluteStart = document.baseOffsetUtf16 + range.first
@@ -251,7 +256,7 @@ public class RightsEnforcedTextToSpeechService(
             SpeechSegment(
                 segmentIndex = index,
                 utteranceId = stableUtteranceId(document, range.first, range.last + 1),
-                text = exact,
+                text = exact.replace(OBJECT_CHARACTER.toString(), ""),
                 range = ReadingRange(
                     start,
                     end,
@@ -509,3 +514,6 @@ private const val MAX_RATE: Float = 4.0f
 private const val MIN_PITCH: Float = 0.5f
 private const val MAX_PITCH: Float = 2.0f
 private val LOCALE_PATTERN = Regex("[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*")
+
+/** What a rich text has in the place of a picture; it is not spoken. */
+private const val OBJECT_CHARACTER: Char = '\uFFFC'

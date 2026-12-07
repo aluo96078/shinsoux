@@ -70,6 +70,23 @@ class TranslationServiceTest {
     }
 
     @Test
+    fun theObjectCharactersOfARichTextAreNotSentAndALineOfOneIsKept() = runBlocking<Unit> {
+        val (_, service) = fixture()
+        val provider = PivotProvider()
+        val text = "一\n\uFFFC\n二\uFFFC三"
+
+        val result = service.translate(
+            ChapterTranslationRequest("work", "rich", text, "ja", "zh-Hant", keep = { it.trim() == "\uFFFC" }),
+            provider,
+        )
+
+        // A picture's line is not translated; the one inside a line is left out of what is sent, and the line is still the line.
+        assertEquals(listOf("zh-Hant(en(一))", null, "zh-Hant(en(二三))"), result.segments.map { it.translation })
+        assertTrue(provider.sent().none { "\uFFFC" in it }, provider.sent().toString())
+        assertEquals(3, result.segments.size)
+    }
+
+    @Test
     fun onlyChangedLinesAreSentWhenAChapterIsRevisedOrReadFromAnotherSource() = runBlocking<Unit> {
         val (_, service) = fixture()
         val provider = PivotProvider()

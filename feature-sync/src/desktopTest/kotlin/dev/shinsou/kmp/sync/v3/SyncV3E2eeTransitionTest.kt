@@ -712,7 +712,7 @@ class SyncV3E2eeTransitionTest {
             assertEquals(listOf("Title 0", "Title 1"), b.favorites())
             // Title 0's record is gone from the server (purged); both devices still hold it, unedited.
             val purged = libraryKeys(server).first { key -> server.accountRecords("alice").getValue(SyncKinds.LIBRARY to key).fields.isNotEmpty() }
-            server.purgeRecord("alice", SyncKinds.LIBRARY, purged)
+            server.loseRecord("alice", SyncKinds.LIBRARY, purged)
             val recovery = a.service.e2ee.prepareTransition(E2eeMode.Standard).also { assertIs<E2eeTransitionPhase.Finalized>(a.service.e2ee.startTransition(it)) }.recoveryKey
 
             assertFalse(purged in libraryKeys(server), "not written back from the staged copy")

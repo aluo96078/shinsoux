@@ -64,7 +64,11 @@ public object LwwMerge {
         }
     }
 
-    public fun merge(state: RecordState?, push: PushInput, nowMillis: Long): MergeOutcome {
+    /**
+     * [maxFieldsBytes]: what the server accepts for the fields a record has after the push; a plaintext account's limit unless told otherwise (an
+     * encrypted account's values are envelopes, held to `E2eeLimits.MAX_ENCRYPTED_FIELDS_BYTES`, ADR-0015).
+     */
+    public fun merge(state: RecordState?, push: PushInput, nowMillis: Long, maxFieldsBytes: Int = SyncFieldsBudget.SERVER_MAX_BYTES): MergeOutcome {
         validate(push, nowMillis)?.let { return MergeOutcome.Rejected(it, state) }
 
         val base = state ?: RecordState()
@@ -88,10 +92,12 @@ public object LwwMerge {
             fields.entries.removeAll { compare(it.value.clock, floor) <= 0 }
         }
         val merged = RecordState(fields, deleted, cleared)
-        return if (state != null && merged == state) MergeOutcome.Unchanged(state) else if (state == null && merged == RecordState()) {
-            MergeOutcome.Unchanged(null)
-        } else {
-            MergeOutcome.Applied(merged)
+        return when {
+            // The server counts the fields the record would have after the push, as it encodes them (internal/lww/lww.go: MaxFieldsBytes).
+            SyncFieldsBudget.encodedSize(fields.mapValues { it.value.value }) > maxFieldsBytes -> MergeOutcome.Rejected("invalid_record", state)
+            state != null && merged == state -> MergeOutcome.Unchanged(state)
+            state == null && merged == RecordState() -> MergeOutcome.Unchanged(null)
+            else -> MergeOutcome.Applied(merged)
         }
     }
 

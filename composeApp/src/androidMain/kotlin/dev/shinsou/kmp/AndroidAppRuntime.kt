@@ -109,6 +109,7 @@ internal class AndroidAppRuntime private constructor(context: Context) {
                 composition.backgroundDownloads.status
                     .collect { progress -> AndroidBackgroundDownloads.publish(applicationContext, progress, strings()) }
             }
+            AndroidLocalWork.attach(applicationContext, scope) { strings() }
         }
         if (!started.compareAndSet(false, true)) return
         try {

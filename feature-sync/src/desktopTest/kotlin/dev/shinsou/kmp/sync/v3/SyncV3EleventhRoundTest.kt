@@ -88,7 +88,7 @@ class SyncV3EleventhRoundTest {
             b.service.e2ee.enable(E2eeMode.Standard)
             val recovery = b.service.e2ee.rotate()
             val favourites = a.favorites()
-            server.accountRecords("alice").keys.filter { it.first == SyncKinds.LIBRARY }.forEach { server.purgeRecord("alice", it.first, it.second) }
+            server.accountRecords("alice").keys.filter { it.first == SyncKinds.LIBRARY }.forEach { server.loseRecord("alice", it.first, it.second) }
             val old = """{"id":"old-commit","serverUrl":"${a.url()}","userId":"${a.userId()}","from":"none","to":"e2ee","fromEpoch":0,"toEpoch":1,
                 |"phase":"committing","createdAtMillis":1}""".trimMargin()
             a.store.setMeta("e2ee.transition", old)

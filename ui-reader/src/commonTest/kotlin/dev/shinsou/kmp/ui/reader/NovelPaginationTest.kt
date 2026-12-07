@@ -256,6 +256,45 @@ class NovelPaginationTest {
     }
 
     @Test
+    fun aBackwardJumpIntoAnUnmeasuredSectionLandsOnTheOffsetNotOnItsLastPage() {
+        val text = "x".repeat(100_000)
+        val starts = IntArray(20) { it * 5_000 }
+        val pagination = NovelSectionedPagination(text, starts, FixedPages(200, lastFrom = starts[4], lastPageChars = 100), focusOffsetUtf16 = 95_000)
+        // A heading near the start of the last placeholder of section 4, which is still a run of placeholders.
+        val last = pagination.pages.last { it is NovelVisualPage.Pending && it.sectionIndex == 4 } as NovelVisualPage.Pending
+        val target = last.sourceStartUtf16 + 50
+        val pending = last
+        assertEquals(4, pending.sectionIndex)
+        // reveal alone would arrive at the section's end for a backward jump.
+        val other = NovelSectionedPagination(text, starts, FixedPages(200, lastFrom = starts[4], lastPageChars = 100), focusOffsetUtf16 = 95_000)
+        val estimate = other.reveal(other.pages.first { it is NovelVisualPage.Pending && it.sourceStartUtf16 == pending.sourceStartUtf16 } as NovelVisualPage.Pending, backward = true)
+        assertTrue(estimate > target, "the estimated arrival is past the heading: $estimate, target $target, last $last")
+        assertEquals(target, novelOffsetJumpLanding(pagination, pending, target, fromOffsetUtf16 = 95_000))
+    }
+
+    @Test
+    fun aForwardJumpToAMiddleHeadingOfAnUnmeasuredSectionLandsOnIt() {
+        val text = "x".repeat(100_000)
+        val starts = IntArray(20) { it * 5_000 }
+        val pagination = NovelSectionedPagination(text, starts, FixedPages(200), focusOffsetUtf16 = 0)
+        val target = starts[12] + 3_300
+        val pending = assertIs<NovelVisualPage.Pending>(pagination.pages.first { it.sourceStartUtf16 <= target && it.sourceEndUtf16 > target })
+        assertEquals(target, novelOffsetJumpLanding(pagination, pending, target, fromOffsetUtf16 = 0))
+        assertTrue(pagination.hasMeasuredPagesAt(target))
+    }
+
+    @Test
+    fun aJumpIntoASectionWithNothingToShowFallsBackToTheSectionPassedTo() {
+        val text = "x".repeat(100_000)
+        val starts = IntArray(20) { it * 5_000 }
+        val pagination = NovelSectionedPagination(text, starts, FixedPages(200, emptyFrom = setOf(starts[7])), focusOffsetUtf16 = 0)
+        val target = starts[7] + 100
+        val pending = assertIs<NovelVisualPage.Pending>(pagination.pages.first { it.sourceStartUtf16 <= target && it.sourceEndUtf16 > target })
+        val landing = novelOffsetJumpLanding(pagination, pending, target, fromOffsetUtf16 = 0)
+        assertTrue(landing >= starts[8] && landing < starts[9], "passed over to section 8, not $landing")
+    }
+
+    @Test
     fun aTurnBackIntoASectionShownAsOnePageEntersItAtItsEnd() {
         // Section 1 was listed as 5 placeholders; its estimate has shrunk to one page shown.
         val numbering = NovelPageNumbering(intArrayOf(3, 5, 4), intArrayOf(3, 1, 4))

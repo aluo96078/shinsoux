@@ -543,7 +543,13 @@ private class AndroidEpubBrowserState(
         onReaderTap: (ReaderTapAction) -> Unit,
         onError: (String) -> Unit,
     ) {
-        if (!documentReady || closed || !documentState.canSampleViewport) return
+        if (closed) return
+        val fallback = epubBrowserFallbackTapAction(horizontalFraction)
+        if (!documentReady || !documentState.canSampleViewport) {
+            // The page cannot be asked yet: the middle zone still toggles the chrome.
+            fallback?.let(onReaderTap)
+            return
+        }
         val request = documentState.activeRequest
         val activeConfiguration = configuration
         evaluateAction(
@@ -556,7 +562,11 @@ private class AndroidEpubBrowserState(
             ),
             onLocator = onLocator,
             onReaderTap = onReaderTap,
-            onError = onError,
+            // A page that answers with nothing readable must not lose a middle-zone tap.
+            onError = { message ->
+                fallback?.let(onReaderTap)
+                onError(message)
+            },
         )
     }
 

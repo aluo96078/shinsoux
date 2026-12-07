@@ -1,7 +1,7 @@
 /*
  * ADR-0002 S1 (e) test variant of plugins/zh.komiic.js: every request goes through the asynchronous
  * bridge.net.fetch and the hooks are async. Its output must equal the synchronous original
- * (SandboxOfficialParityTest). Not a shipped artifact.
+ * (SandboxCorpusParityTest). Not a shipped artifact.
  */
 /*
  * Shinsou extension content v2 executable artifact.

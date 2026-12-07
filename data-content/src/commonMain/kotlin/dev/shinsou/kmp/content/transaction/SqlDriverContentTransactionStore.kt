@@ -31,6 +31,9 @@ import dev.shinsou.kmp.domain.content.BlobRef
 import dev.shinsou.kmp.domain.content.immutableListOf
 import dev.shinsou.kmp.domain.model.Publication
 import dev.shinsou.kmp.domain.model.PublicationKey
+import dev.shinsou.kmp.domain.model.PublicationUnit
+import dev.shinsou.kmp.domain.model.UnitKey
+import dev.shinsou.kmp.content.PublicationUnitRead
 import dev.shinsou.kmp.domain.model.RightsGrantRef
 import dev.shinsou.kmp.rights.RightsGrant
 import kotlinx.serialization.json.Json
@@ -115,6 +118,13 @@ public class SqlDriverContentTransactionStore<D : Any>(
             sql.failureInjection = value
         }
 
+    /** With [failureInjection]: the failure is an [OutOfMemoryError]. */
+    public var failureInjectionOutOfMemory: Boolean
+        get() = sql.failureInjectionOutOfMemory
+        set(value) {
+            sql.failureInjectionOutOfMemory = value
+        }
+
     /**
      * Reads the complete durable SQL authority on every access.
      *
@@ -173,6 +183,34 @@ public class SqlDriverContentTransactionStore<D : Any>(
                 check(it.key == key) { "Publication key/body mismatch" }
             }
         }
+    }
+
+    /**
+     * One unit's row and the outline row of its publication: nothing else is decoded, however many
+     * units the publication has. Verified against each other as [findPublicationDirect] verifies
+     * the whole graph.
+     */
+    public fun findPublicationUnitDirect(unitKey: UnitKey): PublicationUnitRead? = withTransactionLock {
+        unitKey.validate()
+        tables.publications.findUnit(unitKey)
+    }
+
+    /**
+     * One unit's row, checked against the unit of [outline] the caller read: no other row is read
+     * (see [dev.shinsou.kmp.content.PublicationStore.readUnit]). Null when the outline has no such unit.
+     */
+    public fun readPublicationUnitDirect(outline: Publication, unitKey: UnitKey): PublicationUnit? = withTransactionLock {
+        unitKey.validate()
+        outline.acquisitions.firstOrNull { owner -> owner.units.any { it.key == unitKey } }
+            ?.let { acquisition -> tables.publications.readUnit(unitKey, acquisition) }
+    }
+
+    /**
+     * The publications whose acquisitions carry [evidence] ([dev.shinsou.kmp.domain.model.Acquisition.sourceEvidence]), each read whole, in key order: the
+     * lookup is an index, so only the hits are read, however many publications the library has.
+     */
+    public fun findPublicationsBySourceEvidenceDirect(evidence: String): List<Publication> = withTransactionLock {
+        tables.publications.publicationKeysBySourceEvidence(evidence).mapNotNull { key -> tables.publications.findPublication(key) }
     }
 
     /** Every publication's outline row, in stable portable-id order. */
@@ -594,6 +632,8 @@ public class SqlDriverContentTransactionStore<D : Any>(
                     fingerprint = fingerprint,
                     result = result,
                     receipts = batch.receipts,
+                    // A commit of manifests kept in metadata blobs (docs/architecture/0011 section 6.2) writes its receipts in parts.
+                    inParts = batch.attachments.any { it.manifest.hasExternalMetadata },
                 )
                 sql.maybeFail(ContentTransactionFailurePoint.AFTER_JOURNAL_WRITE)
                 result

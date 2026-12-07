@@ -39,7 +39,7 @@ class SyncV3DeferredHoldTest {
         val unidentifiable = local[1]
         val lost = local[2]
         server.tamperField("alice", SyncKinds.LIBRARY, wireOf.getValue(unidentifiable), SyncCipher.IDENT_FIELD)
-        server.purgeRecord("alice", SyncKinds.LIBRARY, wireOf.getValue(lost))
+        server.loseRecord("alice", SyncKinds.LIBRARY, wireOf.getValue(lost))
         a.store.clearRemoteKeys()
         assertTrue(keys.size >= 3)
         a.oweReconciliation(ReconcileReason.Commit)
@@ -152,7 +152,7 @@ class SyncV3DeferredHoldTest {
             s.a.sync()
             assertEquals(1, s.a.store.unconfirmedCount())
             // The record nobody can identify is gone from the server too: the next round is not deferred.
-            s.server.purgeRecord("alice", SyncKinds.LIBRARY, s.unidentifiedWire)
+            s.server.loseRecord("alice", SyncKinds.LIBRARY, s.unidentifiedWire)
 
             assertTrue(s.a.service.e2ee.retryReconcile())
 

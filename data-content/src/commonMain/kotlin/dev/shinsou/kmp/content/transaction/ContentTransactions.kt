@@ -14,6 +14,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import dev.shinsou.kmp.domain.content.BlobRef
+import dev.shinsou.kmp.domain.content.ContentManifest
 import dev.shinsou.kmp.domain.content.deepImmutableSnapshot
 import dev.shinsou.kmp.domain.content.immutableListOf
 import dev.shinsou.kmp.content.blob.BlobPublishReceipt
@@ -46,11 +47,34 @@ public data class ContentPublicationMutation(val publication: Publication) {
 
     public val publicationKey: PublicationKey get() = publication.key
 
-    internal fun deepImmutableSnapshot(): ContentPublicationMutation = ContentPublicationMutation(
-        CANONICAL_JSON.decodeFromString(
-            Publication.serializer(),
-            CANONICAL_JSON.encodeToString(Publication.serializer(), publication),
-        ),
+    internal fun deepImmutableSnapshot(): ContentPublicationMutation = ContentPublicationMutation(publication.deepSnapshot())
+}
+
+/**
+ * A copy of [this] that shares nothing with it: its structure and then each manifest, one at a time through the codec. The
+ * publication of a book of thousands of chapters is not made one string of JSON (docs/architecture/0011 stage S4: that string
+ * and its builder were several times the size of the manifests, the largest allocation of a commit).
+ */
+private fun Publication.deepSnapshot(): Publication {
+    val outline = CANONICAL_JSON.decodeFromString(
+        Publication.serializer(),
+        CANONICAL_JSON.encodeToString(Publication.serializer(), withoutManifestRevisions()),
+    )
+    return outline.copy(
+        acquisitions = outline.acquisitions.mapIndexed { acquisitionIndex, acquisition ->
+            acquisition.copy(
+                units = acquisition.units.mapIndexed { unitIndex, unit ->
+                    unit.copy(
+                        manifestRevisions = acquisitions[acquisitionIndex].units[unitIndex].manifestRevisions.map { manifest ->
+                            CANONICAL_JSON.decodeFromString(
+                                ContentManifest.serializer(),
+                                CANONICAL_JSON.encodeToString(ContentManifest.serializer(), manifest),
+                            )
+                        },
+                    )
+                },
+            )
+        },
     )
 }
 
@@ -518,19 +542,25 @@ public class ContentCommitBatch<D : Any>(
     replicaReplacement: ContentPublicationReplicaReplacement? = null,
     public val unrepresentableDraftPolicy: UnrepresentableDraftPolicy = UnrepresentableDraftPolicy.REJECT,
     public val semantics: ContentCommitSemantics = ContentCommitSemantics.MERGE_IMMUTABLE,
+    /**
+     * Whether [attachments] and [publications] are deep-snapshotted, as every batch's are. False only for a caller that made
+     * them for this batch and never changes or shares them again (the graph of a book of thousands of chapters, of which a
+     * second and a third copy are most of a commit's memory: docs/architecture/0011 stage S4).
+     */
+    snapshotGraph: Boolean = true,
 ) {
     public val commitId: String = commitId.also { requireSafeTransactionKey(it, "Content commit id") }
     public val receipts: List<BlobPublishReceipt> = immutableListOf(receipts)
     /** Attachments are deep-snapshotted before the batch becomes observable to a store. */
     public val attachments: List<ManifestAttachment> = immutableListOf(
-        attachments.map(ManifestAttachment::deepImmutableSnapshot),
+        if (snapshotGraph) attachments.map(ManifestAttachment::deepImmutableSnapshot) else attachments,
     )
     public val metadata: List<ContentMetadataMutation> = immutableListOf(metadata)
     public val aliases: List<ContentAliasMutation> = immutableListOf(aliases)
     public val outbox: List<D> = immutableListOf(outbox)
     public val migrations: List<ContentMigrationLedgerMutation> = immutableListOf(migrations)
     public val publications: List<ContentPublicationMutation> = immutableListOf(
-        publications.map(ContentPublicationMutation::deepImmutableSnapshot),
+        if (snapshotGraph) publications.map(ContentPublicationMutation::deepImmutableSnapshot) else publications,
     )
     public val auxiliaryAttachments: List<AuxiliaryBlobAttachment> = immutableListOf(
         auxiliaryAttachments.map(AuxiliaryBlobAttachment::deepImmutableSnapshot),
@@ -810,6 +840,10 @@ private fun isImmutableAcquisitionGraphExtension(
     ) {
         return false
     }
+    // The plan a split text was cut by is part of what it is, as its units are.
+    if (!sameSplitPlanJson(durable.splitPlanJson, candidate.splitPlanJson)) return false
+    // As is where an image publication's pages came from.
+    if (durable.sourceEvidence != candidate.sourceEvidence) return false
     val candidateUnits = candidate.units.associateBy(PublicationUnit::key)
     if (!candidateUnits.keys.containsAll(durable.units.map(PublicationUnit::key))) return false
     val unitsAreExtensions = durable.units.all { previous ->
@@ -991,4 +1025,15 @@ internal fun requireSafeTransactionKey(value: String, label: String) {
     require(value.none(Char::isISOControl) && value.none(Char::isWhitespace)) {
         "$label contains unsafe characters"
     }
+}
+
+/**
+ * Whether two stored split plans are the same cut: equal, or equal but for the title hint they were found under and the file they come from (the hint is no part of what a plan is,
+ * [dev.shinsou.kmp.content.acquisition.TextSplitPlan.digest]: the file of the same chapters imported under another name has the plan it had).
+ */
+private fun sameSplitPlanJson(durable: String?, candidate: String?): Boolean {
+    fun cut(json: String?) = json?.let { runCatching { dev.shinsou.kmp.content.acquisition.TextSplitPlan.fromCanonicalJson(it) }.getOrNull() }?.withoutNotes()
+    if (durable == candidate) return true
+    val first = cut(durable)
+    return first != null && first == cut(candidate)
 }

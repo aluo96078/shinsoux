@@ -411,7 +411,7 @@ class SyncV3E2eeSettleTest {
             assertTrue(b.service.e2ee.epochChangeUnverified.value, "still shown after a restart")
 
             // A 410 for a cursor that is too old, the epoch the same: nothing is pruned while it is undecided.
-            server.purgeRecord("alice", SyncKinds.LIBRARY, libraryKeys(server).first())
+            server.loseRecord("alice", SyncKinds.LIBRARY, libraryKeys(server).first())
             server.raiseFloor("alice")
             assertTrue(b.sync())
             assertEquals(2, b.favorites().size)

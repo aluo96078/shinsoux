@@ -18,14 +18,66 @@ import okio.Buffer
 import okio.HashingSink
 import okio.blackholeSink
 
-/** One already-bounded local image. Paths are identity hints only and are never persisted as handles. */
-public class LocalImagePageSource(
+/** What gives the bytes of a [LocalImagePageSource]: the body of a page that is in memory, or one read out of an archive each time it is asked for. */
+private sealed interface LocalImageBody {
+    val byteSize: Int
+
+    /** Gives the body to [consume] in slices, in order; a slice is the consumer's to keep. */
+    fun forEachChunk(cancellationCheckpoint: () -> Unit, consume: (ByteArray) -> Unit)
+}
+
+private class InMemoryImageBody(private val body: ByteArray) : LocalImageBody {
+    override val byteSize: Int get() = body.size
+
+    override fun forEachChunk(cancellationCheckpoint: () -> Unit, consume: (ByteArray) -> Unit) {
+        var offset = 0
+        while (offset < body.size) {
+            cancellationCheckpoint()
+            val count = minOf(LOCAL_IMAGE_COPY_CHUNK_BYTES, body.size - offset)
+            consume(body.copyOfRange(offset, offset + count))
+            offset += count
+        }
+        cancellationCheckpoint()
+    }
+}
+
+/** A body that is not held: [produce] gives all [byteSize] bytes of it, in slices, each time it is called (an archive entry expanded). */
+private class StreamedImageBody(override val byteSize: Int, private val produce: (ImageSliceSink) -> Unit) : LocalImageBody {
+    override fun forEachChunk(cancellationCheckpoint: () -> Unit, consume: (ByteArray) -> Unit) {
+        var given = 0L
+        produce(
+            ImageSliceSink { buffer, offset, count ->
+                cancellationCheckpoint()
+                given += count
+                check(given <= byteSize) { "A streamed local image gave more than its size" }
+                consume(buffer.copyOfRange(offset, offset + count))
+            },
+        )
+        check(given == byteSize.toLong()) { "A streamed local image gave less than its size" }
+        cancellationCheckpoint()
+    }
+}
+
+/** Takes a slice of a streamed page: [buffer] is only valid during the call. */
+public fun interface ImageSliceSink {
+    public fun accept(buffer: ByteArray, offset: Int, count: Int)
+}
+
+/**
+ * One already-bounded local image. Paths are identity hints only and are never persisted as handles. The body is held ([LocalImagePageSource]) or,
+ * for a page of an archive too large to hold whole ([streamed]), expanded from the archive each time it is read: hashed once, published once.
+ */
+public class LocalImagePageSource private constructor(
     public val logicalName: String,
     public val mediaType: String,
-    bytes: ByteArray,
-    cancellationCheckpoint: () -> Unit = {},
+    private val body: LocalImageBody,
 ) {
-    private val body: ByteArray = bytes.copyWithCancellationCheckpoints(cancellationCheckpoint)
+    public constructor(
+        logicalName: String,
+        mediaType: String,
+        bytes: ByteArray,
+        cancellationCheckpoint: () -> Unit = {},
+    ) : this(logicalName, mediaType, InMemoryImageBody(bytes.copyWithCancellationCheckpoints(cancellationCheckpoint)))
 
     init {
         require(logicalName.isNotBlank() && logicalName.length <= MAX_LOGICAL_NAME_CHARS) {
@@ -33,14 +85,26 @@ public class LocalImagePageSource(
         }
         require(logicalName.none(Char::isISOControl)) { "Local image logical name contains control characters" }
         require(mediaType in SUPPORTED_LOCAL_IMAGE_MEDIA_TYPES) { "Unsupported local image media type: $mediaType" }
-        require(body.isNotEmpty()) { "Local image body is empty" }
+        require(body.byteSize > 0) { "Local image body is empty" }
     }
 
-    public val byteSize: Int get() = body.size
+    public val byteSize: Int get() = body.byteSize
+
+    /** The same page under another name (the body is shared, not read): how a title an earlier version made of an archive is refilled by its own names. */
+    public fun withLogicalName(name: String): LocalImagePageSource = LocalImagePageSource(name, mediaType, body)
+
+    /** The whole body as an array: for a streamed page this reads it all into memory, which only a caller that needs the page whole does. */
     public fun copyBytes(): ByteArray = copyBytes(cancellationCheckpoint = {})
 
-    internal fun copyBytes(cancellationCheckpoint: () -> Unit): ByteArray =
-        body.copyWithCancellationCheckpoints(cancellationCheckpoint)
+    internal fun copyBytes(cancellationCheckpoint: () -> Unit): ByteArray {
+        val output = ByteArray(body.byteSize)
+        var offset = 0
+        body.forEachChunk(cancellationCheckpoint) { chunk ->
+            chunk.copyInto(output, offset)
+            offset += chunk.size
+        }
+        return output
+    }
 
     public fun sha256Hex(cancellationCheckpoint: () -> Unit): String {
         val hashing = HashingSink.sha256(blackholeSink())
@@ -61,14 +125,20 @@ public class LocalImagePageSource(
         cancellationCheckpoint: () -> Unit,
         consume: (ByteArray) -> Unit,
     ) {
-        var offset = 0
-        while (offset < body.size) {
-            cancellationCheckpoint()
-            val count = minOf(LOCAL_IMAGE_COPY_CHUNK_BYTES, body.size - offset)
-            consume(body.copyOfRange(offset, offset + count))
-            offset += count
-        }
-        cancellationCheckpoint()
+        body.forEachChunk(cancellationCheckpoint, consume)
+    }
+
+    public companion object {
+        /**
+         * A page of [byteSize] bytes that is not held: [produce] expands all of it into the sink it is given, each time it is called (it checks
+         * the size and the checksum of the entry it reads). One page in memory at a time is all an import of a large archive needs.
+         */
+        public fun streamed(
+            logicalName: String,
+            mediaType: String,
+            byteSize: Int,
+            produce: (ImageSliceSink) -> Unit,
+        ): LocalImagePageSource = LocalImagePageSource(logicalName, mediaType, StreamedImageBody(byteSize, produce))
     }
 }
 
@@ -92,6 +162,8 @@ public data class ImageSequenceAcquisitionRequest(
     val packageKind: LocalPackageKind,
     val progression: ImageProgression = ImageProgression.LEFT_TO_RIGHT,
     val layout: ImageLayout = ImageLayout.PAGE,
+    /** What the pages' archive was, independent of the code page of its names ([dev.shinsou.kmp.domain.model.Acquisition.sourceEvidence]); null for none. */
+    val sourceEvidence: String? = null,
 )
 
 public data class ImageSequenceAcquisitionMetadata(
@@ -195,6 +267,7 @@ public class ImageSequenceAcquisitionService(
             units = listOf(unit),
             contentRevision = target.contentRevision,
             acquiredAtEpochMillis = target.acquiredAtEpochMillis,
+            sourceEvidence = request.sourceEvidence,
         )
         return ContentAcquisitionResult(
             publicationDraft = Publication(

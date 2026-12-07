@@ -246,7 +246,6 @@ class EpubAcquisitionServiceTest {
             fixture().replaceBody("OPS/package.opf", wrongPackageRoot.encodeToByteArray()),
             fixture().replaceBody("OPS/package.opf", wrongManifest.encodeToByteArray()),
             fixture().replaceBody("OPS/package.opf", wrongSpine.encodeToByteArray()),
-            fixture().replaceBody("OPS/package.opf", wrongDc.encodeToByteArray()),
             fixture().replaceBody("OPS/nav.xhtml", wrongNavRoot.encodeToByteArray()),
             fixture().replaceBody("OPS/nav.xhtml", wrongNav.encodeToByteArray()),
             fixture().replaceBody("OPS/nav.xhtml", wrongAnchor.encodeToByteArray()),
@@ -266,6 +265,15 @@ class EpubAcquisitionServiceTest {
             assertEquals(0, store.delegate.pendingReceiptCount)
             assertEquals(0, store.beginStageCount)
         }
+
+        // Dublin Core in a foreign namespace is not Dublin Core: none of it is read. A book without an identifier is still
+        // readable (docs/reports/0013 section 4.10), so the package is accepted with no identifier, title or language of its own.
+        val spoofedDc = EpubAcquisitionService(CountingContentBlobStore(), extractor(
+            fixture().replaceBody("OPS/package.opf", wrongDc.encodeToByteArray()),
+        )).acquire(EpubAcquisitionRequest(target(), "archive".encodeToByteArray()))
+        val spoofedMetadata = assertIs<ContentRepresentation.EpubSpine>(spoofedDc.representation).packageGraph.packageMetadata
+        assertEquals(null, spoofedMetadata?.uniqueIdentifier)
+        assertEquals(null, spoofedDc.metadata.title)
     }
 
     @Test

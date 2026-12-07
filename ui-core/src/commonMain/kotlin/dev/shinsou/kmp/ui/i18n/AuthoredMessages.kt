@@ -59,6 +59,7 @@ private val authoredMessageKeys: Map<String, StringKey> = mapOf(
     "The checksummed content archive could not be created." to StringKey.THE_CHECKSUMMED_CONTENT_ARCHIVE_COULD_NOT_BE,
     "The selected content archive could not be inspected safely." to StringKey.THE_SELECTED_CONTENT_ARCHIVE_COULD_NOT_BE,
     "The selected content archive failed format or checksum validation." to StringKey.THE_SELECTED_CONTENT_ARCHIVE_FAILED_FORMAT_OR,
+    "This backup was made by a newer version of Shinsou X. Update the app, then try again." to StringKey.BACKUP_NEWER_FORMAT,
     "The selected file is not an importable ShuYue v1 backup." to StringKey.THE_SELECTED_FILE_IS_NOT_AN_IMPORTABLE,
     "The sync-aware content restore did not commit." to StringKey.THE_SYNC_AWARE_CONTENT_RESTORE_DID_NOT,
     "The transactional ShuYue import did not complete." to StringKey.THE_TRANSACTIONAL_SHUYUE_IMPORT_DID_NOT_COMPLETE,

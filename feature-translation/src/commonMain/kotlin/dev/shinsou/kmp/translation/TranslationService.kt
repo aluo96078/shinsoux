@@ -73,6 +73,12 @@ public class TranslationService(
         private val provider: TranslationProvider,
     ) {
         val sources: List<String> = TranslationText.segments(request.text)
+
+        /**
+         * A line as it is sent to a provider: trimmed, and without the object characters that stand for pictures in a rich text
+         * (docs/architecture/0010 section 3.5), which the picture's place in the text is not worth sending for.
+         */
+        private fun sent(line: String): String = line.trim().replace(OBJECT_REPLACEMENT_CHARACTER, "")
         private val glossary = memory.glossary(request.workKey, request.to).let { if (it.isEmpty()) TranslationGlossary.EMPTY else TranslationGlossary(it) }
 
         /**
@@ -80,7 +86,7 @@ public class TranslationService(
          * or the line itself once the engine is known to lose the codes in it.
          */
         val inputs: MutableList<String> = sources.mapTo(ArrayList()) {
-            if (it.isBlank() || request.keep(it)) "" else glossary.protect(it.trim())
+            if (it.isBlank() || request.keep(it)) "" else glossary.protect(sent(it))
         }
         val outputs: Array<String?> = arrayOfNulls(sources.size)
         val translatable: Int = inputs.count { it.isNotEmpty() }
@@ -96,7 +102,7 @@ public class TranslationService(
 
         fun pending(): List<Int> = inputs.indices.filter { inputs[it].isNotEmpty() && outputs[it] == null }
 
-        private fun protected(index: Int): Boolean = inputs[index] != sources[index].trim()
+        private fun protected(index: Int): Boolean = inputs[index] != sent(sources[index])
 
         /**
          * Memory identity of a line at any hop. Lines carrying glossary codes have their own
@@ -123,7 +129,7 @@ public class TranslationService(
                 val retry = ArrayList<Int>()
                 round.forEachIndexed { position, index ->
                     when (val result = results[position]) {
-                        null -> { inputs[index] = sources[index].trim(); retry += index }
+                        null -> { inputs[index] = sent(sources[index]); retry += index }
                         "" -> Unit
                         else -> { outputs[index] = result; filled++ }
                     }
@@ -164,7 +170,7 @@ public class TranslationService(
                 val retry = ArrayList<Int>()
                 round.forEachIndexed { position, index ->
                     when (val result = results[position]) {
-                        null -> { inputs[index] = sources[index].trim(); retry += index }
+                        null -> { inputs[index] = sent(sources[index]); retry += index }
                         "" -> Unit
                         else -> { outputs[index] = result; done++ }
                     }
@@ -280,3 +286,5 @@ public class TranslationService(
         const val CODES_LOST = "\u0001codes-lost"
     }
 }
+
+private const val OBJECT_REPLACEMENT_CHARACTER: String = "\uFFFC"
