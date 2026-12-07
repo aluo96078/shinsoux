@@ -1503,7 +1503,7 @@ class PluginSubsystemTest {
         }
         val failure = assertFailsWith<IllegalStateException> { fixture.browse.logoutSource(123) }
         assertEquals("the source could not sign out", failure.message)
-        assertTrue(failure.suppressed.any { it.message == "storage could not renew" }, "the session failure is kept with it")
+        assertTrue(failure.suppressedExceptions.any { it.message == "storage could not renew" }, "the session failure is kept with it")
     }
 
     @Test
@@ -1519,7 +1519,7 @@ class PluginSubsystemTest {
         }
         val failure = assertFailsWith<IllegalStateException> { fixture.browse.logoutSource(123) }
         assertEquals("the source could not sign out", failure.message)
-        assertTrue(failure.suppressed.any { it.message == "storage could not clear" })
+        assertTrue(failure.suppressedExceptions.any { it.message == "storage could not clear" })
         assertTrue(real.cookieSession(123) != signedIn, "the session is ended all the same")
     }
 
@@ -1555,7 +1555,7 @@ class PluginSubsystemTest {
             fixture.browse.setSourceCookie(123, dev.shinsou.kmp.contract.SourceCookie("sid", "account-b", ".source.example"))
         }
         assertEquals("storage could not store the cookie", failure.message)
-        assertTrue(failure.suppressed.any { it.message == "storage could not renew" })
+        assertTrue(failure.suppressedExceptions.any { it.message == "storage could not renew" })
     }
 
     @Test
