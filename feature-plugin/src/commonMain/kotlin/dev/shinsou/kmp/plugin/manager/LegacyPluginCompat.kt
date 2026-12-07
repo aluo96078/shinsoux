@@ -8,6 +8,7 @@ import dev.shinsou.kmp.plugin.v2.ExtensionHostFacadeV2
 import dev.shinsou.kmp.plugin.v2.ExtensionImplementationApi
 import dev.shinsou.kmp.plugin.v2.HostExtensionSourceV2
 import dev.shinsou.kmp.domain.model.ExactPluginSourceTarget
+import dev.shinsou.kmp.plugin.v2.LegacyCompleteChapterLists
 import dev.shinsou.kmp.plugin.v2.LegacyMangaPackageRuntimeV2
 import kotlinx.coroutines.sync.withLock
 import dev.shinsou.kmp.plugin.contracts.CatalogueSource
@@ -82,9 +83,16 @@ internal class LegacyPluginCompat(
                     source.id to sourceKeyFor(pluginId, source.id, source.canonicalSourceId)
                 },
                 declaredContentKindsByLegacyId = declaredContentKinds,
+                completeLists = completeChapterLists,
             )
         }
     }
+
+    // One for every package: a migration's pages each build a new runtime, and read the list page 0 fetched.
+    private val completeChapterLists = LegacyCompleteChapterLists()
+
+    /** An account signed in or out: no page after it is cut from a list fetched before. */
+    suspend fun forgetCompleteChapterLists(): Unit = completeChapterLists.forget()
 
     internal suspend fun sourceWhilePackageLocked(sourceKey: SourceKey): HostExtensionSourceV2? =
         state.extensionRegistryV2.packageFacade(sourceKey.packageId)?.source(sourceKey)
@@ -115,6 +123,7 @@ internal class LegacyPluginCompat(
                         source.id to sourceKeyFor(packageId, source.id, source.canonicalSourceId)
                     },
                     declaredContentKindsByLegacyId = declaredContentKinds,
+                    completeLists = completeChapterLists,
                 )
             }
             if (legacy != null) return@withLock ExtensionHostFacadeV2(legacy).source(target.sourceKey)

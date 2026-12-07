@@ -2,6 +2,7 @@
 
 package dev.shinsou.kmp.plugin.manager
 
+import dev.shinsou.kmp.plugin.server.ServerSourceIdentity
 import dev.shinsou.kmp.crypto.Sha256
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.plugin.v2.ExtensionImplementationApi
@@ -339,6 +340,8 @@ internal class PluginInstaller(
         entry: LegacyExtensionIndexEntry,
     ): List<CatalogueSource> = withContext(defaultDispatcher) {
         state.packageMutationMutex.withLock {
+        // ADR-0014 §4: `host.` package ids belong to the host's own sources (servers), whatever the repository format.
+        require(!ServerSourceIdentity.isHostReserved(entry.pkg)) { "Plugin package ids cannot use the reserved host. prefix" }
         state.invalidateWebChallengeGrants()
         PluginVerifier.validateSafeFileComponent(entry.pkg)
         val manifest = PluginManifest(
@@ -425,11 +428,15 @@ internal class PluginInstaller(
                 // native registry removal detaches the facade before awaiting runtime close.
                 runCatchingCancellable { state.lifecycleMutex.withLock { runtimeLoader.unloadPlugin(pluginId) } }
                     .exceptionOrNull()?.let(::captureCleanup)
-                state.nativeArtifactIdentities.remove(pluginId)
-                state.nativeLifecycleRuntimes.remove(pluginId)
-                state.disabledNativeSources.removeAll { it.packageId == pluginId }
-                runCatchingCancellable { state.extensionRegistryV2.uninstall(pluginId) }
-                    .exceptionOrNull()?.let(::captureCleanup)
+                // A stored `host.` package (ADR-0014 §4) never had a native runtime: the one under that
+                // id, if any, is a server source the host owns, and removing the package leaves it alone.
+                if (!ServerSourceIdentity.isHostReserved(pluginId)) {
+                    state.nativeArtifactIdentities.remove(pluginId)
+                    state.nativeLifecycleRuntimes.remove(pluginId)
+                    state.disabledNativeSources.removeAll { it.packageId == pluginId }
+                    runCatchingCancellable { state.extensionRegistryV2.uninstall(pluginId) }
+                        .exceptionOrNull()?.let(::captureCleanup)
+                }
                 artifacts.forEach { artifact ->
                     runCatchingCancellable { eventGrantAdmission?.revoke(artifact) }
                         .exceptionOrNull()?.let(::captureCleanup)

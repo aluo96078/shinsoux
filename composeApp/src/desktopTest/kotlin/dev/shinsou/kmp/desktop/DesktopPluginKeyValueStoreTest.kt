@@ -1,6 +1,7 @@
 package dev.shinsou.kmp.desktop
 
 import com.sun.jna.NativeLibrary
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -66,6 +67,33 @@ class DesktopPluginKeyValueStoreTest {
             val readsAfterWrite = keychain.readCount
             assertEquals("session-cookie", store.getString(SENSITIVE_KEY))
             assertEquals(readsAfterWrite, keychain.readCount)
+        }
+    }
+
+    @Test
+    fun aValueHoldingHalfOfACharacterIsNeverStoredAsAnotherValue() = runTest {
+        withTemporaryDirectory { directory ->
+            val state = directory.resolve(STATE_FILE)
+            // A plaintext value from before encryption, holding half of an emoji (escaped in the file).
+            val legacy = "{\"$SENSITIVE_KEY\":\"key\\ud83d\"}"
+            Files.writeString(state, legacy, StandardCharsets.UTF_8)
+            val keychain = FakeMasterKeyStore()
+            val store = DesktopPluginKeyValueStore(directory, keychain)
+            // It cannot be stored as it is: unreadable, read as absent, never rewritten into another value.
+            assertEquals(null, store.getString(SENSITIVE_KEY))
+            assertEquals(legacy, Files.readString(state, StandardCharsets.UTF_8))
+            // It never blocks a write of another value, and is gone with it.
+            store.putString("source.1.reader-mode", "pager")
+            assertEquals("pager", DesktopPluginKeyValueStore(directory, keychain).getString("source.1.reader-mode"))
+            assertFalse("ud83d" in Files.readString(state, StandardCharsets.UTF_8).lowercase())
+            // A write of such a value is refused and changes nothing.
+            val before = Files.readString(state, StandardCharsets.UTF_8)
+            assertFailsWith<CharacterCodingException> { store.putString(SENSITIVE_KEY, "other\uDE00") }
+            assertFailsWith<IOException> { store.putString("source.1.reader-mode", "other\uDE00") }
+            assertEquals(before, Files.readString(state, StandardCharsets.UTF_8))
+            // A whole emoji is encrypted and read back as it is.
+            store.putString(SENSITIVE_KEY, "key\uD83D\uDE00")
+            assertEquals("key\uD83D\uDE00", DesktopPluginKeyValueStore(directory, keychain).getString(SENSITIVE_KEY))
         }
     }
 

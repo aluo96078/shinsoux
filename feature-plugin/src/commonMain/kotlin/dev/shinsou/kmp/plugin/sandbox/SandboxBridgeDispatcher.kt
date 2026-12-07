@@ -1,10 +1,12 @@
 package dev.shinsou.kmp.plugin.sandbox
 
+import dev.shinsou.kmp.plugin.storage.hostCookieSession
 import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.plugin.storage.PluginCookie
 import dev.shinsou.kmp.plugin.storage.PluginCredential
 import dev.shinsou.kmp.plugin.model.PluginExecutionLimits
 import dev.shinsou.kmp.plugin.network.PluginHttpRequest
+import dev.shinsou.kmp.plugin.network.PluginNetworkClient
 import dev.shinsou.kmp.plugin.network.PluginHttpResponse
 import dev.shinsou.kmp.plugin.storage.PluginJson
 import dev.shinsou.kmp.plugin.model.PluginResourceLimitException
@@ -92,6 +94,11 @@ internal class SandboxBridgeDispatcher(
     private val policy: SandboxBridgePolicy = SandboxBridgePolicy(),
     private val currentGeneration: () -> Long,
     private val nowEpochMillis: () -> Long,
+    /**
+     * For the one-shot login sandbox: the cookie session the host's sign-in owns. Every credential
+     * the script stores or clears is written only while it is current; null writes as before.
+     */
+    signInSession: String? = null,
 ) {
     /** The script's metadata headers, known only after init; set once before any hook runs. */
     @Volatile
@@ -160,37 +167,37 @@ internal class SandboxBridgeDispatcher(
         "httpPostBatch" -> httpPostBatch(args)
         "browserSessionRequest" -> browserSessionRequest(args)
 
-        "getPreference" -> environment.storage.getPreference(sourceId, args.string(0))?.let(::JsonPrimitive) ?: JsonNull
-        "setPreference" -> { environment.storage.setPreference(sourceId, args.string(0), args.string(1)); JsonNull }
+        "getPreference" -> inSignInSession { environment.storage.getPreference(sourceId, args.string(0)) }?.let(::JsonPrimitive) ?: JsonNull
+        "setPreference" -> { setPreference(args.string(0), args.string(1)); JsonNull }
 
         "getCredentialUsername" -> {
             require(PluginRuntimePermission.CREDENTIAL_ACCESS)
-            environment.storage.getCredential(sourceId)?.username?.let(::JsonPrimitive) ?: JsonNull
+            inSignInSession { environment.storage.getCredential(sourceId) }?.username?.let(::JsonPrimitive) ?: JsonNull
         }
         "hasCredential" -> {
             require(PluginRuntimePermission.CREDENTIAL_ACCESS)
-            JsonPrimitive(!environment.storage.getCredential(sourceId)?.username.isNullOrEmpty())
+            JsonPrimitive(!inSignInSession { environment.storage.getCredential(sourceId) }?.username.isNullOrEmpty())
         }
         "getCredentialPassword" -> {
             requireLogin(invocation)
-            environment.storage.getCredential(sourceId)?.password?.let(::JsonPrimitive) ?: JsonNull
+            inSignInSession { environment.storage.getCredential(sourceId) }?.password?.let(::JsonPrimitive) ?: JsonNull
         }
         "setCredential" -> {
             requireLogin(invocation)
-            environment.storage.setCredential(sourceId, PluginCredential(args.string(0), args.string(1)))
+            writeCredential(PluginCredential(args.string(0), args.string(1)))
             JsonNull
         }
-        "clearCredential" -> { requireLogin(invocation); environment.storage.clearCredential(sourceId); JsonNull }
+        "clearCredential" -> { requireLogin(invocation); writeCredential(null); JsonNull }
 
         "getCookie" -> getCookie(args)
         "getCookies" -> getCookies(args)
         "setCookie" -> setCookie(args)
         "deleteCookie" -> {
             require(PluginRuntimePermission.COOKIE_STORAGE)
-            environment.storage.deleteCookie(sourceId, args.string(0), credentialCookieDomain(args.string(1)))
+            deleteCookies(args.string(0), credentialCookieDomain(args.string(1)))
             JsonNull
         }
-        "clearCookies" -> { require(PluginRuntimePermission.COOKIE_STORAGE); environment.storage.clearCookies(sourceId); JsonNull }
+        "clearCookies" -> { require(PluginRuntimePermission.COOKIE_STORAGE); deleteCookies(null, null); JsonNull }
 
         "requestLogin" -> JsonPrimitive(
             // Boolean-valued compatibility API: false is the fail-closed answer.
@@ -205,7 +212,7 @@ internal class SandboxBridgeDispatcher(
 
     private suspend fun httpGet(op: String, args: JsonArray): JsonElement {
         require(PluginRuntimePermission.NETWORK)
-        val response = environment.network.get(
+        val response = network.get(
             sourceId, args.string(0), args.stringMap(1), sourceHeaders = sourceHeaders, referer = referer(),
         )
         return if (op == "httpGetResponse") statusAndBody(response) else JsonPrimitive(response.bodyText())
@@ -213,7 +220,7 @@ internal class SandboxBridgeDispatcher(
 
     private suspend fun httpPost(op: String, args: JsonArray): JsonElement {
         require(PluginRuntimePermission.NETWORK)
-        val response = environment.network.post(
+        val response = network.post(
             sourceId, args.string(0), args.string(1), args.stringMap(2), sourceHeaders = sourceHeaders, referer = referer(),
         )
         return if (op == "httpPostResponse") statusAndBody(response) else JsonPrimitive(response.bodyText())
@@ -221,7 +228,7 @@ internal class SandboxBridgeDispatcher(
 
     private suspend fun httpPostBatch(args: JsonArray): JsonElement {
         require(PluginRuntimePermission.NETWORK)
-        val responses = environment.network.postBatch(
+        val responses = network.postBatch(
             sourceId = sourceId,
             urls = args.stringList(0),
             bodies = args.stringList(1),
@@ -235,6 +242,9 @@ internal class SandboxBridgeDispatcher(
 
     private suspend fun browserSessionRequest(args: JsonArray): JsonElement {
         require(PluginRuntimePermission.BROWSER_CHALLENGE)
+        // A sign-in's or sign-out's request is sent only while its session is current: the browser
+        // session carries the account's cookies, whichever origin it goes to.
+        requirePinnedSessionCurrent()
         val prepared = preparePluginBrowserSessionRequest(
             sourceOrigin = source.baseUrl.orEmpty(),
             allowedOrigins = source.browserSessionOrigins,
@@ -252,6 +262,8 @@ internal class SandboxBridgeDispatcher(
             request = prepared.request,
             resolver = environment.hostResolver,
             allowDeveloperUnpinnedTransport = false, // never for repository code (§5.1)
+            // Again once its address was checked: a sign-in during that lookup stops it too.
+            beforeDispatch = ::requirePinnedSessionCurrent,
         )
         return statusAndBody(response)
     }
@@ -260,7 +272,7 @@ internal class SandboxBridgeDispatcher(
         requireCookieRead()
         val target = credentialUrl(args.string(1))
         val now = nowEpochMillis()
-        return environment.storage.getCookies(sourceId).firstOrNull { it.name == args.string(0) && it.matches(target, now) }
+        return inSignInSession { environment.storage.getCookies(sourceId) }.firstOrNull { it.name == args.string(0) && it.matches(target, now) }
             ?.value?.let(::JsonPrimitive) ?: JsonNull
     }
 
@@ -268,22 +280,52 @@ internal class SandboxBridgeDispatcher(
         requireCookieRead()
         val target = credentialUrl(args.string(0))
         val now = nowEpochMillis()
-        return JsonObject(environment.storage.getCookies(sourceId).filter { it.matches(target, now) }.associate { it.name to JsonPrimitive(it.value) })
+        return JsonObject(inSignInSession { environment.storage.getCookies(sourceId) }.filter { it.matches(target, now) }.associate { it.name to JsonPrimitive(it.value) })
     }
 
     private suspend fun setCookie(args: JsonArray): JsonElement {
         require(PluginRuntimePermission.COOKIE_STORAGE)
-        environment.storage.setCookie(
-            sourceId,
-            PluginCookie(
-                name = args.string(0),
-                value = args.string(1),
-                domain = credentialCookieDomain(args.string(2)),
-                path = args.string(3).ifBlank { "/" },
-                expiresAtEpochMillis = cookieExpiry(args.long(4)),
-            ),
+        val cookie = PluginCookie(
+            name = args.string(0),
+            value = args.string(1),
+            domain = credentialCookieDomain(args.string(2)),
+            path = args.string(3).ifBlank { "/" },
+            expiresAtEpochMillis = cookieExpiry(args.long(4)),
         )
+        val session = sessionPin
+        if (session == null) {
+            environment.storage.setCookie(sourceId, cookie)
+        } else if (!environment.storage.setCookieInSession(sourceId, session, cookie)) {
+            throw Denied()
+        }
         return JsonPrimitive(true)
+    }
+
+    /**
+     * `deleteCookie` ([name] on [domain], every path) or `clearCookies` (both null). In a sign-in
+     * each cookie goes only while the sign-in's session is current, and the session is never moved
+     * on: the sign-in opened it, and a newer one's (another instance's) jar is never touched.
+     */
+    private suspend fun deleteCookies(name: String?, domain: String?) {
+        val session = sessionPin
+        when {
+            session == null && name != null && domain != null -> environment.storage.deleteCookie(sourceId, name, domain)
+            session == null -> environment.storage.clearCookies(sourceId)
+            else -> {
+                // Each cookie in the same step as the session check: none is removed once the session moved on.
+                // The snapshot is checked too, so a superseded attempt is refused even when nothing matches.
+                val doomed = inSignInSession { environment.storage.getCookies(sourceId) }.filter { cookie ->
+                    name == null || cookie.name == name && cookie.domain.equals(domain, ignoreCase = true)
+                }
+                for (cookie in doomed) {
+                    if (!environment.storage.deleteCookieExactInSession(sourceId, session, cookie.name, cookie.domain, cookie.path)) {
+                        throw Denied()
+                    }
+                }
+                // A full clear drops the browser session's User-Agent too, as clearCookies does.
+                if (name == null && !environment.storage.clearWebChallengeUserAgentInSession(sourceId, session)) throw Denied()
+            }
+        }
     }
 
     private fun requestHostEvent(args: JsonArray): JsonElement {
@@ -329,7 +371,7 @@ internal class SandboxBridgeDispatcher(
         val body = (options["body"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.contentOrNull.orEmpty()
         if (method == "GET" && body.isNotEmpty()) throw BadArgument()
         val headers = (options["headers"] as? JsonObject).stringMap()
-        val response = environment.network.execute(
+        val response = network.execute(
             sourceId,
             PluginHttpRequest(method, args.string(0), body.encodeToByteArray(), headers),
             sourceHeaders,
@@ -403,6 +445,69 @@ internal class SandboxBridgeDispatcher(
     }
 
     private class UnknownOperation : Exception()
+    /**
+     * A preference written, in a pinned sign-in's or sign-out's session only while it is current, in
+     * the same step: a superseded one never overwrites what a newer sign-in (a browser import's
+     * token, say) stored.
+     */
+    private suspend fun setPreference(key: String, value: String) {
+        val session = sessionPin
+        if (session == null) environment.storage.setPreference(sourceId, key, value)
+        else if (!environment.storage.setPreferenceInSession(sourceId, session, key, value)) throw Denied()
+    }
+
+    /** [credential] stored (null: cleared), in the sign-in's own session when there is one; refused once it moved on. */
+    private suspend fun writeCredential(credential: PluginCredential?) {
+        val session = sessionPin
+        when {
+            session != null -> if (!environment.storage.setCredentialInCookieSession(sourceId, session, credential)) throw Denied()
+            credential == null -> environment.storage.clearCredential(sourceId)
+            else -> environment.storage.setCredential(sourceId, credential)
+        }
+    }
+
+    /**
+     * The cookie session this dispatcher's steps are held to: a sign-in's own, or (for the length
+     * of [pinnedTo]) a sign-out's. Null for an ordinary call, which uses whichever is current.
+     */
+    @kotlin.concurrent.Volatile
+    private var sessionPin: String? = signInSession
+
+    /** The network, held to [sessionPin] when there is one. */
+    private val network: PluginNetworkClient
+        get() = sessionPin?.let(environment.network::pinnedToCookieSession) ?: environment.network
+
+    /**
+     * Runs [block] (one invocation of the script's logout hook, inside the runtime's sandbox lock so
+     * no other invocation runs meanwhile) with every step of this dispatcher held to [session]: its
+     * requests, cookie changes and credential reads and writes are refused once a newer sign-in
+     * (another instance's) moved the session on.
+     */
+    internal suspend fun <T> pinnedTo(session: String, block: suspend () -> T): T {
+        val before = sessionPin
+        sessionPin = session
+        try {
+            return block()
+        } finally {
+            sessionPin = before
+        }
+    }
+
+    /**
+     * [read], in a sign-in only while its session is still the current one, checked after the read:
+     * every sign-in or sign-out (another instance's too) moves the session on before it stores or
+     * clears, so a value read before an unchanged session is never a newer account's.
+     */
+    private suspend fun <T> inSignInSession(read: suspend () -> T): T {
+        val session = sessionPin ?: return read()
+        return read().also { if (environment.storage.hostCookieSession(sourceId) != session) throw Denied() }
+    }
+
+    /** Refuses ([Denied]) a pinned step once its session moved on. */
+    private suspend fun requirePinnedSessionCurrent() {
+        sessionPin?.let { if (environment.storage.hostCookieSession(sourceId) != it) throw Denied() }
+    }
+
     private class Denied : Exception()
     private class BadArgument : Exception()
 

@@ -1,5 +1,7 @@
 package dev.shinsou.kmp.plugin.network
 
+import dev.shinsou.kmp.plugin.model.PluginRuntimePermission
+import dev.shinsou.kmp.plugin.storage.PermissionFilteredPluginStorage
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
@@ -15,6 +17,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import dev.shinsou.kmp.plugin.storage.InMemoryPluginKeyValueStore
 import dev.shinsou.kmp.plugin.storage.KeyValuePluginStorage
+import dev.shinsou.kmp.plugin.storage.MAX_COOKIES_PER_SOURCE
 import dev.shinsou.kmp.plugin.storage.PluginCookie
 import dev.shinsou.kmp.plugin.storage.PluginStorage
 
@@ -189,6 +192,411 @@ class PluginNetworkSecurityTest {
         }
 
         assertTrue(error.message.orEmpty().contains("HTTPS"))
+    }
+
+    @Test
+    fun aResponseThatArrivesAfterASignOutNeverRestoresTheSession() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        storage.setCookie(9, PluginCookie("sid", "signed-in", "cookie.example"))
+        storage.setCookie(9, PluginCookie("keep", "1", "cookie.example"))
+        var signOutWhileInFlight = true
+        val sentCookies = mutableListOf<String?>()
+        val client = client(storage) { request ->
+            sentCookies += request.headers.entries.firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+            // The user clears the cookies while this request waits for its response.
+            if (signOutWhileInFlight) storage.clearCookies(9)
+            PluginHttpResponse(
+                200,
+                ByteArray(0),
+                mapOf(
+                    "Set-Cookie" to listOf(
+                        "sid=refreshed; Path=/",
+                        "keep=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+                        "extra=planted; Path=/",
+                    ),
+                ),
+            )
+        }
+
+        // The response's cookies belong to the session that was cleared: the request fails rather
+        // than report done what the jar never kept.
+        assertFailsWith<PluginCookieSessionChangedException> { client.execute(9, PluginHttpRequest("GET", "https://cookie.example/refresh")) }
+
+        assertTrue(sentCookies.single().orEmpty().contains("sid=signed-in"), "the request left signed in")
+        assertTrue(storage.getCookies(9).isEmpty(), "the cleared session stays cleared: ${storage.getCookies(9)}")
+
+        // A request sent after the sign-out stores its cookies as usual.
+        signOutWhileInFlight = false
+        client.execute(9, PluginHttpRequest("GET", "https://cookie.example/login"))
+        assertEquals(setOf("sid", "extra"), storage.getCookies(9).map { it.name }.toSet())
+    }
+
+    @Test
+    fun aSignInsClientSendsAndStoresOnlyInTheSessionItsSignInOpened() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        val owned = storage.renewCookieSession(9)
+        // A newer sign-in (another instance's) began and stored its account's cookie.
+        val newer = storage.renewCookieSession(9)
+        assertTrue(storage.setCookieInSession(9, newer, PluginCookie("sid", "account-b", "cookie.example")))
+        val sent = mutableListOf<String>()
+        val client = client(storage) { request ->
+            sent += request.url
+            PluginHttpResponse(200, ByteArray(0), mapOf("Set-Cookie" to listOf("sid=account-a; Path=/")))
+        }
+        // The older sign-in's request is never sent with the newer account's cookie, nor writes its jar.
+        assertFailsWith<PluginCookieSessionChangedException> {
+            client.pinnedToCookieSession(owned).execute(9, PluginHttpRequest("POST", "https://cookie.example/login"))
+        }
+        assertTrue(sent.isEmpty(), "nothing was sent: $sent")
+        assertEquals(listOf("account-b"), storage.getCookies(9).map { it.value })
+        // Pinned to the session that is current, it sends and stores as usual.
+        client.pinnedToCookieSession(newer).execute(9, PluginHttpRequest("POST", "https://cookie.example/login"))
+        assertEquals(listOf("account-a"), storage.getCookies(9).map { it.value })
+        // The policy and storage copies keep the pin.
+        assertFailsWith<PluginCookieSessionChangedException> {
+            client.pinnedToCookieSession(owned).scopedToCredentialOriginsOnly()
+                .execute(9, PluginHttpRequest("POST", "https://cookie.example/login"))
+        }
+        assertFailsWith<PluginCookieSessionChangedException> {
+            client.pinnedToCookieSession(owned).scopedToStorage(storage)
+                .execute(9, PluginHttpRequest("POST", "https://cookie.example/login"))
+        }
+        assertEquals(listOf("account-a"), storage.getCookies(9).map { it.value })
+        // A plugin without COOKIE_STORAGE is held to the pin too: its sign-in request is never sent once superseded.
+        val networkOnly = PermissionFilteredPluginStorage(storage, setOf(PluginRuntimePermission.NETWORK))
+        val noCookies = client(networkOnly) { request ->
+            sent += request.url
+            PluginHttpResponse(200, ByteArray(0))
+        }
+        sent.clear()
+        assertFailsWith<PluginCookieSessionChangedException> {
+            noCookies.pinnedToCookieSession(owned).execute(9, PluginHttpRequest("POST", "https://cookie.example/login"))
+        }
+        assertTrue(sent.isEmpty(), "nothing was sent: $sent")
+        noCookies.pinnedToCookieSession(newer).execute(9, PluginHttpRequest("POST", "https://cookie.example/login"))
+        assertEquals(1, sent.size)
+        // Nor to an origin it may send no credentials to: a superseded sign-in or sign-out sends nothing more.
+        sent.clear()
+        assertFailsWith<PluginCookieSessionChangedException> {
+            client.pinnedToCookieSession(owned).execute(9, PluginHttpRequest("GET", "https://evil.example/"))
+        }
+        assertFailsWith<PluginCookieSessionChangedException> {
+            noCookies.pinnedToCookieSession(owned).execute(9, PluginHttpRequest("GET", "https://evil.example/"))
+        }
+        assertTrue(sent.isEmpty(), "nothing was sent: $sent")
+        client.pinnedToCookieSession(newer).execute(9, PluginHttpRequest("GET", "https://evil.example/"))
+        client.execute(9, PluginHttpRequest("GET", "https://evil.example/"))
+        assertEquals(2, sent.size)
+        // A client that sends no credentials at all is held to its pin too.
+        val withoutCredentials = client(storage, credentialsEnabled = false) { request ->
+            sent += request.url
+            PluginHttpResponse(200, ByteArray(0))
+        }
+        sent.clear()
+        assertFailsWith<PluginCookieSessionChangedException> {
+            withoutCredentials.pinnedToCookieSession(owned).execute(9, PluginHttpRequest("GET", "https://cookie.example/"))
+        }
+        assertTrue(sent.isEmpty(), "nothing was sent: $sent")
+    }
+
+    @Test
+    fun aLoginAnswerWhoseCookieANewerSessionRefusedIsNoSuccess() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        var renewWhileInFlight = true
+        val client = client(storage) {
+            // Another sign-in begins (a new session, the jar kept) while this login waits for its answer.
+            if (renewWhileInFlight) storage.renewCookieSession(9)
+            PluginHttpResponse(200, ByteArray(0), mapOf("Set-Cookie" to listOf("sid=account; Path=/")))
+        }
+
+        assertFailsWith<PluginCookieSessionChangedException> { client.execute(9, PluginHttpRequest("POST", "https://cookie.example/login")) }
+        assertTrue(storage.getCookies(9).isEmpty(), "the refused cookie is not kept: ${storage.getCookies(9)}")
+
+        // A login answered in the session it was sent in succeeds and keeps its cookie.
+        renewWhileInFlight = false
+        assertEquals(200, client.execute(9, PluginHttpRequest("POST", "https://cookie.example/login")).status)
+        assertEquals(listOf("account"), storage.getCookies(9).map { it.value })
+    }
+
+    @Test
+    fun aRedirectFollowedAfterASignOutNeverRestoresTheSession() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        storage.setCookie(9, PluginCookie("sid", "signed-in", "cookie.example"))
+        val client = client(storage) { request ->
+            if (request.url.endsWith("/start")) {
+                // The user clears the cookies while the first hop waits for its response.
+                storage.clearCookies(9)
+                PluginHttpResponse(302, ByteArray(0), mapOf("Location" to listOf("/landing")))
+            } else {
+                PluginHttpResponse(200, ByteArray(0), mapOf("Set-Cookie" to listOf("sid=restored; Path=/")))
+            }
+        }
+
+        // The redirect is not followed in the new session.
+        assertFailsWith<IllegalStateException> { client.execute(9, PluginHttpRequest("GET", "https://cookie.example/start")) }
+
+        assertTrue(storage.getCookies(9).isEmpty(), "no hop of a request sent before the clear writes: ${storage.getCookies(9)}")
+    }
+
+    @Test
+    fun aRedirectNeverReplaysARequestWithAnotherAccountsCookies() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        storage.setCookie(9, PluginCookie("sid", "account-a", "cookie.example"))
+        val hops = mutableListOf<PluginHttpRequest>()
+        val client = client(storage) { request ->
+            hops += request
+            // Account A signs out and account B signs in while A's POST waits for its 307.
+            storage.clearCookies(9)
+            storage.setCookie(9, PluginCookie("sid", "account-b", "cookie.example"))
+            PluginHttpResponse(307, ByteArray(0), mapOf("Location" to listOf("/confirm")))
+        }
+
+        assertFailsWith<IllegalStateException> {
+            client.execute(9, PluginHttpRequest("POST", "https://cookie.example/transfer", body = "amount=1".encodeToByteArray()))
+        }
+        assertEquals(1, hops.size, "A's body is never sent again, least of all with B's cookies")
+    }
+
+    @Test
+    fun aSignOutWhileARedirectReadsTheJarStopsThatHop() = runTest {
+        val real = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        real.setCookie(9, PluginCookie("sid", "account-a", "cookie.example"))
+        var armed = false
+        val storage = object : PluginStorage by real {
+            override suspend fun getCookies(sourceId: Long): List<PluginCookie> {
+                // Account A signs out and B signs in just as the redirect hop reads the jar.
+                if (armed) {
+                    armed = false
+                    real.clearCookies(9)
+                    real.setCookie(9, PluginCookie("sid", "account-b", "cookie.example"))
+                }
+                return real.getCookies(sourceId)
+            }
+        }
+        val hops = mutableListOf<PluginHttpRequest>()
+        val client = client(storage) { request ->
+            hops += request
+            armed = hops.size == 1
+            if (hops.size == 1) PluginHttpResponse(307, ByteArray(0), mapOf("Location" to listOf("/confirm"))) else PluginHttpResponse(200, ByteArray(0), emptyMap())
+        }
+
+        assertFailsWith<IllegalStateException> {
+            client.execute(9, PluginHttpRequest("POST", "https://cookie.example/transfer", body = "amount=1".encodeToByteArray()))
+        }
+        assertEquals(1, hops.size, "the hop that read B's cookies is never sent")
+    }
+
+    @Test
+    fun aSignOutWhileARedirectWaitsForTheRateLimitStopsThatHop() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        storage.setCookie(9, PluginCookie("sid", "account-a", "cookie.example"))
+        // The redirect hop waits for the host's rate limit; account A signs out and B signs in meanwhile.
+        val gate = PerHostRequestGate(
+            PluginRateLimitProvider { PluginRateLimit(1, 1_000L) },
+            nowEpochMillis = { 1_000L },
+            delayMillis = {
+                storage.clearCookies(9)
+                storage.setCookie(9, PluginCookie("sid", "account-b", "cookie.example"))
+            },
+        )
+        val hops = mutableListOf<PluginHttpRequest>()
+        val client = client(storage, gate = gate) { request ->
+            hops += request
+            if (hops.size == 1) PluginHttpResponse(307, ByteArray(0), mapOf("Location" to listOf("/confirm"))) else PluginHttpResponse(200, ByteArray(0), emptyMap())
+        }
+
+        assertFailsWith<IllegalStateException> {
+            client.execute(9, PluginHttpRequest("POST", "https://cookie.example/transfer", body = "amount=1".encodeToByteArray()))
+        }
+        assertEquals(1, hops.size, "the hop queued across the sign-out is never sent")
+    }
+
+    @Test
+    fun aSignInWhileTheFirstHopResolvesStopsIt() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        storage.setCookie(9, PluginCookie("sid", "account-a", "cookie.example"))
+        val sent = mutableListOf<PluginHttpRequest>()
+        val client = PluginNetworkClient(
+            transport = object : PluginHttpTransport {
+                override suspend fun execute(request: PluginHttpRequest) = PluginHttpResponse(200, ByteArray(0), emptyMap()).also { sent += request }
+                override suspend fun executeResolved(request: PluginHttpRequest, resolution: PluginHostResolution) = execute(request)
+            },
+            storage = storage,
+            requestBuilder = PluginRequestBuilder(storage, nowEpochMillis = { 1_000L }),
+            requestGate = PerHostRequestGate(PluginRateLimitProvider { PluginRateLimit(1, 0) }),
+            nowEpochMillis = { 1_000L },
+            policy = PluginNetworkPolicy(requestOrigins = setOf("https://cookie.example"), credentialOrigins = setOf("https://cookie.example")),
+            // Account B signs in (without signing A out) while the host of A's request is looked up.
+            hostResolver = PluginHostResolver {
+                storage.renewCookieSession(9)
+                storage.setCookie(9, PluginCookie("sid", "account-b", "cookie.example"))
+                listOf("93.184.216.34")
+            },
+        )
+        assertFailsWith<IllegalStateException> {
+            client.execute(9, PluginHttpRequest("POST", "https://cookie.example/transfer", body = "amount=1".encodeToByteArray()))
+        }
+        assertTrue(sent.isEmpty(), "A's request is never sent with B's cookies")
+        assertEquals(listOf("account-b"), storage.getCookies(9).map { it.value }, "the sign-in keeps the jar")
+    }
+
+    @Test
+    fun aHopStoppedByASignInNeverCountsAgainstTheHost() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        storage.setCookie(9, PluginCookie("sid", "account-a", "cookie.example"))
+        var signInDuringLookup = true
+        val sent = mutableListOf<PluginHttpRequest>()
+        val client = PluginNetworkClient(
+            transport = object : PluginHttpTransport {
+                override suspend fun execute(request: PluginHttpRequest) = PluginHttpResponse(200, ByteArray(0), emptyMap()).also { sent += request }
+                override suspend fun executeResolved(request: PluginHttpRequest, resolution: PluginHostResolution) = execute(request)
+            },
+            storage = storage,
+            requestBuilder = PluginRequestBuilder(storage, nowEpochMillis = { 1_000L }),
+            requestGate = PerHostRequestGate(PluginRateLimitProvider { PluginRateLimit(1, 0) }),
+            nowEpochMillis = { 1_000L },
+            policy = PluginNetworkPolicy(requestOrigins = setOf("https://cookie.example"), credentialOrigins = setOf("https://cookie.example")),
+            hostResolver = PluginHostResolver {
+                if (signInDuringLookup) storage.renewCookieSession(9)
+                listOf("93.184.216.34")
+            },
+            // One failure is enough to hold the host back.
+            failureBackoff = PluginSourceFailureBackoff(threshold = 1, nowEpochMillis = { 1_000L }),
+        )
+        assertFailsWith<IllegalStateException> { client.execute(9, PluginHttpRequest("GET", "https://cookie.example/page")) }
+        signInDuringLookup = false
+        // The host was never asked, so it is not held back: the next request goes through.
+        assertEquals(200, client.execute(9, PluginHttpRequest("GET", "https://cookie.example/page")).status)
+        assertEquals(1, sent.size)
+    }
+
+    @Test
+    fun anUnreadableSessionMarkerIsNoSessionAnythingHolds() = runTest {
+        val values = InMemoryPluginKeyValueStore()
+        // A marker that is stored but no longer decrypts reads as null, as the desktop store does.
+        var unreadable = false
+        val store = object : dev.shinsou.kmp.files.TransactionalKeyValueStore by values {
+            override suspend fun getString(key: String): String? =
+                if (unreadable && key.startsWith("cookieSession.")) null else values.getString(key)
+        }
+        val storage = KeyValuePluginStorage(store)
+        val stale = storage.cookieSession(9)
+        assertEquals("", stale, "none stored yet")
+        storage.clearCookies(9)
+        unreadable = true
+        // A response that captured the original (empty) session never passes against an unreadable one.
+        assertFalse(storage.setCookieInSession(9, stale, PluginCookie("sid", "stale", "cookie.example")))
+        assertTrue(storage.getCookies(9).isEmpty())
+    }
+
+    @Test
+    fun aCookieStoreThatCannotBeReadNeverCountsAgainstTheHost() = runTest {
+        val real = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        real.setCookie(9, PluginCookie("sid", "account-a", "cookie.example"))
+        var reads = 0
+        var failOnRead = 2
+        val storage = object : PluginStorage by real {
+            override suspend fun cookieSession(sourceId: Long): String {
+                reads++
+                // The check made as the hop is sent fails: the store cannot be read just then.
+                if (reads == failOnRead) error("cookie store unavailable")
+                return real.cookieSession(sourceId)
+            }
+        }
+        val sent = mutableListOf<PluginHttpRequest>()
+        val client = PluginNetworkClient(
+            transport = object : PluginHttpTransport {
+                override suspend fun execute(request: PluginHttpRequest) = PluginHttpResponse(200, ByteArray(0), emptyMap()).also { sent += request }
+                override suspend fun executeResolved(request: PluginHttpRequest, resolution: PluginHostResolution) = execute(request)
+            },
+            storage = storage,
+            requestBuilder = PluginRequestBuilder(storage, nowEpochMillis = { 1_000L }),
+            requestGate = PerHostRequestGate(PluginRateLimitProvider { PluginRateLimit(1, 0) }),
+            nowEpochMillis = { 1_000L },
+            policy = PluginNetworkPolicy(requestOrigins = setOf("https://cookie.example"), credentialOrigins = setOf("https://cookie.example")),
+            hostResolver = PluginHostResolver { listOf("93.184.216.34") },
+            failureBackoff = PluginSourceFailureBackoff(threshold = 1, nowEpochMillis = { 1_000L }),
+        )
+        assertFailsWith<IllegalStateException> { client.execute(9, PluginHttpRequest("GET", "https://cookie.example/page")) }
+        assertTrue(sent.isEmpty())
+        failOnRead = -1
+        assertEquals(200, client.execute(9, PluginHttpRequest("GET", "https://cookie.example/page")).status, "the host is not held back")
+    }
+
+    @Test
+    fun aSignOutWhileTheFirstHopResolvesStopsIt() = runTest {
+        val storage = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        storage.setCookie(9, PluginCookie("sid", "account-a", "cookie.example"))
+        val sent = mutableListOf<PluginHttpRequest>()
+        val client = PluginNetworkClient(
+            transport = object : PluginHttpTransport {
+                override suspend fun execute(request: PluginHttpRequest) = PluginHttpResponse(200, ByteArray(0), emptyMap()).also { sent += request }
+                override suspend fun executeResolved(request: PluginHttpRequest, resolution: PluginHostResolution) = execute(request)
+            },
+            storage = storage,
+            requestBuilder = PluginRequestBuilder(storage, nowEpochMillis = { 1_000L }),
+            requestGate = PerHostRequestGate(PluginRateLimitProvider { PluginRateLimit(1, 0) }),
+            nowEpochMillis = { 1_000L },
+            policy = PluginNetworkPolicy(requestOrigins = setOf("https://cookie.example"), credentialOrigins = setOf("https://cookie.example")),
+            // Account A signs out and B signs in while the host of A's request is looked up.
+            hostResolver = PluginHostResolver {
+                storage.clearCookies(9)
+                storage.setCookie(9, PluginCookie("sid", "account-b", "cookie.example"))
+                listOf("93.184.216.34")
+            },
+        )
+        assertFailsWith<IllegalStateException> {
+            client.execute(9, PluginHttpRequest("POST", "https://cookie.example/transfer", body = "amount=1".encodeToByteArray()))
+        }
+        assertTrue(sent.isEmpty(), "A's request is never sent with B's cookies")
+    }
+
+    @Test
+    fun aPolicyThatSendsNoCredentialsNeverTouchesTheCookieSession() = runTest {
+        val storage = object : PluginStorage by KeyValuePluginStorage(InMemoryPluginKeyValueStore()) {
+            override suspend fun cookieSession(sourceId: Long): String = error("cookie storage unavailable")
+        }
+        val client = PluginNetworkClient(
+            transport = object : PluginHttpTransport {
+                override suspend fun execute(request: PluginHttpRequest) =
+                    PluginHttpResponse(200, ByteArray(0), mapOf("Set-Cookie" to listOf("sid=x; Path=/")))
+                override suspend fun executeResolved(request: PluginHttpRequest, resolution: PluginHostResolution) = execute(request)
+            },
+            storage = storage,
+            requestBuilder = PluginRequestBuilder(storage, nowEpochMillis = { 1_000L }),
+            requestGate = PerHostRequestGate(PluginRateLimitProvider { PluginRateLimit(1, 0) }),
+            nowEpochMillis = { 1_000L },
+            policy = PluginNetworkPolicy(requestOrigins = setOf("https://cookie.example"), credentialOrigins = emptySet()),
+            hostResolver = PluginHostResolver { listOf("93.184.216.34") },
+        )
+        assertEquals(200, client.execute(9, PluginHttpRequest("GET", "https://cookie.example/page")).status)
+    }
+
+    @Test
+    fun aFullJarsCleanupAfterASignOutLeavesTheNewSessionAlone() = runTest {
+        val real = KeyValuePluginStorage(InMemoryPluginKeyValueStore())
+        repeat(MAX_COOKIES_PER_SOURCE) { real.setCookie(9, PluginCookie("c$it", "1", "cookie.example")) }
+        // The user signs out, and the new session stores a cookie that soon expires, just as this
+        // response's cookie found the jar full and its cleanup begins.
+        val signOutAtCleanup: suspend () -> Unit = {
+            real.clearCookies(9)
+            real.setCookie(9, PluginCookie("short", "1", "cookie.example", expiresAtEpochMillis = 500L))
+        }
+        val storage = object : PluginStorage by real {
+            override suspend fun deleteExpiredCookies(sourceId: Long, nowEpochMillis: Long) {
+                signOutAtCleanup()
+                real.deleteExpiredCookies(sourceId, nowEpochMillis)
+            }
+            override suspend fun deleteExpiredCookiesInSession(sourceId: Long, session: String, nowEpochMillis: Long): Boolean {
+                signOutAtCleanup()
+                return real.deleteExpiredCookiesInSession(sourceId, session, nowEpochMillis)
+            }
+        }
+        val client = client(storage) {
+            PluginHttpResponse(200, ByteArray(0), mapOf("Set-Cookie" to listOf("one-more=1; Path=/")))
+        }
+        assertFailsWith<PluginCookieSessionChangedException> { client.execute(9, PluginHttpRequest("GET", "https://cookie.example/page")) }
+        assertEquals(listOf("short"), real.getCookies(9).map { it.name }, "the new session's jar is left as it is")
     }
 
     @Test
@@ -495,8 +903,11 @@ class PluginNetworkSecurityTest {
     private fun client(
         storage: PluginStorage,
         now: Long = 1_000L,
+        gate: PerHostRequestGate = PerHostRequestGate(PluginRateLimitProvider { PluginRateLimit(1, 0) }),
+        credentialsEnabled: Boolean = true,
         transport: suspend (PluginHttpRequest) -> PluginHttpResponse,
     ): PluginNetworkClient = PluginNetworkClient(
+        credentialsEnabled = credentialsEnabled,
         transport = object : PluginHttpTransport {
             override suspend fun execute(request: PluginHttpRequest): PluginHttpResponse = transport(request)
 
@@ -507,7 +918,7 @@ class PluginNetworkSecurityTest {
         },
         storage = storage,
         requestBuilder = PluginRequestBuilder(storage, nowEpochMillis = { now }),
-        requestGate = PerHostRequestGate(PluginRateLimitProvider { PluginRateLimit(1, 0) }),
+        requestGate = gate,
         nowEpochMillis = { now },
         policy = PluginNetworkPolicy(
             requestOrigins = setOf(

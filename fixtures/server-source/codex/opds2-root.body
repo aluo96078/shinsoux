@@ -1,0 +1,1026 @@
+{
+ "metadata": {
+  "title": "Start",
+  "modified": "2026-11-26T18:15:43.311556Z",
+  "itemsPerPage": 100,
+  "currentPage": 1,
+  "numberOfItems": 0
+ },
+ "links": [
+  {
+   "href": "/opds/v2.0/publishers",
+   "rel": "self",
+   "type": "application/opds+json"
+  },
+  {
+   "href": "/opds/auth/v1",
+   "rel": "http://opds-spec.org/auth/document",
+   "type": "application/opds-authentication+json"
+  },
+  {
+   "href": "/opds/v2.0/series{?query}&topCollection=series",
+   "rel": "search",
+   "type": "application/opds+json",
+   "templated": true
+  },
+  {
+   "href": "/opds/v2.0/",
+   "rel": [
+    "self",
+    "start"
+   ],
+   "type": "application/opds+json"
+  }
+ ],
+ "navigation": [
+  {
+   "href": "/opds/v2.0/publishers?topCollection=publishers",
+   "rel": "subsection",
+   "type": "application/opds+json",
+   "title": "Publishers"
+  },
+  {
+   "href": "/opds/v2.0/publishers?topCollection=series",
+   "rel": "subsection",
+   "type": "application/opds+json",
+   "title": "Series"
+  },
+  {
+   "href": "/opds/v2.0/publishers?topCollection=comics",
+   "rel": "subsection",
+   "type": "application/opds+json",
+   "title": "Issues"
+  },
+  {
+   "href": "/opds/v2.0/folders?topCollection=folders",
+   "rel": "subsection",
+   "type": "application/opds+json",
+   "title": "Folders"
+  },
+  {
+   "href": "/opds/v2.0/arcs?topCollection=arcs&orderBy=story_arc_number",
+   "rel": "subsection",
+   "type": "application/opds+json",
+   "title": "Reading Lists"
+  }
+ ],
+ "groups": [
+  {
+   "metadata": {
+    "title": "Keep Reading",
+    "subtitle": "Issues you have started, most recently read first.",
+    "itemsPerPage": 5,
+    "currentPage": 1,
+    "numberOfItems": 2
+   },
+   "links": [
+    {
+     "href": "/opds/v2.0/publishers?topCollection=comics&filters=%7B%22bookmark%22%3A+%22IN_PROGRESS%22%7D&orderBy=bookmark_updated_at&orderReverse=True&title=Keep+Reading",
+     "rel": "self",
+     "type": "application/opds+json",
+     "title": "Keep Reading"
+    }
+   ],
+   "publications": [
+    {
+     "metadata": {
+      "title": "Pixel Tales #3",
+      "subtitle": "Pixel Tales C3",
+      "modified": "2026-11-26T18:15:43.311537Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "language": "en",
+      "author": [
+       {
+        "name": "Synthetic Fixture",
+        "links": [],
+        "identifier": "",
+        "role": "Writer"
+       }
+      ],
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/3/download/Pixel+Tales+c003.cbz",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 16476
+      },
+      {
+       "href": "/opds/v2.0/comics/3/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/3/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/3/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    },
+    {
+     "metadata": {
+      "title": "Pixel Tales #1",
+      "subtitle": "Pixel Tales C1",
+      "modified": "2026-11-26T18:15:43.311533Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "language": "en",
+      "author": [
+       {
+        "name": "Synthetic Fixture",
+        "links": [],
+        "identifier": "",
+        "role": "Writer"
+       }
+      ],
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/1/download/Pixel+Tales+c001.cbz",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 16634
+      },
+      {
+       "href": "/opds/v2.0/comics/1/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/1/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/1/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "metadata": {
+    "title": "Latest Unread",
+    "subtitle": "Unread issues, newest additions first.",
+    "itemsPerPage": 5,
+    "currentPage": 1
+   },
+   "links": [
+    {
+     "href": "/opds/v2.0/publishers?topCollection=comics&filters=%7B%22bookmark%22%3A+%22UNREAD%22%7D&orderBy=created_at&orderReverse=True&title=Latest+Unread",
+     "rel": "self",
+     "type": "application/opds+json",
+     "title": "Latest Unread"
+    }
+   ],
+   "publications": [
+    {
+     "metadata": {
+      "title": "Pixel Tales #3",
+      "subtitle": "Pixel Tales C3",
+      "modified": "2026-11-26T18:15:43.311556Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "language": "en",
+      "author": [
+       {
+        "name": "Synthetic Fixture",
+        "links": [],
+        "identifier": "",
+        "role": "Writer"
+       }
+      ],
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/12/download/Chapter+3.cbz",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 16476
+      },
+      {
+       "href": "/opds/v2.0/comics/12/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/12/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/12/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    },
+    {
+     "metadata": {
+      "title": "Pixel Tales #2",
+      "subtitle": "Pixel Tales C2",
+      "modified": "2026-11-26T18:15:43.311554Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "language": "en",
+      "author": [
+       {
+        "name": "Synthetic Fixture",
+        "links": [],
+        "identifier": "",
+        "role": "Writer"
+       }
+      ],
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/11/download/Chapter+2.cbz",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 16535
+      },
+      {
+       "href": "/opds/v2.0/comics/11/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/11/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/11/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    },
+    {
+     "metadata": {
+      "title": "Pixel Tales #1",
+      "subtitle": "Pixel Tales C1",
+      "modified": "2026-11-26T18:15:43.311552Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "language": "en",
+      "author": [
+       {
+        "name": "Synthetic Fixture",
+        "links": [],
+        "identifier": "",
+        "role": "Writer"
+       }
+      ],
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/10/download/Chapter+1.cbz",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 16634
+      },
+      {
+       "href": "/opds/v2.0/comics/10/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/10/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/10/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    },
+    {
+     "metadata": {
+      "title": "Vector Pages #1",
+      "modified": "2026-11-26T18:15:43.311550Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/9/download/Vector+Pages+01.pdf",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/pdf",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 1657
+      },
+      {
+       "href": "/opds/v2.0/comics/9/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/9/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/9/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    },
+    {
+     "metadata": {
+      "title": "Synthetic Saga v3 #3",
+      "subtitle": "Synthetic Saga V3",
+      "modified": "2026-11-26T18:15:43.311548Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "language": "en",
+      "author": [
+       {
+        "name": "Synthetic Fixture",
+        "links": [],
+        "identifier": "",
+        "role": "Writer"
+       }
+      ],
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/8/download/Synthetic+Saga+v03.cbz",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 24847
+      },
+      {
+       "href": "/opds/v2.0/comics/8/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/8/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/8/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "metadata": {
+    "title": "Oldest Unread",
+    "subtitle": "Unread issues, oldest first.",
+    "itemsPerPage": 5,
+    "currentPage": 1
+   },
+   "links": [
+    {
+     "href": "/opds/v2.0/publishers?topCollection=comics&filters=%7B%22bookmark%22%3A+%22UNREAD%22%7D&orderBy=date&orderReverse=False&title=Oldest+Unread",
+     "rel": "self",
+     "type": "application/opds+json",
+     "title": "Oldest Unread"
+    }
+   ],
+   "publications": [
+    {
+     "metadata": {
+      "title": "Pixel Tales #1",
+      "subtitle": "Pixel Tales C1",
+      "modified": "2026-11-26T18:15:43.311533Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "language": "en",
+      "author": [
+       {
+        "name": "Synthetic Fixture",
+        "links": [],
+        "identifier": "",
+        "role": "Writer"
+       }
+      ],
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/1/download/Pixel+Tales+c001.cbz",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 16634
+      },
+      {
+       "href": "/opds/v2.0/comics/1/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/1/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/1/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    },
+    {
+     "metadata": {
+      "title": "Pixel Tales #2",
+      "subtitle": "Pixel Tales C2",
+      "modified": "2026-11-26T18:15:43.311535Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "language": "en",
+      "author": [
+       {
+        "name": "Synthetic Fixture",
+        "links": [],
+        "identifier": "",
+        "role": "Writer"
+       }
+      ],
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/2/download/Pixel+Tales+c002.cbz",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 16535
+      },
+      {
+       "href": "/opds/v2.0/comics/2/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/2/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/2/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    },
+    {
+     "metadata": {
+      "title": "Pixel Tales #3",
+      "subtitle": "Pixel Tales C3",
+      "modified": "2026-11-26T18:15:43.311537Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "language": "en",
+      "author": [
+       {
+        "name": "Synthetic Fixture",
+        "links": [],
+        "identifier": "",
+        "role": "Writer"
+       }
+      ],
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/3/download/Pixel+Tales+c003.cbz",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 16476
+      },
+      {
+       "href": "/opds/v2.0/comics/3/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/3/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/3/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    },
+    {
+     "metadata": {
+      "title": "Pixel Tales #4",
+      "subtitle": "Pixel Tales C4",
+      "modified": "2026-11-26T18:15:43.311539Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "language": "en",
+      "author": [
+       {
+        "name": "Synthetic Fixture",
+        "links": [],
+        "identifier": "",
+        "role": "Writer"
+       }
+      ],
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/4/download/Pixel+Tales+c004.cbz",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 16707
+      },
+      {
+       "href": "/opds/v2.0/comics/4/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/4/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/4/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    },
+    {
+     "metadata": {
+      "title": "Pixel Tales #5",
+      "subtitle": "Pixel Tales C5",
+      "modified": "2026-11-26T18:15:43.311541Z",
+      "@type": "https://schema.org/ComicIssue",
+      "conformsTo": "https://readium.org/webpub-manifest/schema/metadata.schema.json",
+      "published": "0001-01-01",
+      "language": "en",
+      "author": [
+       {
+        "name": "Synthetic Fixture",
+        "links": [],
+        "identifier": "",
+        "role": "Writer"
+       }
+      ],
+      "layout": "fixed",
+      "readingProgression": "ltr"
+     },
+     "links": [
+      {
+       "href": "/opds/bin/c/5/download/Pixel+Tales+c005.cbz",
+       "rel": "http://opds-spec.org/acquisition",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "size": 16530
+      },
+      {
+       "href": "/opds/v2.0/comics/5/position",
+       "rel": "http://opds-spec.org/progression",
+       "type": "application/opds-progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "href": "/opds/v2.0/c/5/1",
+       "rel": "self",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "/opds/bin/c/5/cover.webp?ts=1795716943",
+       "rel": "http://opds-spec.org/image/thumbnail",
+       "type": "image/webp",
+       "properties": {
+        "authenticate": {
+         "href": "/opds/auth/v1",
+         "rel": "http://opds-spec.org/auth/document",
+         "type": "application/opds-authentication+json"
+        }
+       },
+       "height": 254,
+       "width": 165
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

@@ -35,6 +35,11 @@ class ExtensionBrowseContentGatewayV2Test {
         assertEquals("opaque:second:book", publication.remoteId)
         assertEquals(publication.remoteId, gateway.details(second, publication.remoteId).remoteId)
         val unit = gateway.units(second, publication.remoteId).items.single()
+        // A migration reads the source's own migration units, through every layer.
+        assertEquals(
+            "opaque:second:migration-unit",
+            gateway.migrationUnits(second, publication.remoteId, 0).items.single().remoteId,
+        )
         val content = gateway.content(second, publication.remoteId, unit.remoteId)
 
         assertEquals(second, content.sourceKey)
@@ -90,6 +95,9 @@ class ExtensionBrowseContentGatewayV2Test {
 
         override suspend fun units(remotePublicationId: String, page: Int): PagedResultV2<RemoteUnitV2> =
             PagedResultV2(listOf(RemoteUnitV2("${descriptor.sourceKey.sourceId}:unit", "Unit")), false)
+
+        override suspend fun migrationUnits(remotePublicationId: String, page: Int): PagedResultV2<RemoteUnitV2> =
+            PagedResultV2(listOf(RemoteUnitV2("${descriptor.sourceKey.sourceId}:migration-unit", "Unit")), false)
 
         override suspend fun content(
             remotePublicationId: String,

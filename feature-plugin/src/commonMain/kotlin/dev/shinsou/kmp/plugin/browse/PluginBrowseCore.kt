@@ -1,7 +1,9 @@
 package dev.shinsou.kmp.plugin.browse
 
+import dev.shinsou.kmp.plugin.server.ServerSourceIdentity
 import kotlinx.coroutines.sync.Mutex
 import dev.shinsou.kmp.crypto.Sha256
+import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.domain.content.ContentKind
 import dev.shinsou.kmp.domain.model.SourceKey
@@ -86,6 +88,7 @@ internal const val PREINSTALLED_KEY: String =
  * What every part of [PluginBrowseAdapter] shares: loading installed packages, refreshing and
  * rebuilding the browse snapshot, and the host-owned storage of a source row.
  */
+@Suppress("LargeClass") // Browsing, thumbnails and server sources share one snapshot and its locks, so they stay in one class.
 internal class PluginBrowseCore(
     private val shared: PluginBrowseState,
     deps: PluginBrowseDependencies,
@@ -101,6 +104,7 @@ internal class PluginBrowseCore(
     private val packageSecurity = deps.packageSecurity
     private val backgroundScope = deps.backgroundScope
     private val defaultDispatcher = deps.defaultDispatcher
+    private val serverSources = deps.serverSources
 
     /**
      * Source calls can arrive from the local library before the background Browse refresh. Keep
@@ -135,6 +139,8 @@ internal class PluginBrowseCore(
         url: String,
         headers: Map<String, String>,
     ): ByteArray? {
+        // ADR-0014 §5.2: a server's covers carry that server's credentials, never the plugin content plane's.
+        serverSources?.takeIf { it.isServerSource(sourceKey) }?.let { servers -> return servers.thumbnail(sourceKey, url) }
         val descriptor = manager.extensionSourceV2(sourceKey)?.descriptor ?: return null
         val metadata = PageRequestMetadata.parse(url)
         val resolved = resolveSourceHttpUrl(descriptor.baseUrl, metadata.cleanUrl) ?: return null
@@ -187,6 +193,8 @@ internal class PluginBrowseCore(
      * a browser sign-in, a cookie they add), never by cookies a site sets on its own.
      */
     internal suspend fun markSourceSignedIn(storageId: Long, signedIn: Boolean) {
+        // Every sign-in and sign-out marks: a chapter list fetched for the earlier account is forgotten.
+        manager.forgetCompleteChapterLists()
         if (signedIn) keyValueStore.putString(sourceSignedInKey(storageId), "1")
         else keyValueStore.remove(sourceSignedInKey(storageId))
     }
@@ -233,6 +241,11 @@ internal class PluginBrowseCore(
         shared.mutableState.value = shared.mutableState.value.copy(isRefreshing = true, errorMessage = null)
         try {
             ensureInstalledLoaded()
+            // The servers as stored now: one another process removed or changed stops serving here.
+            serverSources?.let { servers ->
+                runCatchingCancellable { servers.refresh() }
+                    .onFailure { error -> Log.warnKindOnly("Plugin", error) { "Server sources could not be read again" } }
+            }
             repositoryConfig.reconcilePortableRepositories()
             // Publish installed/local sources before touching remote repositories. A cold launch
             // can therefore render immediately while discovery continues in the background.
@@ -450,13 +463,16 @@ internal class PluginBrowseCore(
             .distinctBy(BrowseRepository::url)
         val selectedRowId = repositoryStore.selected()
         val installed = manager.installedPlugins().associateBy { it.manifest.id }
+        // What a source is (its sign-in, content type, repository) comes from packages that can own
+        // one: a stored `host.` package never loads (ADR-0014 §4), so its manifest describes nothing.
+        val sourcePackages = installed.values.filterNot { ServerSourceIdentity.isHostReserved(it.manifest.id) }
         val blockedPackages = packageSecurity?.blocklist?.entries().orEmpty()
             .filterIsInstance<PluginBlockEntry.Package>()
             .associateBy { it.packageId }
         val extensionDescriptorsV2 = manager.extensionDescriptorsV2()
         // A package that keeps cookies can hold a sign-in even when its script has no login hook:
         // the user signs in through the browser challenge or by importing cookies.
-        val sessionPackages = manager.installedPlugins().filter {
+        val sessionPackages = sourcePackages.filter {
             PluginRuntimePermission.COOKIE_STORAGE in it.manifest.runtimePermissions.orEmpty()
         }
         val sessionPackageIds = sessionPackages.mapTo(hashSetOf()) { it.manifest.id }
@@ -466,8 +482,10 @@ internal class PluginBrowseCore(
         shared.pruneV2SourceMappings(liveV2SourceKeys)
         // Installed packages whose repository was removed are no longer in shared.descriptors but
         // still carry their NSFW flag and icon; the source descriptors come from the full set.
+        // A stored `host.` package still has a descriptor (the extensions list shows it, so it can be
+        // removed), but it must not describe a source it can never serve.
         val knownDescriptors = manager.installedExtensionDescriptors().associateBy { it.id } + shared.descriptors
-        val sourceDescriptors = knownDescriptors.values.flatMap { descriptor ->
+        val sourceDescriptors = knownDescriptors.values.filterNot { ServerSourceIdentity.isHostReserved(it.id) }.flatMap { descriptor ->
             descriptor.sources.map { source -> source.id to descriptor }
         }.toMap()
         val rebuiltSourceProjections = linkedMapOf<Long, BrowseSourceProjection>()
@@ -537,7 +555,7 @@ internal class PluginBrowseCore(
                 preferences = preferences,
                 filters = filters,
                 contentType = descriptor?.contentType
-                    ?: installed.values.firstOrNull { stored ->
+                    ?: sourcePackages.firstOrNull { stored ->
                         stored.manifest.sources.orEmpty().any { it.id == source.id }
                     }?.manifest?.installedContentType()
                     ?: PluginContentType.BOTH,
@@ -554,7 +572,10 @@ internal class PluginBrowseCore(
                 .forEach { descriptor ->
                     val sourceKey = descriptor.sourceKey
                     val rowId = shared.v2UiRowId(sourceKey, occupiedSourceIds)
-                    val storageId = shared.v2StorageSourceId(sourceKey)
+                    // ADR-0014: a self-hosted server is host code with no plugin storage; its traffic
+                    // never uses the plugin proxy, and it keeps no source preferences or sign-in here.
+                    val serverSource = ServerSourceIdentity.parse(sourceKey.packageId) != null
+                    val storageId = shared.v2StorageSourceId(sourceKey)?.takeUnless { serverSource }
                     val hostSource = manager.extensionSourceV2(sourceKey)
                     val supportsLogin = ExtensionCapability.LOGIN in descriptor.capabilities
                     val preferences = buildList {
@@ -628,7 +649,7 @@ internal class PluginBrowseCore(
                 }
         }
         // Which repository provided each source: the installed package that declares it.
-        val repositoryBySourceId = installed.values.flatMap { stored ->
+        val repositoryBySourceId = sourcePackages.flatMap { stored ->
             val repository = stored.metadata.repositoryBaseUrl ?: return@flatMap emptyList<Pair<Long, String>>()
             stored.manifest.sources.orEmpty().map { it.id to repository }
         }.toMap()

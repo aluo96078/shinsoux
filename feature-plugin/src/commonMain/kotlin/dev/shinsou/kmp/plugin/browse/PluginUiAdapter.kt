@@ -1,5 +1,7 @@
 package dev.shinsou.kmp.plugin.browse
 
+import dev.shinsou.kmp.plugin.contracts.EmptyServerSources
+import dev.shinsou.kmp.plugin.contracts.ServerSources
 import dev.shinsou.kmp.contract.AccountPackageDirectory
 import dev.shinsou.kmp.contract.AccountRepositoryDirectory
 import dev.shinsou.kmp.data.ShinsouRepository
@@ -96,6 +98,7 @@ internal class PluginBrowseParts(deps: PluginBrowseDependencies) {
     val webSession = PluginSourceWebSession(shared, deps, core)
     val trust = PluginExtensionTrust(shared, deps, core, repositories)
     val management = PluginExtensionManagement(shared, deps, core, repositories, trust)
+    val servers: ServerSources = deps.serverSources?.let { PluginServerSources(it, core) } ?: EmptyServerSources()
 }
 
 /**
@@ -119,7 +122,8 @@ public class PluginBrowseAdapter private constructor(
     SourceAuth by parts.auth,
     SourceWebSession by parts.webSession,
     ExtensionManagement by parts.management,
-    ExtensionTrust by parts.trust {
+    ExtensionTrust by parts.trust,
+    ServerSources by parts.servers {
 
     internal constructor(
         manager: PluginManager,
@@ -158,6 +162,8 @@ public class PluginBrowseAdapter private constructor(
         /** Keeps the suggestions in step with [accountRepositories]; without it they refresh with the next snapshot rebuild. */
         suggestionScope: CoroutineScope? = null,
         defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+        /** ADR-0014: the self-hosted server sources; null in previews and tests without them. */
+        serverSources: dev.shinsou.kmp.plugin.server.ServerSourceRuntimeHost? = null,
     ) : this(
         PluginBrowseParts(
             PluginBrowseDependencies(
@@ -182,6 +188,7 @@ public class PluginBrowseAdapter private constructor(
                 accountRepositories = accountRepositories,
                 accountPackages = accountPackages,
                 defaultDispatcher = defaultDispatcher,
+                serverSources = serverSources,
                 backgroundScope = suggestionScope,
             ),
         ),

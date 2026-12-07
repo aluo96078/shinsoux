@@ -1,0 +1,11 @@
+{
+ "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
+ "title": "One or more validation errors occurred.",
+ "status": 400,
+ "errors": {
+  "apiKey": [
+   "The apiKey field is required."
+  ]
+ },
+ "traceId": "00-a6a0448fd3bd6c8e0df79d411035a9d7-6ccab5addb43f14b-00"
+}

@@ -218,6 +218,8 @@ internal suspend fun PluginBrowserSessionTransport.executeWithNetworkPolicy(
     request: PluginHttpRequest,
     resolver: PluginHostResolver,
     allowDeveloperUnpinnedTransport: Boolean = false,
+    /** Runs after the address checks (a DNS lookup may wait), just before the request is handed to the browser. */
+    beforeDispatch: suspend () -> Unit = {},
 ): PluginHttpResponse {
     val prepared = preparePluginBrowserSessionRequest(sourceOrigin, allowedOrigins, request)
     val policy = PluginNetworkPolicy(
@@ -226,6 +228,7 @@ internal suspend fun PluginBrowserSessionTransport.executeWithNetworkPolicy(
         allowDeveloperUnpinnedTransport = allowDeveloperUnpinnedTransport,
     )
     val resolution = policy.authorize(Url(prepared.request.url), resolver)
+    beforeDispatch()
     return if (allowDeveloperUnpinnedTransport) {
         execute(
             sourceId = sourceId,

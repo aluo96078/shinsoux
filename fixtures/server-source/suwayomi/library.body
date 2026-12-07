@@ -1,0 +1,22 @@
+{
+ "data": {
+  "mangas": {
+   "nodes": [
+    {
+     "id": 1,
+     "title": "Pixel Tales",
+     "thumbnailUrl": null,
+     "status": "UNKNOWN"
+    }
+   ]
+  },
+  "categories": {
+   "nodes": [
+    {
+     "id": 0,
+     "name": "Default"
+    }
+   ]
+  }
+ }
+}

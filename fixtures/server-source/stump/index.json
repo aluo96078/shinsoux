@@ -1,0 +1,43 @@
+{
+  "server": "stump",
+  "host": "http://stump.fixture.lan",
+  "exchanges": [
+    {
+      "name": "opds1-catalog",
+      "method": "GET",
+      "path": "/opds/v1.2/catalog",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "content-type": "application/xml"
+      },
+      "bodyBytes": 2384,
+      "body": "opds1-catalog.body"
+    },
+    {
+      "name": "opds1-series-list",
+      "method": "GET",
+      "path": "/opds/v1.2/series",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "content-type": "application/xml"
+      },
+      "bodyBytes": 1615,
+      "body": "opds1-series-list.body"
+    },
+    {
+      "name": "opds1-series",
+      "method": "GET",
+      "path": "/opds/v1.2/series/6314dabf-3961-48be-9195-0a9a288f8666",
+      "auth": "basic",
+      "status": 200,
+      "headers": {
+        "content-type": "application/xml"
+      },
+      "bodyBytes": 5079,
+      "note": "pageNumber is 0-based (?zero_based=true)",
+      "body": "opds1-series.body"
+    }
+  ]
+}

@@ -1,0 +1,600 @@
+{
+ "metadata": {
+  "title": "All libraries - Recommended",
+  "modified": "2026-11-26T18:53:31.427634752Z"
+ },
+ "links": [
+  {
+   "rel": "self",
+   "href": "http://komga.fixture.lan/opds/v2/libraries"
+  },
+  {
+   "title": "Home",
+   "rel": "start",
+   "href": "http://komga.fixture.lan/opds/v2/catalog",
+   "type": "application/opds+json"
+  },
+  {
+   "title": "Search",
+   "rel": "search",
+   "href": "http://komga.fixture.lan/opds/v2/search{?query}",
+   "type": "application/opds+json",
+   "templated": true
+  }
+ ],
+ "navigation": [
+  {
+   "title": "Recommended",
+   "rel": "subsection",
+   "href": "http://komga.fixture.lan/opds/v2/libraries",
+   "type": "application/opds+json"
+  },
+  {
+   "title": "Browse",
+   "rel": "subsection",
+   "href": "http://komga.fixture.lan/opds/v2/libraries/browse",
+   "type": "application/opds+json"
+  }
+ ],
+ "groups": [
+  {
+   "metadata": {
+    "title": "Libraries"
+   },
+   "links": [
+    {
+     "rel": "self",
+     "href": "http://komga.fixture.lan/opds/v2/libraries"
+    }
+   ],
+   "navigation": [
+    {
+     "title": "Manga",
+     "href": "http://komga.fixture.lan/opds/v2/libraries/0SBN8MP921HMQ",
+     "type": "application/opds+json"
+    },
+    {
+     "title": "Books",
+     "href": "http://komga.fixture.lan/opds/v2/libraries/0SBN8MQM61Y7M",
+     "type": "application/opds+json"
+    }
+   ]
+  },
+  {
+   "metadata": {
+    "title": "Keep Reading",
+    "itemsPerPage": 5,
+    "currentPage": 1,
+    "numberOfItems": 1
+   },
+   "links": [
+    {
+     "title": "Keep Reading",
+     "rel": "self",
+     "href": "http://komga.fixture.lan/opds/v2/libraries/keep-reading",
+     "type": "application/opds+json"
+    }
+   ],
+   "publications": [
+    {
+     "context": "https://readium.org/webpub-manifest/context.jsonld",
+     "metadata": {
+      "title": "Pixel Tales C1",
+      "modified": "2026-11-26T18:06:33.591Z",
+      "contributor": [
+       "Synthetic Fixture"
+      ],
+      "numberOfPages": 4,
+      "belongsTo": {
+       "series": [
+        {
+         "name": "Pixel Tales",
+         "position": 1.0,
+         "links": [
+          {
+           "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ5T1SY0",
+           "type": "application/opds+json"
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "links": [
+      {
+       "rel": "self",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/manifest",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://opds-spec.org/acquisition",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/file",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://www.cantook.com/api/progression",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/progression",
+       "type": "application/vnd.readium.progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/thumbnail",
+       "type": "image/jpeg",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "readingOrder": [],
+     "resources": [],
+     "toc": [],
+     "landmarks": [],
+     "pageList": []
+    }
+   ]
+  },
+  {
+   "metadata": {
+    "title": "Latest Books",
+    "itemsPerPage": 5,
+    "currentPage": 1,
+    "numberOfItems": 11
+   },
+   "links": [
+    {
+     "title": "Latest Books",
+     "rel": "self",
+     "href": "http://komga.fixture.lan/opds/v2/libraries/books/latest",
+     "type": "application/opds+json"
+    }
+   ],
+   "publications": [
+    {
+     "context": "https://readium.org/webpub-manifest/context.jsonld",
+     "metadata": {
+      "title": "Sample Chronicle 1",
+      "modified": "2026-11-26T18:06:33.615Z",
+      "contributor": [
+       "Synthetic Fixture"
+      ],
+      "numberOfPages": 3,
+      "belongsTo": {
+       "series": [
+        {
+         "name": "Sample Chronicle",
+         "position": 1.0,
+         "links": [
+          {
+           "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MX521Z33",
+           "type": "application/opds+json"
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "links": [
+      {
+       "rel": "self",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPX/manifest",
+       "type": "application/webpub+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://opds-spec.org/acquisition",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPX/file",
+       "type": "application/epub+zip",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://www.cantook.com/api/progression",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPX/progression",
+       "type": "application/vnd.readium.progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPX/thumbnail",
+       "type": "image/jpeg",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "readingOrder": [],
+     "resources": [],
+     "toc": [],
+     "landmarks": [],
+     "pageList": []
+    },
+    {
+     "context": "https://readium.org/webpub-manifest/context.jsonld",
+     "metadata": {
+      "title": "Sample Chronicle 2",
+      "modified": "2026-11-26T18:06:33.621Z",
+      "contributor": [
+       "Synthetic Fixture"
+      ],
+      "numberOfPages": 3,
+      "belongsTo": {
+       "series": [
+        {
+         "name": "Sample Chronicle",
+         "position": 2.0,
+         "links": [
+          {
+           "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MX521Z33",
+           "type": "application/opds+json"
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "links": [
+      {
+       "rel": "self",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPY/manifest",
+       "type": "application/webpub+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://opds-spec.org/acquisition",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPY/file",
+       "type": "application/epub+zip",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://www.cantook.com/api/progression",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPY/progression",
+       "type": "application/vnd.readium.progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPY/thumbnail",
+       "type": "image/jpeg",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "readingOrder": [],
+     "resources": [],
+     "toc": [],
+     "landmarks": [],
+     "pageList": []
+    },
+    {
+     "context": "https://readium.org/webpub-manifest/context.jsonld",
+     "metadata": {
+      "title": "Synthetic Saga V2",
+      "modified": "2026-11-26T18:06:33.529Z",
+      "contributor": [
+       "Synthetic Fixture"
+      ],
+      "numberOfPages": 6,
+      "belongsTo": {
+       "series": [
+        {
+         "name": "Synthetic Saga (2)",
+         "position": 2.0,
+         "links": [
+          {
+           "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ3T1QQE",
+           "type": "application/opds+json"
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "links": [
+      {
+       "rel": "self",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ421W5Z/manifest",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://opds-spec.org/acquisition",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ421W5Z/file",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://www.cantook.com/api/progression",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ421W5Z/progression",
+       "type": "application/vnd.readium.progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ421W5Z/thumbnail",
+       "type": "image/jpeg",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "readingOrder": [],
+     "resources": [],
+     "toc": [],
+     "landmarks": [],
+     "pageList": []
+    },
+    {
+     "context": "https://readium.org/webpub-manifest/context.jsonld",
+     "metadata": {
+      "title": "Synthetic Saga V3",
+      "modified": "2026-11-26T18:06:33.535Z",
+      "contributor": [
+       "Synthetic Fixture"
+      ],
+      "numberOfPages": 6,
+      "belongsTo": {
+       "series": [
+        {
+         "name": "Synthetic Saga (2)",
+         "position": 3.0,
+         "links": [
+          {
+           "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ3T1QQE",
+           "type": "application/opds+json"
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "links": [
+      {
+       "rel": "self",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ521Y14/manifest",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://opds-spec.org/acquisition",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ521Y14/file",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://www.cantook.com/api/progression",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ521Y14/progression",
+       "type": "application/vnd.readium.progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ521Y14/thumbnail",
+       "type": "image/jpeg",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "readingOrder": [],
+     "resources": [],
+     "toc": [],
+     "landmarks": [],
+     "pageList": []
+    },
+    {
+     "context": "https://readium.org/webpub-manifest/context.jsonld",
+     "metadata": {
+      "title": "Synthetic Saga V1",
+      "modified": "2026-11-26T18:06:33.539Z",
+      "contributor": [
+       "Synthetic Fixture"
+      ],
+      "numberOfPages": 6,
+      "belongsTo": {
+       "series": [
+        {
+         "name": "Synthetic Saga (2)",
+         "position": 1.0,
+         "links": [
+          {
+           "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ3T1QQE",
+           "type": "application/opds+json"
+          }
+         ]
+        }
+       ]
+      }
+     },
+     "links": [
+      {
+       "rel": "self",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ561R63/manifest",
+       "type": "application/divina+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://opds-spec.org/acquisition",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ561R63/file",
+       "type": "application/vnd.comicbook+zip",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      },
+      {
+       "rel": "http://www.cantook.com/api/progression",
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ561R63/progression",
+       "type": "application/vnd.readium.progression+json",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "images": [
+      {
+       "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ561R63/thumbnail",
+       "type": "image/jpeg",
+       "properties": {
+        "authenticate": {
+         "href": "http://komga.fixture.lan/opds/v2/auth",
+         "type": "application/opds-authentication+json"
+        }
+       }
+      }
+     ],
+     "readingOrder": [],
+     "resources": [],
+     "toc": [],
+     "landmarks": [],
+     "pageList": []
+    }
+   ]
+  },
+  {
+   "metadata": {
+    "title": "Latest Series",
+    "itemsPerPage": 5,
+    "currentPage": 1,
+    "numberOfItems": 4
+   },
+   "links": [
+    {
+     "title": "Latest Series",
+     "rel": "self",
+     "href": "http://komga.fixture.lan/opds/v2/libraries/series/latest",
+     "type": "application/opds+json"
+    }
+   ],
+   "navigation": [
+    {
+     "title": "Sample Chronicle",
+     "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MX521Z33",
+     "type": "application/opds+json"
+    },
+    {
+     "title": "Pixel Tales",
+     "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ5T1SY0",
+     "type": "application/opds+json"
+    },
+    {
+     "title": "Vector Pages",
+     "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ5E1K24",
+     "type": "application/opds+json"
+    },
+    {
+     "title": "Synthetic Saga (2)",
+     "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ3T1QQE",
+     "type": "application/opds+json"
+    }
+   ]
+  }
+ ]
+}

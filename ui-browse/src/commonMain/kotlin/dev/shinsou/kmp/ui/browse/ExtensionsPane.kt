@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import dev.shinsou.kmp.plugin.contracts.BrowseExtension
 import dev.shinsou.kmp.plugin.contracts.BrowseRepository
 import dev.shinsou.kmp.plugin.contracts.BrowseRepositorySuggestion
+import dev.shinsou.kmp.plugin.contracts.ServerSources
 import dev.shinsou.kmp.plugin.model.PluginContentType
 import dev.shinsou.kmp.ui.components.EmptyState
 import dev.shinsou.kmp.ui.i18n.LocalShinsouStrings
@@ -90,6 +91,8 @@ internal fun ExtensionsPane(
     onPermissions: (BrowseExtension) -> Unit = {},
     /** A repository action is running or waiting for other extension work to finish. */
     repositoryBusy: Boolean = false,
+    /** ADR-0014: the self-hosted servers, shown above the repositories; null hides the section. */
+    servers: ServerSources? = null,
 ) {
     val strings = LocalShinsouStrings.current
     var repositoryDialog by remember { mutableStateOf(false) }
@@ -103,6 +106,9 @@ internal fun ExtensionsPane(
         contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
+        servers?.let { serverSources ->
+            item("servers") { ServerSourcesSection(serverSources, enabled = operation == null) }
+        }
         item("repositories") {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {

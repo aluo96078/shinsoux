@@ -2,6 +2,7 @@
 
 package dev.shinsou.kmp.plugin.v2
 
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import dev.shinsou.kmp.domain.content.ContentKind
 import dev.shinsou.kmp.domain.content.ImageLayout
@@ -59,6 +60,8 @@ internal class LegacyMangaExtensionSourceV2(
      * through `getChapterText` (only for a [TextChapterSource] that implements it).
      */
     contentKinds: Set<ContentKind> = setOf(ContentKind.IMAGE_SEQUENCE),
+    /** Shared by every adapter built over the same live source (one is built per lookup). */
+    private val completeLists: LegacyCompleteChapterLists = LegacyCompleteChapterLists(),
 ) : ExtensionSourceV2, WebChallengeUserAgentSourceV2, RuntimeIdentifiedExtensionSourceV2 {
     override val runtimeIdentity: Any get() = source
     private val extraProviders = additionalRepresentations.toList()
@@ -180,6 +183,24 @@ internal class LegacyMangaExtensionSourceV2(
         )
     }
 
+    /**
+     * The source's own page, read the strict way a migration needs ([Source.getMigrationChapterListPage]),
+     * its "more follow" kept as written: browsing reads an empty page as the end, but a migration must
+     * see that more chapters were promised and refuse the scan, or the chapters after it read as gone
+     * and their progress is dropped.
+     */
+    override suspend fun migrationUnits(
+        remotePublicationId: String,
+        page: Int,
+    ): PagedResultV2<RemoteUnitV2> {
+        val manga = SManga(url = remotePublicationId, title = remotePublicationId)
+        source.getMigrationChapterListPage(manga, page)?.let { paged ->
+            require(paged.chapters.size <= MAX_LEGACY_PAGED_UNITS_V2) { "Legacy source returned too large a chapter page" }
+            return PagedResultV2(paged.chapters.map { it.toRemoteUnitV2() }, paged.hasNextPage)
+        }
+        return pageOf(completeChapterList(manga, refresh = page == 0, migration = true), page)
+    }
+
     override suspend fun units(
         remotePublicationId: String,
         page: Int,
@@ -191,7 +212,11 @@ internal class LegacyMangaExtensionSourceV2(
             require(paged.chapters.size <= MAX_LEGACY_PAGED_UNITS_V2) { "Legacy source returned too large a chapter page" }
             return PagedResultV2(paged.chapters.map { it.toRemoteUnitV2() }, paged.hasNextPage && paged.chapters.isNotEmpty())
         }
-        val chapters = completeChapterList(manga, refresh = page == 0)
+        return pageOf(completeChapterList(manga, refresh = page == 0, migration = false), page)
+    }
+
+    /** Page [page] cut from a source's whole chapter list. */
+    private fun pageOf(chapters: List<SChapter>, page: Int): PagedResultV2<RemoteUnitV2> {
         require(chapters.size <= MAX_LEGACY_UNITS_V2) { "Legacy manga source returned too many units" }
         val fromLong = page.toLong() * LEGACY_PAGE_SIZE.toLong()
         if (fromLong >= chapters.size) return PagedResultV2(emptyList(), false)
@@ -206,15 +231,12 @@ internal class LegacyMangaExtensionSourceV2(
     /**
      * The whole list of a source that cannot page it. Page 0 always asks the source; the pages
      * after it are cut from that answer rather than fetching the complete list once per page.
+     * A [migration] reads the strict list and never shares the browsing one.
      */
-    private suspend fun completeChapterList(manga: SManga, refresh: Boolean): List<SChapter> = completeListMutex.withLock {
-        val cached = completeList
-        if (!refresh && cached != null && cached.first == manga.url) return@withLock cached.second
-        source.getChapterList(manga).also { completeList = manga.url to it }
-    }
-
-    private val completeListMutex = kotlinx.coroutines.sync.Mutex()
-    private var completeList: Pair<String, List<SChapter>>? = null
+    private suspend fun completeChapterList(manga: SManga, refresh: Boolean, migration: Boolean): List<SChapter> =
+        completeLists.get(source, manga.url, migration, refresh) {
+            if (migration) source.getMigrationChapterList(manga) else source.getChapterList(manga)
+        }
 
     override suspend fun content(
         remotePublicationId: String,
@@ -332,11 +354,16 @@ internal class LegacyMangaExtensionSourceV2(
         status = status.takeIf { it != MangaStatus.UNKNOWN }?.name,
     )
 
-    private fun SChapter.toRemoteUnitV2(): RemoteUnitV2 = RemoteUnitV2(
-        remoteId = url,
-        title = name,
-        url = resolveSourceHttpUrl(source.baseUrl, url),
-    )
+    private fun SChapter.toRemoteUnitV2(): RemoteUnitV2 {
+        val number = chapterNumber.takeIf { it.isFinite() && it >= 0 }
+        return RemoteUnitV2(
+            remoteId = url,
+            // A chapter the source names only by its number is shown, and matched, by that number.
+            title = name.ifBlank { number?.let(::numberedUnitTitle).orEmpty() },
+            url = resolveSourceHttpUrl(source.baseUrl, url),
+            number = number,
+        )
+    }
 }
 
 /** The content kinds a script source's hooks can produce. */
@@ -348,6 +375,45 @@ internal fun supportedKindsOf(source: CatalogueSource): Set<ContentKind> = build
 private fun String.boundedLoginError(): String? =
     filterNot(Char::isISOControl).trim().take(512).takeIf(String::isNotBlank)
 
+/**
+ * The last complete chapter list a source that cannot page gave, for the pages after page 0. The
+ * host builds a new adapter for every lookup (each page a migration or Browse reads), so the list
+ * is kept here, shared by them, keyed by the live source object: a reinstalled source never reads
+ * an earlier one's list. Only the latest list is kept.
+ */
+public class LegacyCompleteChapterLists {
+    private val mutex = Mutex()
+    private var last: Entry? = null
+    // Moved on by [forget]: a list fetched before it is never kept after it.
+    private var generation = 0L
+
+    /** Forgets the list kept: an account signed in or out, so the next pages are no other account's. */
+    internal suspend fun forget(): Unit = mutex.withLock {
+        last = null
+        generation++
+    }
+
+    private class Entry(val source: CatalogueSource, val url: String, val migration: Boolean, val chapters: List<SChapter>) {
+        fun isFor(source: CatalogueSource, url: String, migration: Boolean): Boolean =
+            this.source === source && this.url == url && this.migration == migration
+    }
+
+    internal suspend fun get(
+        source: CatalogueSource,
+        url: String,
+        migration: Boolean,
+        refresh: Boolean,
+        fetch: suspend () -> List<SChapter>,
+    ): List<SChapter> {
+        val (cached, fetchedIn) = mutex.withLock { last to generation }
+        if (!refresh && cached != null && cached.isFor(source, url, migration)) return cached.chapters
+        // Not under the lock: one source's slow list never holds up another's.
+        return fetch().also { chapters ->
+            mutex.withLock { if (generation == fetchedIn) last = Entry(source, url, migration, chapters) }
+        }
+    }
+}
+
 /** Builds one v2 package over every live source of an existing Shinsou v1 plugin. */
 public class LegacyMangaPackageRuntimeV2(
     packageId: String,
@@ -358,6 +424,7 @@ public class LegacyMangaPackageRuntimeV2(
     /** Missing keys are pre-V2 image compatibility; present empty values deny V2 content. */
     declaredContentKindsByLegacyId: Map<Long, Set<ContentKind>> = emptyMap(),
     credentialsResolver: LegacyLoginCredentialsResolverV2? = null,
+    completeLists: LegacyCompleteChapterLists = LegacyCompleteChapterLists(),
 ) : ExtensionPackageRuntimeV2 {
     private val delegate: ImmutableExtensionPackageRuntimeV2
 
@@ -375,6 +442,7 @@ public class LegacyMangaPackageRuntimeV2(
                 sourceKey = sourceKeysByLegacyId[source.id] ?: SourceKey.fromLegacy(packageId, source.id),
                 credentialsResolver = credentialsResolver,
                 contentKinds = kinds,
+                completeLists = completeLists,
             )
         }
         require(adapters.isNotEmpty()) { "Script package needs at least one source with supported content" }

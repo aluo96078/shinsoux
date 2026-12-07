@@ -513,7 +513,8 @@ class PluginMigrationCommitGuardTest {
 
         setup.adapter.migrateManga(setup.mangaId, setup.target)
 
-        assertEquals(listOf(0, 1), setup.first.pageCalls, "both chapter pages were read from the one runtime")
+        // A migration reads the whole list twice and requires the two reads to agree (readEveryMigrationUnit).
+        assertEquals(listOf(0, 1, 0, 1), setup.first.pageCalls, "both chapter pages were read, twice, from the one runtime")
         val snapshot = setup.repository.currentSnapshot
         assertEquals(
             encodeExtensionLibraryPublicationUrl(setup.targetKey, "new-book"),

@@ -217,17 +217,8 @@ internal class PluginSourceCatalog(
                 "The target source changed while its chapters were read; nothing was changed"
             }
         }
-        val units = mutableListOf<dev.shinsou.kmp.plugin.v2.RemoteUnitV2>()
-        var page = 0
-        while (true) {
-            val result = publications.extensionUnitsV2(targetKey, targetRemoteId, page)
-            requireSameTargetRuntime()
-            units += result.items
-            if (!result.hasNextPage || result.items.isEmpty()) break
-            // An incomplete chapter list would read as "no counterpart" and drop read chapters.
-            check(++page < MAX_MIGRATION_UNIT_PAGES) {
-                "The target source lists more chapter pages than migration reads; nothing was changed"
-            }
+        val units = readEveryMigrationUnit { page ->
+            publications.extensionMigrationUnitsV2(targetKey, targetRemoteId, page).also { requireSameTargetRuntime() }
         }
         check(units.isNotEmpty()) { "The target source returned no chapters" }
         val details = try {
@@ -314,5 +305,51 @@ internal class PluginSourceCatalog(
             "$scheme://$authority$value"
         }
         else -> baseUrl.trimEnd('/') + "/" + value.trimStart('/')
+    }
+}
+
+/**
+ * Every unit page of a migration target, or an error: an incomplete chapter list would read as
+ * "no counterpart" and drop read chapters, so a scan that cannot finish changes nothing.
+ *
+ * The list is read twice and must come back the same: a chapter removed while numbered pages are
+ * read shifts the later pages, so one chapter slips past unread without any page repeating. Any
+ * change during either read makes the two lists differ.
+ */
+internal suspend fun readEveryMigrationUnit(
+    fetch: suspend (Int) -> dev.shinsou.kmp.plugin.v2.PagedResultV2<dev.shinsou.kmp.plugin.v2.RemoteUnitV2>,
+): List<dev.shinsou.kmp.plugin.v2.RemoteUnitV2> {
+    val first = scanMigrationUnits(fetch)
+    val second = scanMigrationUnits(fetch)
+    // Everything the chapter matcher reads: a title or number changed between the reads would match
+    // the old chapters against a list neither read fully saw.
+    check(first.map { Triple(it.remoteId, it.title, it.number) } == second.map { Triple(it.remoteId, it.title, it.number) }) {
+        "The target source's chapter list changed while it was read; nothing was changed"
+    }
+    return second
+}
+
+private suspend fun scanMigrationUnits(
+    fetch: suspend (Int) -> dev.shinsou.kmp.plugin.v2.PagedResultV2<dev.shinsou.kmp.plugin.v2.RemoteUnitV2>,
+): List<dev.shinsou.kmp.plugin.v2.RemoteUnitV2> {
+    val units = mutableListOf<dev.shinsou.kmp.plugin.v2.RemoteUnitV2>()
+    val seen = HashSet<String>()
+    var page = 0
+    while (true) {
+        val result = fetch(page)
+        // A unit seen on an earlier page means the pages moved while they were read (an offset
+        // shifted): a unit may have slipped past unread, and its progress would be dropped.
+        check(result.items.all { seen.add(it.remoteId) }) {
+            "The target source listed a chapter twice while it was read; nothing was changed"
+        }
+        units += result.items
+        // An empty page that says more follow would end the scan early.
+        check(result.items.isNotEmpty() || !result.hasNextPage) {
+            "The target source returned an empty chapter page before its last one; nothing was changed"
+        }
+        if (!result.hasNextPage) return units
+        check(++page < MAX_MIGRATION_UNIT_PAGES) {
+            "The target source lists more chapter pages than migration reads; nothing was changed"
+        }
     }
 }

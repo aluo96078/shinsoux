@@ -1,0 +1,64 @@
+{
+ "id": "0SBN8MQ661WTK",
+ "seriesId": "0SBN8MQ5T1SY0",
+ "seriesTitle": "Pixel Tales",
+ "libraryId": "0SBN8MP921HMQ",
+ "name": "Pixel Tales c001",
+ "url": "/library/manga/Pixel Tales/Pixel Tales c001.cbz",
+ "number": 1,
+ "created": "2026-11-26T18:06:22Z",
+ "lastModified": "2026-11-26T18:06:33Z",
+ "fileLastModified": "2026-11-26T18:04:27Z",
+ "sizeBytes": 16634,
+ "size": "16.2 KiB",
+ "media": {
+  "status": "READY",
+  "mediaType": "application/zip",
+  "pagesCount": 4,
+  "comment": "",
+  "epubDivinaCompatible": false,
+  "epubIsKepub": false,
+  "mediaProfile": "DIVINA"
+ },
+ "metadata": {
+  "title": "Pixel Tales C1",
+  "titleLock": false,
+  "summary": "",
+  "summaryLock": false,
+  "number": "1",
+  "numberLock": false,
+  "numberSort": 1.0,
+  "numberSortLock": false,
+  "releaseDate": null,
+  "releaseDateLock": false,
+  "authors": [
+   {
+    "name": "Synthetic Fixture",
+    "role": "writer"
+   }
+  ],
+  "authorsLock": false,
+  "notableEntities": [],
+  "notableEntitiesLock": false,
+  "tags": [],
+  "tagsLock": false,
+  "isbn": "",
+  "isbnLock": false,
+  "links": [],
+  "linksLock": false,
+  "created": "2026-11-26T18:06:22Z",
+  "lastModified": "2026-11-26T18:06:31Z"
+ },
+ "readProgress": {
+  "page": 2,
+  "completed": false,
+  "readDate": "2026-11-26T18:53:31Z",
+  "created": "2026-11-26T18:07:13Z",
+  "lastModified": "2026-11-26T18:53:31Z",
+  "deviceId": "",
+  "deviceName": ""
+ },
+ "deleted": false,
+ "fileHash": "aafa0f588bbcf969c45a312ab11de2d4",
+ "oneshot": false
+}

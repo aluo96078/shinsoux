@@ -22,6 +22,16 @@ public interface Source {
      * of waiting for the whole list. Null when the source only offers [getChapterList].
      */
     public suspend fun getChapterListPage(manga: SManga, page: Int): ChapterListPage? = null
+
+    /**
+     * The chapter list as a library migration reads it: a migration drops the reading progress of
+     * every chapter missing from it, so a source that skips entries it cannot read while browsing
+     * refuses the whole list here instead. Defaults to [getChapterList].
+     */
+    public suspend fun getMigrationChapterList(manga: SManga): List<SChapter> = getChapterList(manga)
+
+    /** [getChapterListPage] as a library migration reads it, refusing rather than omitting (see [getMigrationChapterList]). */
+    public suspend fun getMigrationChapterListPage(manga: SManga, page: Int): ChapterListPage? = getChapterListPage(manga, page)
     public suspend fun getPageList(chapter: SChapter): List<Page>
 
     /**

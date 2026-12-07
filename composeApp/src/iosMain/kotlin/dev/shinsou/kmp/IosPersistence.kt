@@ -14,6 +14,9 @@ import dev.shinsou.kmp.sync.v3.SyncSecretStore
 import dev.shinsou.kmp.sync.v3.e2ee.SecureStorageCapability
 import dev.shinsou.kmp.sync.v3.e2ee.SecureStorageStatus
 import dev.shinsou.kmp.files.KeyValueStore
+import dev.shinsou.kmp.files.TransactionLock
+import dev.shinsou.kmp.files.TransactionalKeyValueStore
+import dev.shinsou.kmp.files.isWholeText
 import dev.shinsou.kmp.plugin.storage.allowsIosKeychainPlaintextFallback
 import dev.shinsou.kmp.plugin.storage.isSensitivePluginKey
 import dev.shinsou.kmp.plugin.storage.migrateLegacySensitivePluginValues
@@ -146,13 +149,38 @@ internal object IosSnapshotPersistence : SnapshotFile {
  * Existing sensitive values in the plain store are migrated to Keychain on first access.
  */
 @OptIn(ExperimentalForeignApi::class)
-public class IosPluginKeyValueStore : KeyValueStore {
-    override suspend fun getString(key: String): String? = IosPluginState.mutex.withLock {
+public class IosPluginKeyValueStore : TransactionalKeyValueStore {
+    /**
+     * A Keychain item that is stored but holds no readable text answers null from [getString] and
+     * true here, so a caller can tell it from a missing one, and can still remove it. Any other
+     * Keychain failure makes both throw: it may pass, and nothing is decided on it.
+     */
+    override suspend fun contains(key: String): Boolean = IosPluginState.lock.withLock {
+        // One hold of the mutex: a write in between could otherwise make a stored item look missing.
+        IosPluginState.mutex.withLock { readValueLocked(key) != null || key in IosPluginState.undecodableKeys }
+    }
+
+    /**
+     * One process opens this state. This holds [IosPluginState.lock], which every store instance
+     * shares and every single read or write takes too, so another store in this process never
+     * writes between an exclusive change's read and its write.
+     */
+    override suspend fun <T> exclusive(block: suspend () -> T): T = IosPluginState.lock.withLock(block)
+
+    override suspend fun getString(key: String): String? = IosPluginState.lock.withLock { readValue(key) }
+
+    override suspend fun putString(key: String, value: String): Unit = IosPluginState.lock.withLock { writeValue(key, value) }
+
+    override suspend fun remove(key: String): Unit = IosPluginState.lock.withLock { removeValue(key) }
+
+    private suspend fun readValue(key: String): String? = IosPluginState.mutex.withLock { readValueLocked(key) }
+
+    private suspend fun readValueLocked(key: String): String? {
         ensureSensitiveValuesMigratedLocked()
         if (!isSensitivePluginKey(key) || IosPluginState.keychainUnavailable) {
-            return@withLock plainValuesLocked()[key]
+            return plainValuesLocked()[key]
         }
-        try {
+        return try {
             secureValueLocked(key)
         } catch (error: Throwable) {
             if (!markKeychainUnavailable(error)) throw error
@@ -160,7 +188,7 @@ public class IosPluginKeyValueStore : KeyValueStore {
         }
     }
 
-    override suspend fun putString(key: String, value: String): Unit = IosPluginState.mutex.withLock {
+    private suspend fun writeValue(key: String, value: String): Unit = IosPluginState.mutex.withLock {
         // A cancelled UI request must not split the Keychain mutation, cache publication and
         // legacy-file cleanup into different observable states.
         withContext(NonCancellable) {
@@ -168,19 +196,28 @@ public class IosPluginKeyValueStore : KeyValueStore {
             val current = plainValuesLocked()
             if (isSensitivePluginKey(key)) {
                 if (!IosPluginState.keychainUnavailable) {
-                    try {
+                    // The file's pending rewrite goes first: should it fail, nothing is changed yet,
+                    // never a Keychain value stored and the write reported as failed.
+                    if (IosPluginState.plainFileStale) persistPlainValuesLocked(current)
+                    val stored = try {
                         writeSecureValueLocked(key, value)
-                        if (key in current) persistPlainValuesLocked(current - key)
-                        return@withContext
+                        true
                     } catch (error: Throwable) {
                         if (!markKeychainUnavailable(error)) throw error
+                        false
+                    }
+                    if (stored) {
+                        // The value is stored: a legacy copy left in the file is cleanup, retried by
+                        // the next write of the file, never a reason to report this write as failed.
+                        dropPlainCopyLocked(current, key)
+                        return@withContext
                     }
                 }
                 // See the IosPluginState.keychainUnavailable comment below. This is intentionally
                 // a graceful fallback for unsigned simulator/debug builds, not the release path.
-                if (current[key] != value) persistPlainValuesLocked(current + (key to value))
+                persistPlainValuesIfChangedLocked(current, current + (key to value))
             } else {
-                if (current[key] != value) persistPlainValuesLocked(current + (key to value))
+                persistPlainValuesIfChangedLocked(current, current + (key to value))
                 if (!IosPluginState.keychainUnavailable) {
                     try {
                         deleteSecureValueLocked(key)
@@ -192,9 +229,19 @@ public class IosPluginKeyValueStore : KeyValueStore {
         }
     }
 
-    override suspend fun remove(key: String): Unit = IosPluginState.mutex.withLock {
+    private suspend fun removeValue(key: String): Unit = IosPluginState.mutex.withLock {
         withContext(NonCancellable) {
             ensureSensitiveValuesMigratedLocked()
+            val removePlain = suspend {
+                val current = plainValuesLocked()
+                persistPlainValuesIfChangedLocked(current, current - key)
+            }
+            // A sensitive key's legacy copy goes first: should the process end before the
+            // Keychain item is deleted, what is left is that item, deleted by the next removal,
+            // never a plain copy the next launch would migrate back into the Keychain. A plain
+            // preference, which is never migrated, goes last, so a Keychain failure leaves it.
+            val sensitive = isSensitivePluginKey(key)
+            if (sensitive) removePlain()
             if (!IosPluginState.keychainUnavailable) {
                 try {
                     deleteSecureValueLocked(key)
@@ -202,8 +249,7 @@ public class IosPluginKeyValueStore : KeyValueStore {
                     if (!markKeychainUnavailable(error)) throw error
                 }
             }
-            val current = plainValuesLocked()
-            if (key in current) persistPlainValuesLocked(current - key)
+            if (!sensitive) removePlain()
         }
     }
 
@@ -214,7 +260,13 @@ public class IosPluginKeyValueStore : KeyValueStore {
 
         // Publish the result (including a miss) before returning to a possibly cancelled caller.
         return withContext(NonCancellable + Dispatchers.Default) {
-            val value = IosKeychain.get(key)
+            val value = try {
+                IosKeychain.get(key)
+            } catch (_: IosKeychainUndecodableException) {
+                // Stored but unreadable: missing to getString, present to contains.
+                IosPluginState.undecodableKeys = IosPluginState.undecodableKeys + key
+                null
+            }
             IosPluginState.secureValues = IosPluginState.secureValues + (key to value)
             value
         }
@@ -225,13 +277,16 @@ public class IosPluginKeyValueStore : KeyValueStore {
         if (key in cached && cached[key] == value) return
         onStorageDispatcher { IosKeychain.set(key, value) }
         IosPluginState.secureValues = IosPluginState.secureValues + (key to value)
+        IosPluginState.undecodableKeys = IosPluginState.undecodableKeys - key
     }
 
     private suspend fun deleteSecureValueLocked(key: String) {
         val cached = IosPluginState.secureValues
-        if (key in cached && cached[key] == null) return
+        // A cached miss is skipped, unless the item is stored but unreadable.
+        if (key in cached && cached[key] == null && key !in IosPluginState.undecodableKeys) return
         onStorageDispatcher { IosKeychain.delete(key) }
         IosPluginState.secureValues = IosPluginState.secureValues + (key to null)
+        IosPluginState.undecodableKeys = IosPluginState.undecodableKeys - key
     }
 
     /**
@@ -263,8 +318,16 @@ public class IosPluginKeyValueStore : KeyValueStore {
                 }
             }
         }.toMap()
-        IosPluginState.plainValues = loaded
-        return loaded
+        // A value holding half of a character written as two (an emoji, escaped in the file) cannot be
+        // stored as it is, in the Keychain or the file: it is unreadable, read as absent, and gone with
+        // the next write, so it never blocks the migration or comes back as another value.
+        val whole = loaded.filterValues(String::isWholeText)
+        if (whole.size != loaded.size) {
+            Log.warn("Storage") { "Dropping ${loaded.size - whole.size} stored plugin value(s) that cannot be stored as they are" }
+            IosPluginState.plainFileStale = true
+        }
+        IosPluginState.plainValues = whole
+        return whole
     }
 
     /** Writes before publishing the new cache snapshot, preserving the store's atomic semantics. */
@@ -276,6 +339,32 @@ public class IosPluginKeyValueStore : KeyValueStore {
             val encoded = PluginJson.encodeToString(IosPluginState.serializer, snapshot)
             writeUtf8(IosPluginState.statePath, encoded)
             IosPluginState.plainValues = snapshot
+            IosPluginState.plainFileStale = false
+        }
+    }
+
+    /**
+     * Writes [next] when it changes the file's values, or when the file still holds values that
+     * were dropped as read ([IosPluginState.plainFileStale]): a write that only reaches the
+     * Keychain still takes them off the disk.
+     */
+    private suspend fun persistPlainValuesIfChangedLocked(current: Map<String, String>, next: Map<String, String>) {
+        if (next != current || IosPluginState.plainFileStale) persistPlainValuesLocked(next)
+    }
+
+    /**
+     * Takes [key]'s legacy copy out of the file after its Keychain value is stored. Should the
+     * file not be written, the copy is dropped from the cache and the file marked stale, so the
+     * next write of the file removes it; until then a launch's migration drops it too, because
+     * the Keychain already holds the key.
+     */
+    private suspend fun dropPlainCopyLocked(current: Map<String, String>, key: String) {
+        try {
+            persistPlainValuesIfChangedLocked(current, current - key)
+        } catch (error: Throwable) {
+            Log.warnKindOnly("Storage", error) { "A legacy plugin value stayed in the file; the next write removes it" }
+            IosPluginState.plainValues = current - key
+            IosPluginState.plainFileStale = true
         }
     }
 
@@ -293,17 +382,26 @@ public class IosPluginKeyValueStore : KeyValueStore {
                 IosPluginState.sensitiveMigrationChecked = true
                 return@withContext
             }
+            // The file's pending rewrite goes before any Keychain write, so its failure fails this
+            // access with nothing changed yet.
+            if (IosPluginState.plainFileStale) persistPlainValuesLocked(original)
             val migration = try {
                 onStorageDispatcher {
                     val migratedSecureValues = mutableMapOf<String, String?>()
+                    // A Keychain item that is stored but unreadable stays as it is, and so does its
+                    // legacy copy: neither replaces the other, and removing the key removes both.
+                    val undecodable = original.keys.filter { key ->
+                        isSensitivePluginKey(key) && runCatching { IosKeychain.get(key) }.exceptionOrNull() is IosKeychainUndecodableException
+                    }.toSet()
                     val remaining = migrateLegacySensitivePluginValues(
-                        plainValues = original,
+                        plainValues = original - undecodable,
                         readSecure = { key ->
                             IosKeychain.get(key).also { migratedSecureValues[key] = it }
                         },
                         writeSecure = IosKeychain::set,
-                    )
-                    remaining to migratedSecureValues.toMap()
+                    ) + original.filterKeys { it in undecodable }
+                    undecodable.forEach { migratedSecureValues[it] = null }
+                    Triple(remaining, migratedSecureValues.toMap(), undecodable)
                 }
             } catch (error: Throwable) {
                 if (!markKeychainUnavailable(error)) throw error
@@ -312,10 +410,11 @@ public class IosPluginKeyValueStore : KeyValueStore {
                 IosPluginState.sensitiveMigrationChecked = true
                 return@withContext
             }
-            val (remaining, migratedSecureValues) = migration
+            val (remaining, migratedSecureValues, undecodable) = migration
             if (remaining != original) persistPlainValuesLocked(remaining)
             // Every migration read is now authoritative, including confirmed missing entries.
             IosPluginState.secureValues = IosPluginState.secureValues + migratedSecureValues
+            IosPluginState.undecodableKeys = IosPluginState.undecodableKeys + undecodable
             IosPluginState.sensitiveMigrationChecked = true
         }
     }
@@ -443,8 +542,17 @@ private object IosPluginState {
     val serializer = MapSerializer(String.serializer(), String.serializer())
     val statePath: String by lazy { IosApplicationPaths.file("plugin-state.json") }
     var plainValues: Map<String, String>? = null
+    /**
+     * The file still holds values [plainValues] dropped (half of a character): the next write of
+     * the file removes them, whichever key it changes, and only then is this cleared.
+     */
+    var plainFileStale: Boolean = false
     // Null values are deliberate cached misses. containsKey() distinguishes them from not loaded.
     var secureValues: Map<String, String?> = emptyMap()
+    // Keychain items that are stored but hold no readable text; cached as misses in secureValues.
+    var undecodableKeys: Set<String> = emptySet()
+    // Held by IosPluginKeyValueStore.exclusive and by every single read or write, outside mutex.
+    val lock = TransactionLock()
     var sensitiveMigrationChecked: Boolean = false
 
     // Simulator debug builds may not have an application-identifier entitlement. In that
@@ -512,9 +620,18 @@ private fun quarantineCorruptFile(source: String, destinationPrefix: String) {
 
 @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
 private fun writeUtf8(path: String, value: String) {
+    requireWholeText(value)
     val data = NSString.create(string = value).dataUsingEncoding(NSUTF8StringEncoding)
         ?: error("Unable to encode persisted Shinsou X data")
     check(data.writeToFile(path, atomically = true)) { "Unable to persist Shinsou X data" }
+}
+
+/**
+ * Refuses text holding half of a character written as two (an emoji): encoded, it would be
+ * replaced or dropped, and read back as another value.
+ */
+private fun requireWholeText(value: String) {
+    value.encodeToByteArray(0, value.length, throwOnInvalidSequence = true)
 }
 
 @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
@@ -523,6 +640,7 @@ private object IosKeychain {
     private const val ERR_SEC_SUCCESS: OSStatus = 0
 
     fun set(account: String, value: String) {
+        requireWholeText(value)
         val data = NSString.create(string = value).dataUsingEncoding(NSUTF8StringEncoding)
             ?: error("Unable to encode Keychain value")
         val serviceRef = CFBridgingRetain(NSString.create(string = SERVICE))
@@ -598,10 +716,10 @@ private object IosKeychain {
                 requireStatus(status, "read")
                 val resultValue = result.value ?: error("Keychain read returned no value")
                 val data = CFBridgingRelease(resultValue) as? NSData
-                    ?: error("Keychain read returned an invalid value")
+                    ?: throw IosKeychainUndecodableException("Keychain read returned an invalid value")
                 @Suppress("CAST_NEVER_SUCCEEDS")
                 NSString.create(data, NSUTF8StringEncoding) as? String
-                    ?: error("Keychain value is not valid UTF-8")
+                    ?: throw IosKeychainUndecodableException("Keychain value is not valid UTF-8")
             }
         } finally {
             CFBridgingRelease(serviceRef)
@@ -661,6 +779,9 @@ private class IosKeychainException(
     val status: OSStatus,
     operation: String,
 ) : IllegalStateException("Keychain $operation failed with status $status")
+
+/** The item is stored, but what it holds is not text: reading it again cannot help. */
+private class IosKeychainUndecodableException(message: String) : IllegalStateException(message)
 
 private const val ERR_SEC_MISSING_ENTITLEMENT: OSStatus = -34018
 

@@ -60,6 +60,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.shinsou.kmp.plugin.contracts.ServerSources
 import dev.shinsou.kmp.plugin.contracts.ContentAcquisition
 import dev.shinsou.kmp.plugin.contracts.ExtensionLibraryBinding
 import dev.shinsou.kmp.plugin.contracts.ExtensionManagement
@@ -209,6 +210,7 @@ public fun <B, S> BrowseScreen(
     B : SourceWebSession,
     B : ExtensionManagement,
     B : ExtensionTrust,
+    B : ServerSources,
     S : SyncWorks,
     S : SyncReviews,
     S : SyncSharing {
@@ -242,7 +244,7 @@ public fun <B, S> BrowseScreen(
             BrowseHeader(state, holders, snapshot, callbacks)
             when (state.section) {
                 BrowseSection.Sources -> BrowseSourcesPage(holders, snapshot, filters, callbacks, host)
-                BrowseSection.Extensions -> BrowseExtensionsPage(state, extensions, snapshot, filters, sync)
+                BrowseSection.Extensions -> BrowseExtensionsPage(state, extensions, snapshot, filters, sync, callbacks)
                 BrowseSection.Migration -> MigrationPane(
                     migrations = snapshot.migrations.filter { it.title.contains(state.query, ignoreCase = true) },
                     sources = snapshot.sources.filter { it.enabled && filters.admits(it.isNsfw, it.language) },
@@ -376,6 +378,7 @@ private fun BrowseExtensionsPage(
     snapshot: dev.shinsou.kmp.plugin.contracts.BrowseSnapshot,
     filters: BrowseSourceFilters,
     sync: dev.shinsou.kmp.sync.v3.SyncStatus?,
+    servers: ServerSources,
 ) {
     ExtensionsPane(
         operation = extensions.operations.active,
@@ -398,6 +401,7 @@ private fun BrowseExtensionsPage(
         onPermissions = extensions::editPermissions,
         onTrust = extensions::setTrusted,
         repositoryBusy = extensions.repositoryWork > 0,
+        servers = servers,
     )
 }
 
@@ -443,7 +447,7 @@ private fun <B, S> BrowseOverlays(
     overlays.activeSource?.let { source ->
         // The dialog reads the live source row: cookies and the saved account change while it is open.
         val live = snapshot.sources.firstOrNull { it.identityKey == source.identityKey } ?: source
-        if (state.loginSourceIdentity == source.identityKey) {
+        if (state.loginSourceIdentity == source.identityKey && !isHostOwnedSource(live)) {
             SourceSettingsDialog(
                 source = live,
                 settings = callbacks,

@@ -1,0 +1,63 @@
+# ADR-0014 P0 testbed: self-hosted servers that speak OPDS / OPDS-PSE / Komga / Kavita / Suwayomi.
+#
+#   python3 -I generate_library.py "$TESTBED/library"
+#   TESTBED=/tmp/shinsou-testbed podman compose -f compose.yaml up -d     (docker compose works too)
+#   TESTBED=/tmp/shinsou-testbed python3 -I provision.py                   (creates users, libraries, keys)
+#
+# Every server gets the same synthetic library mounted read-only. Ports are bound to 127.0.0.1 only.
+name: shinsou-server-source-testbed
+
+services:
+  komga:
+    image: docker.io/gotson/komga:latest
+    ports: ["127.0.0.1:25600:25600"]
+    volumes:
+      - ${TESTBED}/data/komga:/config
+      - ${TESTBED}/library:/library:ro
+    environment:
+      - TZ=UTC
+
+  kavita:
+    image: docker.io/jvmilazz0/kavita:latest
+    ports: ["127.0.0.1:5000:5000"]
+    volumes:
+      - ${TESTBED}/data/kavita:/kavita/config
+      - ${TESTBED}/library:/library:ro
+
+  suwayomi:
+    image: ghcr.io/suwayomi/suwayomi-server:stable
+    ports: ["127.0.0.1:4567:4567"]
+    volumes:
+      - ${TESTBED}/data/suwayomi:/home/suwayomi/.local/share/Tachidesk
+      - ${TESTBED}/library/suwayomi-local:/home/suwayomi/.local/share/Tachidesk/local:ro
+    environment:
+      - TZ=UTC
+      - BASIC_AUTH_ENABLED=true
+      - BASIC_AUTH_USERNAME=fixture
+      - BASIC_AUTH_PASSWORD=fixture-pass
+
+  codex:
+    image: docker.io/ajslater/codex:latest
+    ports: ["127.0.0.1:9810:9810"]
+    volumes:
+      - ${TESTBED}/data/codex:/config
+      - ${TESTBED}/library:/comics:ro
+
+  stump:
+    image: docker.io/aaronleopold/stump:latest
+    ports: ["127.0.0.1:10801:10801"]
+    volumes:
+      - ${TESTBED}/data/stump:/config
+      - ${TESTBED}/library:/data:ro
+
+  ubooquity:
+    image: lscr.io/linuxserver/ubooquity:latest
+    ports: ["127.0.0.1:2202:2202", "127.0.0.1:2203:2203"]
+    volumes:
+      - ${TESTBED}/data/ubooquity:/config
+      - ${TESTBED}/library/manga:/comics:ro
+      - ${TESTBED}/library/books:/books:ro
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=UTC

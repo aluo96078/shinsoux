@@ -16,6 +16,7 @@ import dev.shinsou.kmp.plugin.network.normalizePluginUserAgent
 import dev.shinsou.kmp.plugin.storage.BILIMANGA_MANGA_SOURCE_ID
 import dev.shinsou.kmp.plugin.storage.PluginCookie
 import dev.shinsou.kmp.plugin.storage.PluginCredential
+import dev.shinsou.kmp.plugin.storage.PluginStorage
 /** [SourceWebSession] of [PluginBrowseAdapter]: source cookies and browser challenges. */
 internal class PluginSourceWebSession(
     private val shared: PluginBrowseState,
@@ -33,8 +34,16 @@ internal class PluginSourceWebSession(
             }
             require(cookie.name.isNotBlank()) { "Cookie name cannot be blank" }
             require(cookie.domain.isNotBlank()) { "Cookie domain cannot be blank" }
-            core.storageForSourceUi(sourceId).setCookie(
+            val storage = core.storageForSourceUi(sourceId)
+            // A cookie set by hand (a cookie-file import: perhaps another account) is a sign-in too:
+            // a new session before and after it, so no request begun earlier sends it or overwrites it.
+            val owned = storage.renewCookieSession(storageId)
+            val movedOn = try {
+                // Only into the session just begun: after a sign-out meanwhile (another instance's
+                // included) the cookie is not written back into the cleared jar.
+                val written = storage.setCookieInSession(
                 storageId,
+                owned,
                 PluginCookie(
                     name = cookie.name,
                     value = cookie.value,
@@ -45,9 +54,37 @@ internal class PluginSourceWebSession(
                     httpOnly = cookie.httpOnly,
                     hostOnly = cookie.hostOnly,
                 ),
-            )
+                )
+                check(written) { "The source signed out while the cookie was saved" }
+                endCookieEdit(storage, storageId, owned, null)
+            } catch (@Suppress("TooGenericExceptionCaught") failure: Throwable) {
+                // However the write ended (a cancellation included), the session moves on again; the
+                // write's failure stays the one reported, the renewal's added to it.
+                endCookieEdit(storage, storageId, owned, failure)
+                throw failure
+            }
+            // Cleared or replaced (another instance's sign-out or import) before the session moved on:
+            // the cookie is gone with it, and the source is not marked signed in by this edit.
+            checkNotNull(movedOn) { "The source signed out while the cookie was saved" }
             core.markSourceSignedIn(storageId, true)
             core.rebuildSnapshot(errorMessage = null)
+        }
+
+    /**
+     * The session moved on again after a hand-set cookie, not cancellable, only while it is still
+     * this edit's ([owned]): a newer one (another instance's import or sign-in) is never moved on.
+     * A failure of its own is added to [earlier] when the edit already failed, else thrown.
+     */
+    @Suppress("TooGenericExceptionCaught", "SuspendFunSwallowedCancellation") // under NonCancellable; every failure is reported
+    private suspend fun endCookieEdit(storage: PluginStorage, storageId: Long, owned: String, earlier: Throwable?): String? =
+        withContext(NonCancellable) {
+            try {
+                storage.renewCookieSessionIf(storageId, owned)
+            } catch (failure: Throwable) {
+                if (earlier == null) throw failure
+                earlier.addSuppressed(failure)
+                null
+            }
         }
 
     override suspend fun importSourceWebChallengeSession(
@@ -80,7 +117,9 @@ internal class PluginSourceWebSession(
                 checkNotNull(manager.source(sourceId)) { "Unknown source: $sourceId" }
                 sourceId
             }
-            core.storageForSourceUi(sourceId).deleteCookie(storageId, name, domain)
+            // Deleted on purpose: the session moves on in the same storage step the cookie goes,
+            // so no request reads it in between and no response to one begun before writes it back.
+            core.storageForSourceUi(sourceId).renewCookieSessionDeleting(storageId, name, domain)
             core.rebuildSnapshot(errorMessage = null)
         }
 
@@ -169,7 +208,9 @@ internal class PluginSourceWebSession(
                 if (hasSuppliedCredentialFields) {
                     suppliedCredential
                 } else {
-                    boundStorage.getCredential(storageId)
+                    // The credential last verified: one a sign-in staged (and never took back: the app
+                    // ended first) is no saved account to fill in.
+                    boundStorage.getVerifiedCredential(storageId)
                         ?.takeIf { it.username.isNotBlank() && it.password.isNotEmpty() }
                 }
             } else {

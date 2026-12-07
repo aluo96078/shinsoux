@@ -1,10 +1,12 @@
 package dev.shinsou.kmp.plugin.network
 
+import dev.shinsou.kmp.plugin.storage.hostCookieSession
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.logging.Log
 import io.ktor.client.request.request
 import io.ktor.http.Url
 import io.ktor.http.parseServerSetCookieHeader
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -60,6 +62,8 @@ public class PluginNetworkClient(
     private val explicitRefererWithoutCredentials: Boolean = false,
     private val failureBackoff: PluginSourceFailureBackoff = PluginSourceFailureBackoff(),
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    // A sign-in's own cookie session: every request is sent, and its cookies stored, only in it.
+    private val pinnedCookieSession: String? = null,
 ) {
     /** Shares transport/rate-limit policy but applies a capability-filtered storage view. */
     public fun scopedToStorage(storage: PluginStorage): PluginNetworkClient = PluginNetworkClient(
@@ -73,9 +77,28 @@ public class PluginNetworkClient(
         credentialsEnabled = credentialsEnabled,
         explicitRefererWithoutCredentials = explicitRefererWithoutCredentials,
         failureBackoff = failureBackoff,
+        pinnedCookieSession = pinnedCookieSession,
     )
 
-    /** Binds a manifest/runtime-specific exact-origin policy while preserving this client setup. */
+    /**
+     * This client, with every request of it sent (and its response's cookies stored) only while
+     * the cookie session is still [session], the one a sign-in opened: once a newer sign-in or a
+     * sign-out moved it on, the request fails rather than read or write the newer account's jar.
+     */
+    internal fun pinnedToCookieSession(session: String): PluginNetworkClient = PluginNetworkClient(
+        transport = transport,
+        storage = storage,
+        requestBuilder = requestBuilder,
+        requestGate = requestGate,
+        nowEpochMillis = nowEpochMillis,
+        policy = policy,
+        hostResolver = hostResolver,
+        credentialsEnabled = credentialsEnabled,
+        explicitRefererWithoutCredentials = explicitRefererWithoutCredentials,
+        failureBackoff = failureBackoff,
+        pinnedCookieSession = session,
+    )
+
     /**
      * ADR-0002 §6.4: the network of a one-shot login sandbox. Only this client's credential
      * origins stay reachable (as request and credential origins); no content plane, no CDN
@@ -96,6 +119,7 @@ public class PluginNetworkClient(
         )
     }
 
+    /** Binds a manifest/runtime-specific exact-origin policy while preserving this client setup. */
     public fun scopedToPolicy(policy: PluginNetworkPolicy): PluginNetworkClient = PluginNetworkClient(
         transport = transport,
         storage = storage,
@@ -107,6 +131,7 @@ public class PluginNetworkClient(
         credentialsEnabled = credentialsEnabled,
         explicitRefererWithoutCredentials = explicitRefererWithoutCredentials,
         failureBackoff = failureBackoff,
+        pinnedCookieSession = pinnedCookieSession,
     )
 
     /**
@@ -156,6 +181,17 @@ public class PluginNetworkClient(
             maxResponseBytes = minOf(request.maxResponseBytes, policy.maxResponseBytes),
         )
         val initialUrl = Url(request.url)
+        // Taken once, before any hop reads the jar: a sign-out at any point after this moves the
+        // session on, and no later response of this request — a redirect hop's included — can
+        // write to the new one (see storeResponseCookies).
+        // A policy no origin may send credentials to never stores a cookie, and a runtime without
+        // COOKIE_STORAGE never has one: neither reads the session (nor may it, see
+        // PermissionFilteredPluginStorage.cookieSession).
+        val readsCookies = credentialsEnabled && responseCookiesStored && policy.credentialOrigins.isNotEmpty()
+        // A sign-in's client uses the session the sign-in opened, never whichever is current now.
+        val cookieSession = if (readsCookies) pinnedCookieSession ?: storage.cookieSession(sourceId) else null
+        // A sign-in's (or sign-out's) client checks its session on every hop, cookies kept or not.
+        val checkedSession = cookieSession ?: pinnedCookieSession
         var redirects = 0
         while (true) {
             val target = Url(currentRequest.url)
@@ -176,6 +212,12 @@ public class PluginNetworkClient(
                     includeContentType = currentRequest.body.isNotEmpty(),
                 )
             }
+            // Never with the cookies of a session begun after this request started (a sign-out,
+            // then another account's sign-in): not on a redirect, which replays its body, nor on
+            // the first hop, whose DNS lookup or queue may outlast the sign-out.
+            // A pinned client (a sign-in's or sign-out's) checks every hop, to any origin: once its
+            // session moved on, it sends nothing more.
+            val sameSession = checkedSession == null || !credentialOrigin && pinnedCookieSession == null
             val built = requestBuilder.build(
                 sourceId,
                 currentRequest.copy(headers = requestHeaders),
@@ -199,7 +241,12 @@ public class PluginNetworkClient(
             }
             failureBackoff.check(sourceId, built.originalUrl.host)
             val response = boundedPluginHttpResponse(requestGate.run(built.originalUrl.host) {
+                // Checked as the hop is sent (after the jar was read, the gate let it through and
+                // the backoff's own lock was taken), against the session taken before the first
+                // hop: any sign-out or sign-in since stops it. It is not the server's failure, so
+                // it never counts in the failure backoff.
                 failureBackoff.run(sourceId, built.originalUrl.host) {
+                    if (!sameSession) requireCookieSession(sourceId, checkedSession)
                     when {
                         policy.allowDeveloperUnpinnedTransport ->
                             transport.execute(built.transportRequest)
@@ -210,7 +257,9 @@ public class PluginNetworkClient(
             // Set-Cookie is a credential-plane write. An origin that is allowed only for ordinary
             // requests must not plant a parent-domain cookie which will later be sent to a
             // credential origin (for example evil.api.example -> Domain=api.example).
-            if (credentialOrigin) storeResponseCookies(sourceId, response, built.originalUrl)
+            if (credentialOrigin && cookieSession != null) {
+                storeResponseCookies(sourceId, response, built.originalUrl, cookieSession)
+            }
 
             val location = response.headers.pluginHeaderValues("Location").singleOrNull()?.trim().orEmpty()
             if (response.status !in REDIRECT_STATUSES || location.isEmpty()) return response
@@ -229,6 +278,22 @@ public class PluginNetworkClient(
 
             currentRequest = redirectedRequest(currentRequest, response.status, built.originalUrl, nextUrl, initialUrl)
             redirects++
+        }
+    }
+
+    @Suppress("ThrowsCount") // a cancellation passes; an unreadable store and a changed session each refuse the hop
+    private suspend fun requireCookieSession(sourceId: Long, session: String?) {
+        // A store that cannot say is no change seen either way: the hop is not sent, and as nothing
+        // reached the host, nothing counts against it.
+        val current = try {
+            storage.hostCookieSession(sourceId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (@Suppress("TooGenericExceptionCaught") error: Exception) {
+            throw PluginCookieSessionChangedException("The cookie session could not be read", error)
+        }
+        if (current != session) {
+            throw PluginCookieSessionChangedException("The cookie session changed while the request waited to be sent")
         }
     }
 
@@ -279,46 +344,61 @@ public class PluginNetworkClient(
     private fun reviewedCompatibleHeaders(headers: Map<String, String>): Map<String, String> =
         headers.filterKeys { !it.equals("Connection", ignoreCase = true) }
 
+    /**
+     * Automatic cookie persistence is an optional side effect of NETWORK. A runtime that lacks
+     * COOKIE_STORAGE must still be able to make ordinary network requests; direct bridge cookie
+     * mutation remains fail-closed in PermissionFilteredPluginStorage.
+     */
+    private val responseCookiesStored: Boolean
+        get() = storage !is PermissionFilteredPluginStorage || storage.cookiesAllowedForNetwork
+
+    /**
+     * Applies the response's cookies to the jar of [session], the cookie session the request was
+     * sent in. Once the cookies were cleared (a sign-out) or another sign-in began, the session is
+     * another one, and the rest of this response's cookies are dropped: they belong to the session
+     * that ended. The request then fails, so no caller (a sign-in whose answer set its account's
+     * cookie) takes for done what the jar never kept.
+     */
     private suspend fun storeResponseCookies(
         sourceId: Long,
         response: PluginHttpResponse,
         origin: Url,
+        session: String,
     ) {
-        // Automatic cookie persistence is an optional side effect of NETWORK. A runtime that
-        // lacks COOKIE_STORAGE must still be able to make ordinary network requests; direct
-        // bridge cookie mutation remains fail-closed in PermissionFilteredPluginStorage.
-        if (storage is PermissionFilteredPluginStorage && !storage.cookiesAllowedForNetwork) return
-        response.headers.pluginHeaderValues("Set-Cookie")
-            .mapNotNull { parseSetCookie(it, origin) }
-            .forEach { cookie ->
-                if (cookie.expiresAtEpochMillis != null && cookie.expiresAtEpochMillis <= nowEpochMillis()) {
-                    storage.deleteCookieExact(sourceId, cookie.name, cookie.domain, cookie.path)
-                } else {
-                    storeCookieWithinQuota(sourceId, cookie)
-                }
+        for (cookie in response.headers.pluginHeaderValues("Set-Cookie").mapNotNull { parseSetCookie(it, origin) }) {
+            val applied = if (cookie.expiresAtEpochMillis != null && cookie.expiresAtEpochMillis <= nowEpochMillis()) {
+                storage.deleteCookieExactInSession(sourceId, session, cookie.name, cookie.domain, cookie.path)
+            } else {
+                storeCookieWithinQuota(sourceId, session, cookie)
             }
+            if (!applied) {
+                throw PluginCookieSessionChangedException("The cookie session changed before the response's cookies were stored")
+            }
+        }
     }
 
     /**
      * A full cookie jar must not fail a request whose response already arrived. Expired cookies
      * are only removed when the site replaces them, so a site that keeps issuing new names fills
-     * the jar: drop the expired ones and try once more, then give up on this cookie only.
+     * the jar: drop the expired ones and try once more, then give up on this cookie only. False
+     * only once [session] is no longer the current one.
      */
-    private suspend fun storeCookieWithinQuota(sourceId: Long, cookie: PluginCookie) {
+    private suspend fun storeCookieWithinQuota(sourceId: Long, session: String, cookie: PluginCookie): Boolean {
         try {
-            storage.setCookie(sourceId, cookie)
-            return
+            return storage.setCookieInSession(sourceId, session, cookie)
         } catch (_: IllegalArgumentException) {
             // Quota (or an invalid cookie): fall through.
         }
-        storage.deleteExpiredCookies(sourceId, nowEpochMillis())
-        try {
-            storage.setCookie(sourceId, cookie)
+        // Checked against [session] too: a sign-out since leaves the new session's jar alone.
+        return try {
+            storage.deleteExpiredCookiesInSession(sourceId, session, nowEpochMillis()) &&
+                storage.setCookieInSession(sourceId, session, cookie)
         } catch (error: IllegalArgumentException) {
             // Still over quota with live cookies only: the request itself succeeded.
             Log.warn("Plugin", error) {
                 "Failed to store a response cookie; continuing without it"
             }
+            true
         }
     }
 

@@ -1,0 +1,11 @@
+{
+ "data": {
+  "updateChapter": {
+   "chapter": {
+    "id": 1,
+    "lastPageRead": 2,
+    "isRead": false
+   }
+  }
+ }
+}

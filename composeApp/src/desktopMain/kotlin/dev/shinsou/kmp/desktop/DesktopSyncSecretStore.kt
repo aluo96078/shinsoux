@@ -33,15 +33,14 @@ import java.util.concurrent.ConcurrentHashMap
 /** macOS and Windows: the sync credentials go through the one [DesktopPluginKeyValueStore] of the data directory (master key in the Keychain or DPAPI). */
 internal class DesktopSyncSecretStore(
     private val store: DesktopPluginKeyValueStore,
-    private val ioDispatcher: CoroutineDispatcher,
 ) : SyncSecretStore {
     override val protection: SecretProtection = SecretProtection.Protected
 
-    override suspend fun read(key: String): SecureRead = runInterruptible(ioDispatcher) { store.readSecret(key) }
+    override suspend fun read(key: String): SecureRead = store.readSecret(key)
 
-    override suspend fun write(key: String, value: String): Unit = runInterruptible(ioDispatcher) { store.writeSecret(key, value) }
+    override suspend fun write(key: String, value: String): Unit = store.writeSecret(key, value)
 
-    override suspend fun remove(key: String): Unit = runInterruptible(ioDispatcher) { store.removeSecret(key) }
+    override suspend fun remove(key: String): Unit = store.removeSecret(key)
 }
 
 /** Which [SyncSecretStore] a desktop gets (ADR-0015 §11.15.6). */

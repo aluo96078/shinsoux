@@ -1,0 +1,184 @@
+{
+ "metadata": {
+  "title": "Sample Chronicle",
+  "modified": "2026-11-26T18:06:24Z",
+  "itemsPerPage": 20,
+  "currentPage": 1,
+  "numberOfItems": 2
+ },
+ "links": [
+  {
+   "rel": "self",
+   "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MX521Z33"
+  },
+  {
+   "title": "Home",
+   "rel": "start",
+   "href": "http://komga.fixture.lan/opds/v2/catalog",
+   "type": "application/opds+json"
+  },
+  {
+   "title": "Search",
+   "rel": "search",
+   "href": "http://komga.fixture.lan/opds/v2/search{?query}",
+   "type": "application/opds+json",
+   "templated": true
+  }
+ ],
+ "publications": [
+  {
+   "context": "https://readium.org/webpub-manifest/context.jsonld",
+   "metadata": {
+    "title": "Sample Chronicle 1",
+    "modified": "2026-11-26T18:06:33.615Z",
+    "contributor": [
+     "Synthetic Fixture"
+    ],
+    "numberOfPages": 3,
+    "belongsTo": {
+     "series": [
+      {
+       "name": "Sample Chronicle",
+       "position": 1.0,
+       "links": [
+        {
+         "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MX521Z33",
+         "type": "application/opds+json"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "links": [
+    {
+     "rel": "self",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPX/manifest",
+     "type": "application/webpub+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://opds-spec.org/acquisition",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPX/file",
+     "type": "application/epub+zip",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://www.cantook.com/api/progression",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPX/progression",
+     "type": "application/vnd.readium.progression+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "images": [
+    {
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPX/thumbnail",
+     "type": "image/jpeg",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "readingOrder": [],
+   "resources": [],
+   "toc": [],
+   "landmarks": [],
+   "pageList": []
+  },
+  {
+   "context": "https://readium.org/webpub-manifest/context.jsonld",
+   "metadata": {
+    "title": "Sample Chronicle 2",
+    "modified": "2026-11-26T18:06:33.621Z",
+    "contributor": [
+     "Synthetic Fixture"
+    ],
+    "numberOfPages": 3,
+    "belongsTo": {
+     "series": [
+      {
+       "name": "Sample Chronicle",
+       "position": 2.0,
+       "links": [
+        {
+         "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MX521Z33",
+         "type": "application/opds+json"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "links": [
+    {
+     "rel": "self",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPY/manifest",
+     "type": "application/webpub+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://opds-spec.org/acquisition",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPY/file",
+     "type": "application/epub+zip",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://www.cantook.com/api/progression",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPY/progression",
+     "type": "application/vnd.readium.progression+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "images": [
+    {
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MX5J1XPY/thumbnail",
+     "type": "image/jpeg",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "readingOrder": [],
+   "resources": [],
+   "toc": [],
+   "landmarks": [],
+   "pageList": []
+  }
+ ]
+}

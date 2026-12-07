@@ -117,6 +117,14 @@ public class HostExtensionSourceV2 internal constructor(
         return implementation.units(remotePublicationId, page).also(::validateUnitPage)
     }
 
+    /** [ExtensionSourceV2.migrationUnits], checked as [units] is. */
+    public suspend fun migrationUnits(remotePublicationId: String, page: Int): PagedResultV2<RemoteUnitV2> {
+        requireCapability(ExtensionCapability.UNITS)
+        requireSafeIdentifier(remotePublicationId, "Remote publication id")
+        requirePage(page)
+        return implementation.migrationUnits(remotePublicationId, page).also(::validateUnitPage)
+    }
+
     public suspend fun content(remotePublicationId: String, remoteUnitId: String): UnitContentResultV2 {
         requireCapability(ExtensionCapability.CONTENT)
         requireSafeIdentifier(remotePublicationId, "Remote publication id")

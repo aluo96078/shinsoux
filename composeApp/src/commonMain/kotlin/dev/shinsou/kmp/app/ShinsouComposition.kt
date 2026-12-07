@@ -32,6 +32,7 @@ import dev.shinsou.kmp.download.DownloadManager
 import dev.shinsou.kmp.download.DownloadManagerChapterDownloads
 import dev.shinsou.kmp.files.AppFileSystem
 import dev.shinsou.kmp.files.KeyValueStore
+import dev.shinsou.kmp.files.TransactionalKeyValueStore
 import dev.shinsou.kmp.local.LocalChapterNaming
 import dev.shinsou.kmp.local.LocalContentManager
 import dev.shinsou.kmp.ui.i18n.ShinsouStrings
@@ -93,7 +94,7 @@ import kotlin.time.Clock
 public class ShinsouComposition(
     public val repository: ShinsouRepository,
     private val httpClient: HttpClient,
-    private val pluginKeyValueStore: KeyValueStore,
+    private val pluginKeyValueStore: TransactionalKeyValueStore,
     fileSystem: AppFileSystem,
     runtimeFactory: ScriptPluginRuntimeFactory,
     autoBackupService: AutoBackupService? = null,
@@ -492,6 +493,10 @@ public class ShinsouComposition(
             // On failure: secure proxy hydration can be retried from settings when keychain access returns.
             startupStep("Could not load the proxy secret") {
                 plugins.hydrateProxySecret()
+            }
+            // On failure: each server is installed independently; the next launch retries the rest.
+            startupStep("Could not start the self-hosted server sources") {
+                plugins.startServerSources()
             }
             // On failure: PluginBrowseAdapter publishes its actionable logged in BrowseSnapshot.
             startupStep("Could not refresh the sources at startup") {

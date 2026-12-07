@@ -1,0 +1,415 @@
+{
+ "metadata": {
+  "title": "Pixel Tales",
+  "modified": "2026-11-26T18:06:22Z",
+  "itemsPerPage": 20,
+  "currentPage": 1,
+  "numberOfItems": 5
+ },
+ "links": [
+  {
+   "rel": "self",
+   "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ5T1SY0"
+  },
+  {
+   "title": "Home",
+   "rel": "start",
+   "href": "http://komga.fixture.lan/opds/v2/catalog",
+   "type": "application/opds+json"
+  },
+  {
+   "title": "Search",
+   "rel": "search",
+   "href": "http://komga.fixture.lan/opds/v2/search{?query}",
+   "type": "application/opds+json",
+   "templated": true
+  }
+ ],
+ "publications": [
+  {
+   "context": "https://readium.org/webpub-manifest/context.jsonld",
+   "metadata": {
+    "title": "Pixel Tales C1",
+    "modified": "2026-11-26T18:06:33.591Z",
+    "contributor": [
+     "Synthetic Fixture"
+    ],
+    "numberOfPages": 4,
+    "belongsTo": {
+     "series": [
+      {
+       "name": "Pixel Tales",
+       "position": 1.0,
+       "links": [
+        {
+         "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ5T1SY0",
+         "type": "application/opds+json"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "links": [
+    {
+     "rel": "self",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/manifest",
+     "type": "application/divina+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://opds-spec.org/acquisition",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/file",
+     "type": "application/vnd.comicbook+zip",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://www.cantook.com/api/progression",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/progression",
+     "type": "application/vnd.readium.progression+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "images": [
+    {
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTK/thumbnail",
+     "type": "image/jpeg",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "readingOrder": [],
+   "resources": [],
+   "toc": [],
+   "landmarks": [],
+   "pageList": []
+  },
+  {
+   "context": "https://readium.org/webpub-manifest/context.jsonld",
+   "metadata": {
+    "title": "Pixel Tales C2",
+    "modified": "2026-11-26T18:06:33.58Z",
+    "contributor": [
+     "Synthetic Fixture"
+    ],
+    "numberOfPages": 4,
+    "belongsTo": {
+     "series": [
+      {
+       "name": "Pixel Tales",
+       "position": 2.0,
+       "links": [
+        {
+         "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ5T1SY0",
+         "type": "application/opds+json"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "links": [
+    {
+     "rel": "self",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTH/manifest",
+     "type": "application/divina+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://opds-spec.org/acquisition",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTH/file",
+     "type": "application/vnd.comicbook+zip",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://www.cantook.com/api/progression",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTH/progression",
+     "type": "application/vnd.readium.progression+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "images": [
+    {
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTH/thumbnail",
+     "type": "image/jpeg",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "readingOrder": [],
+   "resources": [],
+   "toc": [],
+   "landmarks": [],
+   "pageList": []
+  },
+  {
+   "context": "https://readium.org/webpub-manifest/context.jsonld",
+   "metadata": {
+    "title": "Pixel Tales C3",
+    "modified": "2026-11-26T18:06:33.586Z",
+    "contributor": [
+     "Synthetic Fixture"
+    ],
+    "numberOfPages": 4,
+    "belongsTo": {
+     "series": [
+      {
+       "name": "Pixel Tales",
+       "position": 3.0,
+       "links": [
+        {
+         "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ5T1SY0",
+         "type": "application/opds+json"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "links": [
+    {
+     "rel": "self",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTJ/manifest",
+     "type": "application/divina+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://opds-spec.org/acquisition",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTJ/file",
+     "type": "application/vnd.comicbook+zip",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://www.cantook.com/api/progression",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTJ/progression",
+     "type": "application/vnd.readium.progression+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "images": [
+    {
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTJ/thumbnail",
+     "type": "image/jpeg",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "readingOrder": [],
+   "resources": [],
+   "toc": [],
+   "landmarks": [],
+   "pageList": []
+  },
+  {
+   "context": "https://readium.org/webpub-manifest/context.jsonld",
+   "metadata": {
+    "title": "Pixel Tales C4",
+    "modified": "2026-11-26T18:06:33.566Z",
+    "contributor": [
+     "Synthetic Fixture"
+    ],
+    "numberOfPages": 4,
+    "belongsTo": {
+     "series": [
+      {
+       "name": "Pixel Tales",
+       "position": 4.0,
+       "links": [
+        {
+         "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ5T1SY0",
+         "type": "application/opds+json"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "links": [
+    {
+     "rel": "self",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ5Y1Y60/manifest",
+     "type": "application/divina+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://opds-spec.org/acquisition",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ5Y1Y60/file",
+     "type": "application/vnd.comicbook+zip",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://www.cantook.com/api/progression",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ5Y1Y60/progression",
+     "type": "application/vnd.readium.progression+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "images": [
+    {
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ5Y1Y60/thumbnail",
+     "type": "image/jpeg",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "readingOrder": [],
+   "resources": [],
+   "toc": [],
+   "landmarks": [],
+   "pageList": []
+  },
+  {
+   "context": "https://readium.org/webpub-manifest/context.jsonld",
+   "metadata": {
+    "title": "Pixel Tales C5",
+    "modified": "2026-11-26T18:06:33.571Z",
+    "contributor": [
+     "Synthetic Fixture"
+    ],
+    "numberOfPages": 4,
+    "belongsTo": {
+     "series": [
+      {
+       "name": "Pixel Tales",
+       "position": 5.0,
+       "links": [
+        {
+         "href": "http://komga.fixture.lan/opds/v2/series/0SBN8MQ5T1SY0",
+         "type": "application/opds+json"
+        }
+       ]
+      }
+     ]
+    }
+   },
+   "links": [
+    {
+     "rel": "self",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTG/manifest",
+     "type": "application/divina+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://opds-spec.org/acquisition",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTG/file",
+     "type": "application/vnd.comicbook+zip",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    },
+    {
+     "rel": "http://www.cantook.com/api/progression",
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTG/progression",
+     "type": "application/vnd.readium.progression+json",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "images": [
+    {
+     "href": "http://komga.fixture.lan/opds/v2/books/0SBN8MQ661WTG/thumbnail",
+     "type": "image/jpeg",
+     "properties": {
+      "authenticate": {
+       "href": "http://komga.fixture.lan/opds/v2/auth",
+       "type": "application/opds-authentication+json"
+      }
+     }
+    }
+   ],
+   "readingOrder": [],
+   "resources": [],
+   "toc": [],
+   "landmarks": [],
+   "pageList": []
+  }
+ ]
+}

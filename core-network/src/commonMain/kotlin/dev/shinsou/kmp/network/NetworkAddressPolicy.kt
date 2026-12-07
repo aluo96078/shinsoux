@@ -25,6 +25,54 @@ public fun isCanonicalIpLiteral(raw: String): Boolean {
         (':' in host && parseIpv6(host) != null && host.split(':').none { '.' in it && !isCanonicalIpv4(it) })
 }
 
+/**
+ * The RFC 5952 spelling of an IPv6 literal (lower-case hex, no leading zeros, the longest run of
+ * two or more zero groups as `::`), the form OkHttp and TLS stacks report a peer in; null when
+ * [raw] is not IPv6. Comparing hosts in this form keeps `[0:0:0:0:0:0:0:1]` and `[::1]` the same host.
+ */
+public fun canonicalIpv6Literal(raw: String): String? {
+    val host = raw.trim().trim('[', ']').substringBefore('%').lowercase()
+    val bytes = host.takeIf { ':' in it }?.let(::parseIpv6) ?: return null
+    val words = IntArray(8) { ((bytes[it * 2].toInt() and 0xff) shl 8) or (bytes[it * 2 + 1].toInt() and 0xff) }
+    var bestStart = -1
+    var bestLength = 0
+    var index = 0
+    while (index < 8) {
+        if (words[index] != 0) {
+            index++
+            continue
+        }
+        val start = index
+        while (index < 8 && words[index] == 0) index++
+        if (index - start > bestLength) {
+            bestStart = start
+            bestLength = index - start
+        }
+    }
+    fun hex(from: Int, to: Int) = words.copyOfRange(from, to).joinToString(":") { it.toString(16) }
+    return if (bestLength < 2) hex(0, 8) else "${hex(0, bestStart)}::${hex(bestStart + bestLength, 8)}"
+}
+
+/**
+ * Whether [raw] is an IPv4 address in a spelling other than canonical dotted decimal (`010.0.0.1`,
+ * `0x7f.1`, `2130706433`): URL parsers read such a host as the address `inet_aton` gives, which
+ * a rule reading the digits as decimal would judge as a different one.
+ */
+public fun isAlternateIpv4Spelling(raw: String): Boolean {
+    val host = raw.trim().trimEnd('.')
+    return parseIpv4(host) != null && !isCanonicalIpv4(host)
+}
+
+/**
+ * The IPv4 address an IPv4-mapped IPv6 literal (`::ffff:a.b.c.d`) stands for, in dotted form; null
+ * for any other input. OkHttp connects to such a literal as that IPv4 address and reports it so.
+ */
+public fun ipv4MappedLiteral(raw: String): String? {
+    val host = raw.trim().trim('[', ']').substringBefore('%').lowercase()
+    val bytes = host.takeIf { ':' in it }?.let(::parseIpv6)?.takeIf { it.startsWith(IPV4_MAPPED_PREFIX, 96) } ?: return null
+    return (12 until 16).joinToString(".") { (bytes[it].toInt() and 0xff).toString() }
+}
+
 private fun isReservedHostName(host: String): Boolean =
     host == "localhost" || host.endsWith(".localhost") || host == "local" ||
         host.endsWith(".local") || host == "metadata.google.internal"
@@ -54,7 +102,7 @@ private fun isCanonicalIpv4(value: String): Boolean {
     val parts = value.split('.')
     return parts.size == 4 && parts.all { part ->
         part.isNotEmpty() && (part == "0" || !part.startsWith('0')) &&
-            part.all(Char::isDigit) && part.toIntOrNull()?.let { it in 0..255 } == true
+            part.all { it in '0'..'9' } && part.toIntOrNull()?.let { it in 0..255 } == true
     }
 }
 
@@ -84,15 +132,36 @@ private fun parseIpv4Part(part: String): Long? {
     return part.removePrefix("0x").removePrefix("0X").toLongOrNull(radix)?.takeIf { it >= 0 }
 }
 
+/**
+ * RFC 4291 text form only: one to four ASCII hex digits per group, a dotted-decimal IPv4 tail only as the
+ * last group, and `::` at most once, standing for at least one group. A looser reading (a `+` the
+ * number parser takes as a sign, an IPv4 tail past 255) would give a name to an address it is not.
+ */
 private fun parseIpv6(value: String): ByteArray? = runCatching {
     val halves = value.split("::")
     require(halves.size <= 2)
-    fun parseSide(side: String): List<Int> = if (side.isEmpty()) emptyList() else side.split(':').flatMap { token ->
-        if ('.' in token) listOfNotNull(parseIpv4(token)?.let { it ushr 16 }, parseIpv4(token)?.let { it and 0xffff })
-        else listOf(token.toInt(16).also { require(it in 0..0xffff) })
+    fun parseSide(side: String, endsAddress: Boolean): List<Int> = if (side.isEmpty()) emptyList() else {
+        val tokens = side.split(':')
+        tokens.flatMapIndexed { index, token ->
+            if ('.' in token) {
+                require(endsAddress && index == tokens.lastIndex && isCanonicalIpv4(token))
+                val ipv4 = requireNotNull(parseIpv4(token))
+                listOf(ipv4 ushr 16, ipv4 and 0xffff)
+            } else {
+                require(token.length in 1..4 && token.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' })
+                listOf(token.toInt(16))
+            }
+        }
     }
-    val left = parseSide(halves[0]); val right = if (halves.size == 2) parseSide(halves[1]) else emptyList()
-    val words = if (halves.size == 2) left + List(8 - left.size - right.size) { 0 } + right else left
+    val compressed = halves.size == 2
+    val left = parseSide(halves[0], endsAddress = !compressed)
+    val right = if (compressed) parseSide(halves[1], endsAddress = true) else emptyList()
+    val words = if (compressed) {
+        require(left.size + right.size <= 7)
+        left + List(8 - left.size - right.size) { 0 } + right
+    } else {
+        left
+    }
     require(words.size == 8)
     ByteArray(16) { index -> (words[index / 2] ushr (if (index % 2 == 0) 8 else 0)).toByte() }
 }.getOrNull()
