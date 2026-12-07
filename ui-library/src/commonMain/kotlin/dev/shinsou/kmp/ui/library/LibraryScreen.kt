@@ -112,6 +112,9 @@ import dev.shinsou.kmp.ui.i18n.text
 import kotlin.math.absoluteValue
 import kotlin.math.ceil
 import dev.shinsou.kmp.ui.components.CategoryNameDialog
+import androidx.compose.runtime.rememberCoroutineScope
+import dev.shinsou.kmp.ui.components.CategoryNameDraft
+import kotlinx.coroutines.launch
 
 @Composable
 public fun LibraryScreen(
@@ -123,8 +126,8 @@ public fun LibraryScreen(
     selectedMangaIds: Set<Long>,
     compactChrome: Boolean,
     onCategorySelected: (Long) -> Unit,
-    onCreateCategory: (String) -> Unit,
-    onRenameCategory: (Category, String) -> Unit,
+    onCreateCategory: suspend (String) -> Boolean,
+    onRenameCategory: suspend (Category, String) -> Boolean,
     onDeleteCategory: (Long) -> Unit,
     onReorderCategories: (List<Long>) -> Unit,
     onSelectionChange: (Set<Long>) -> Unit,
@@ -505,8 +508,8 @@ private fun CategoryStrip(
 private fun CategoryManagementDialog(
     categories: List<Category>,
     onDismiss: () -> Unit,
-    onCreate: (String) -> Unit,
-    onRename: (Category, String) -> Unit,
+    onCreate: suspend (String) -> Boolean,
+    onRename: suspend (Category, String) -> Boolean,
     onDelete: (Long) -> Unit,
     onReorder: (List<Long>) -> Unit,
 ) {
@@ -515,7 +518,8 @@ private fun CategoryManagementDialog(
     var creating by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Category?>(null) }
     var deleting by remember { mutableStateOf<Category?>(null) }
-    var name by remember { mutableStateOf("") }
+    val draft = remember { CategoryNameDraft() }
+    val scope = rememberCoroutineScope()
     var expandedCategoryMenuId by remember { mutableStateOf<Long?>(null) }
 
     fun move(categoryId: Long, delta: Int) {
@@ -532,25 +536,24 @@ private fun CategoryManagementDialog(
     when {
         creating -> CategoryNameDialog(
             title = strings.text(StringKey.NEW_CATEGORY),
-            value = name,
-            onValueChange = { name = it },
+            value = draft.name,
+            onValueChange = draft::edit,
             onDismiss = { creating = false },
-            onConfirm = {
-                onCreate(name.trim())
-                creating = false
-            },
+            // Closed only once the commit went through: a refused one keeps what was typed (section 9.25).
+            onConfirm = { scope.launch { if (draft.submit { onCreate(it) }) creating = false } },
+            failed = draft.failed,
+            busy = draft.committing,
         )
         editing != null -> {
             val category = editing ?: return
             CategoryNameDialog(
                 title = strings.text(StringKey.RENAME_CATEGORY),
-                value = name,
-                onValueChange = { name = it },
+                value = draft.name,
+                onValueChange = draft::edit,
                 onDismiss = { editing = null },
-                onConfirm = {
-                    onRename(category, name.trim())
-                    editing = null
-                },
+                onConfirm = { scope.launch { if (draft.submit { onRename(category, it) }) editing = null } },
+                failed = draft.failed,
+                busy = draft.committing,
             )
         }
         deleting != null -> {
@@ -580,7 +583,7 @@ private fun CategoryManagementDialog(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
-                            name = ""
+                            draft.start("")
                             creating = true
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -642,7 +645,7 @@ private fun CategoryManagementDialog(
                                                 leadingIcon = { Icon(Icons.Outlined.Edit, contentDescription = null) },
                                                 onClick = {
                                                     expandedCategoryMenuId = null
-                                                    name = category.name
+                                                    draft.start(category.name)
                                                     editing = category
                                                 },
                                             )

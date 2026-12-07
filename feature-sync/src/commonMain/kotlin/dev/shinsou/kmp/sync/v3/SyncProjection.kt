@@ -43,8 +43,6 @@ internal class SyncOutgoing(
     private val snapshot: AppSnapshot,
     private val identity: SyncIdentityResolver,
     private val categoryKey: (Long) -> String?,
-    /** What this cycle decided about the repositories of the snapshot. */
-    val repositories: RepositorySyncability = RepositorySyncability(),
 ) {
     private val linksByManga: Map<Long, List<Long>> by lazy {
         val map = HashMap<Long, MutableList<Long>>()
@@ -65,7 +63,6 @@ internal class SyncOutgoing(
     val mangaById: Map<Long, Manga> by lazy { snapshot.mangas.associateBy { it.id } }
     val chapterById: Map<Long, Chapter> by lazy { snapshot.chapters.associateBy { it.id } }
     val categoryById: Map<Long, Category> by lazy { snapshot.categories.associateBy { it.id } }
-    val repositoryByUrl: Map<String, ExtensionRepo> by lazy { snapshot.extensionRepositories.associateBy { it.baseUrl } }
     private val settingsJson: JsonObject by lazy { PortableSettings.encode(snapshot.settings) }
 
     fun libraryValue(manga: Manga, field: String): JsonElement? = when (field) {
@@ -113,19 +110,20 @@ internal class SyncOutgoing(
         else -> null
     }
 
-    /**
-     * `trustedPublishers` only says which key the repository was signed with when it was added.
-     * Trust itself is granted per device and never travels (see [SyncApplier.applyRepository]).
-     */
-    fun repositoryValue(repo: ExtensionRepo, field: String): JsonElement? = when (field) {
-        "url" -> JsonPrimitive(repo.baseUrl)
-        "name" -> JsonPrimitive(repo.name.truncated(MAX_REPOSITORY_NAME_CHARS))
-        "trustedPublishers" -> JsonArray(listOfNotNull(repo.signingKeyFingerprint.takeIf { it.isNotBlank() }?.let(::JsonPrimitive)))
-        else -> null
-    }
-
     fun settingValue(path: String, field: String): JsonElement? =
         if (field == SyncDiff.SETTING_FIELD && PortableSettings.isPortable(path)) PortableSettings.valueAt(settingsJson, path) else null
+}
+
+/**
+ * The value a repository record carries for [field]. `trustedPublishers` only says which key the
+ * repository was signed with when it was added; trust itself is granted per device and never
+ * travels (see [SyncApplier.applyRepository]).
+ */
+internal fun repositoryValue(repo: ExtensionRepo, field: String): JsonElement? = when (field) {
+    "url" -> JsonPrimitive(repo.baseUrl)
+    "name" -> JsonPrimitive(repo.name.truncated(MAX_REPOSITORY_NAME_CHARS))
+    "trustedPublishers" -> JsonArray(listOfNotNull(repo.signingKeyFingerprint.takeIf { it.isNotBlank() }?.let(::JsonPrimitive)))
+    else -> null
 }
 
 internal const val MAX_REPOSITORY_NAME_CHARS = 200
@@ -152,54 +150,26 @@ internal fun isPortableRepositoryUrl(url: String): Boolean =
         url.none { it.isWhitespace() || it.isISOControl() }
 
 /**
- * A repository URL the account may carry: [isPortableRepositoryUrl] and https. Plain http is a
+ * A repository URL the account may carry: [isPortableRepositoryUrl] and https, on a host that is not on the user's own
+ * network ([isLocalRepositoryHost]). Plain http is a
  * local development repository (or one a device cannot verify) and neither goes up nor is offered
  * from the account.
  */
 internal fun isSyncableRepositoryUrl(url: String): Boolean =
-    isPortableRepositoryUrl(url) && url.startsWith("https://", ignoreCase = true)
+    isPortableRepositoryUrl(url) && url.startsWith("https://", ignoreCase = true) && isPlainRepositoryBase(url) &&
+        !isLocalRepositoryHost(url)
+
+private val INDEX_FILE_NAMES = setOf("index.json", "index.min.json", "repo.json")
 
 /**
- * What one cycle decided about the repositories of this device. A repository in neither set is
- * undecided (the check failed, or it was added after the check ran): its edits wait for a cycle
- * that decides, so a passing failure cannot drop a change for good.
+ * [url] is written as the base of a repository and nothing more: no query, fragment, credentials, index
+ * file name or trailing slash. The trust layer pins a repository by its base, so a URL that carries more
+ * would be pinned by what it is reduced to while all of it went up.
  */
-internal class RepositorySyncability(
-    /** https and pinned to a publisher: may go to the account. */
-    val syncable: Set<String> = emptySet(),
-    /** Decided to stay on this device: not https, or not pinned to a publisher. */
-    val excluded: Set<String> = emptySet(),
-    /**
-     * What a pull from the start in this cycle saw the account hold ([SyncPuller.seenKey]); null when
-     * none ran. A removal of a repository that may not go up is only sent for a record in it.
-     */
-    private val accountHolds: Set<String>? = null,
-) {
-    /**
-     * What this evaluation and a [later] one both allow: syncable only where both say so, excluded
-     * where either does. A pin released between the two holds the repository back.
-     */
-    fun narrowedBy(later: RepositorySyncability): RepositorySyncability =
-        RepositorySyncability(syncable intersect later.syncable, excluded + later.excluded, accountHolds)
-
-    /** This evaluation, with what a pull from the start in this cycle saw the account hold. */
-    fun confirming(seen: Set<String>?): RepositorySyncability = RepositorySyncability(syncable, excluded, seen)
-
-    /** Whether [url] is known to stay on this device; a URL that is not https always does. */
-    fun isExcluded(url: String): Boolean = url !in syncable && (url in excluded || !isSyncableRepositoryUrl(url))
-
-    /**
-     * Whether [record] must not go up this cycle: a repository record that is not syncable, unless
-     * all it carries out is a removal of a record a pull from the start in this cycle saw the account
-     * hold (a sequence alone may predate a purge that answered no 410). Fail-closed: an undecided
-     * repository (the check failed) is held back too, and goes once a cycle decides it may.
-     */
-    fun holdsBack(record: StoredRecord): Boolean {
-        if (record.kind != SyncKinds.REPOSITORY || record.key in syncable) return false
-        val held = accountHolds?.contains(SyncPuller.seenKey(record.kind, record.key)) == true
-        val removal = held && record.seq > 0L && record.state.deleted?.let { it.value && it.dirty } == true
-        return !removal || record.state.fields.values.any { it.dirty }
-    }
+private fun isPlainRepositoryBase(url: String): Boolean {
+    val rest = url.substringAfter("://")
+    return '?' !in url && '#' !in url && '@' !in rest.substringBefore('/') && !url.endsWith('/') &&
+        rest.substringAfterLast('/') !in INDEX_FILE_NAMES
 }
 
 internal sealed interface ApplyOutcome {
@@ -216,7 +186,16 @@ internal class SyncApplyContext(
     /** Fields of the entity that were edited since the records were merged; never overwritten. */
     val dirtyFields: (kind: String, ref: String) -> Set<String>,
     val nowMillis: Long,
-)
+    /**
+     * The clock this device holds for [field] of the repository at [url] in its own wish (an edit
+     * made here, or what the account sent earlier); a field it holds a newer clock for than the
+     * account's is not overwritten.
+     */
+    val repositoryClock: (url: String, field: String) -> String? = { _, _ -> null },
+) {
+    /** Local category ids a record may not be matched to by name (their bindings were lost, see [SyncV3Store.noAdoptCategories]). */
+    var noAdoptCategories: Set<Long> = emptySet()
+}
 
 internal class SyncApplyResult(
     val snapshot: AppSnapshot,
@@ -290,6 +269,7 @@ internal class SyncApplier(
             histories = histories,
             settings = settings,
             extensionRepositories = repositories,
+            categoryIdHighWater = maxOf(original.categoryIdHighWater, categories.maxOfOrNull { it.id } ?: 0L),
         )
         return SyncApplyResult(next, outcomes, newBindings, removedBindings, changed)
     }
@@ -299,7 +279,7 @@ internal class SyncApplier(
     private fun applyCategory(r: StoredRecord): ApplyOutcome {
         val st = r.state
         val isDefault = r.key == DEFAULT_CATEGORY_KEY
-        val localId = if (isDefault) Category.Default.id else bindings[r.key]
+        val localId = if (isDefault) Category.Default.id else boundCategory(r)
         val ref = localId?.let(::categoryRef)
         val dirty = ref?.let { ctx.dirtyFields(SyncKinds.CATEGORY, it) }.orEmpty()
         if (!st.isLive) {
@@ -325,19 +305,31 @@ internal class SyncApplier(
         val name = st.fields["name"]?.value?.str()?.trim()?.takeIf { it.isNotEmpty() }
             ?: return ApplyOutcome.Pending("category_incomplete")
         val adopted = categories.firstOrNull {
-            it.id != Category.Default.id && it.name.trim().equals(name, ignoreCase = true) && it.id !in bindings.values
+            it.id != Category.Default.id && it.name.trim().equals(name, ignoreCase = true) && it.id !in bindings.values &&
+                it.id !in ctx.noAdoptCategories
         }
         if (adopted != null) {
             newBindings[r.key] = adopted.id
             updateCategory(adopted.id, null, st.fields["order"]?.value?.long()?.toInt(), st.fields["flags"]?.value?.long())
         } else {
-            val id = (categories.maxOfOrNull { it.id } ?: 0L).coerceAtLeast(0L) + 1L
+            val id = original.copy(categories = categories).nextCategoryId() // the one allocator of the local ones
             val sort = st.fields["order"]?.value?.long()?.toInt() ?: ((categories.maxOfOrNull { it.sort } ?: -1) + 1)
             categories = categories + Category(id = id, name = name, sort = sort, flags = st.fields["flags"]?.value?.long() ?: 0L)
             newBindings[r.key] = id
             changed = true
         }
         return ApplyOutcome.Applied
+    }
+
+    /**
+     * The local category the record is bound to, if the binding still stands for one. A binding to an id the snapshot no
+     * longer has (a resync that stopped after the category was deleted) is dropped: the record adds the category again and the
+     * new binding replaces the old row. Whether an id was given to another category since is settled before any edit is
+     * promoted ([SyncPuller.settlePruneJournal]), not here.
+     */
+    private fun boundCategory(r: StoredRecord): Long? {
+        val id = bindings[r.key]
+        return id.takeIf { bound -> categories.any { it.id == bound } }
     }
 
     private fun updateCategory(id: Long, name: String?, sort: Int?, flags: Long?) {
@@ -380,9 +372,10 @@ internal class SyncApplier(
         if (!r.state.isLive) return ApplyOutcome.Applied
         val index = repositories.indexOfFirst { it.baseUrl == url }
         if (index < 0) return ApplyOutcome.Applied
-        val dirty = ctx.dirtyFields(SyncKinds.REPOSITORY, repositoryRef(url))
-        fun field(name: String): JsonElement? =
-            r.state.fields[name]?.takeIf { !it.dirty && name !in dirty }?.value
+        // A field this device edited after the account's value was written is kept (and goes up).
+        fun field(name: String): JsonElement? = r.state.fields[name]?.takeUnless { remote ->
+            ctx.repositoryClock(url, name)?.let { LwwMerge.compare(it, remote.clock) > 0 } == true
+        }?.value
         val name = field("name")?.str()?.trim()?.takeIf { it.isNotEmpty() }?.truncated(MAX_REPOSITORY_NAME_CHARS)
         val fingerprint = (field("trustedPublishers") as? JsonArray)?.let { list ->
             list.firstOrNull()?.str()?.trim()?.takeIf { it.length <= MAX_FINGERPRINT_CHARS }.orEmpty()

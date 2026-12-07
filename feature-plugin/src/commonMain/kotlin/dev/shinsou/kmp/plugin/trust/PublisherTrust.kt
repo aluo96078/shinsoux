@@ -243,6 +243,11 @@ internal class PublisherTrustStore(
         readString(urlKey(normalizedBaseUrl))?.let { readRecord(it) }
     }
 
+    /** Which of the normalized repository URLs [keys] are pinned to a publisher, all read under one lock: one snapshot of the pins. */
+    public suspend fun pinnedRepositories(keys: Collection<String>): Set<String> = mutex.withLock {
+        keys.filterTo(HashSet()) { key -> readString(urlKey(key))?.let { readRecord(it) } != null }
+    }
+
     public suspend fun publishers(): List<PublisherTrustRecord> = mutex.withLock { readIndex().mapNotNull { readRecord(it) } }
 
     /**

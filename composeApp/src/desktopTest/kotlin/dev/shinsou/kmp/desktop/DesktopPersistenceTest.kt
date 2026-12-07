@@ -27,7 +27,8 @@ class DesktopPersistenceTest {
         val file = directory.resolve("shinsou-state.json")
         val saved = AppSnapshot(categories = listOf(Category.Default, Category(id = 7, name = "Reading", sort = 1)))
         file.writeText(AppSnapshotJson.encode(saved))
-        assertEquals(saved, DesktopPersistence.loadSnapshot(file))
+        // Loading raises the category id high-water mark to the highest id there is (docs/architecture/0017 section 9.16).
+        assertEquals(saved.copy(categoryIdHighWater = 7), DesktopPersistence.loadSnapshot(file))
     }
 
     @Test

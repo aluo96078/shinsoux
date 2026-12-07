@@ -14,6 +14,7 @@ import dev.shinsou.kmp.contract.LocalBatchImportLog
 import dev.shinsou.kmp.contract.LocalTextSplitChoice
 import dev.shinsou.kmp.contract.LocalTextSplitQuestion
 import dev.shinsou.kmp.data.ShinsouRepository
+import dev.shinsou.kmp.data.SnapshotChange
 import dev.shinsou.kmp.data.SnapshotReplacementOrigin
 import dev.shinsou.kmp.domain.model.AcquisitionAvailability
 import dev.shinsou.kmp.domain.model.AcquisitionOrigin
@@ -78,7 +79,7 @@ class LocalReimportEpubTest {
             if (denyOfflineStore) grant.copy(allowedOperations = grant.allowedOperations - dev.shinsou.kmp.rights.ContentOperation.OFFLINE_STORE) else grant
         }
         val repository = ShinsouRepository()
-        repository.commitSnapshotMutationAtomically(repository.currentSnapshot, SnapshotReplacementOrigin.DIRECT) { _, _, commitSyncJournal ->
+        repository.commitSnapshotMutationAtomically(repository.currentSnapshot, SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, commitSyncJournal ->
             commitSyncJournal()
             foundation.transactions.commit(
                 ContentCommitBatch<LegacyOutboxDraft>(

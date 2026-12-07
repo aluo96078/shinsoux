@@ -37,7 +37,7 @@ class ShuYueCompatibilityProjectionCoordinatorTest {
         val fixture = fixture()
         val repository = ShinsouRepository()
         var observerCalls = 0
-        repository.setMutationObserver { _, _ -> observerCalls++ }
+        repository.setMutationObserver { _, _, _ -> observerCalls++ }
         val coordinator = coordinator(repository, fixture)
 
         val result = coordinator.repair()

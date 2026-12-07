@@ -51,6 +51,22 @@ internal class SyncClockKeeper(
         SyncClock.format(tick)
     }
 
+    /**
+     * A clock allocated by the hybrid clock itself that is after [existing] and not below [seed] (section 9.29): the clock takes in the
+     * later of the two (under its lock, as every other clock is), so what it gives is after it, after this device's own last clock and after
+     * the wall time, and the clock stays at what was given: a deletion made right after gets a clock after it, even in the same millisecond.
+     * A clock of [existing] or [seed] that does not read is left out. The state is stored before the clock is given back.
+     */
+    fun beating(existing: String, seed: String): String {
+        val target = listOf(existing, seed).mapNotNull { runCatching { SyncClock.parse(it) }.getOrNull() }.maxOrNull()
+        val given = clockLock.withLock {
+            val c = clock ?: error("Sync clock is not initialised")
+            SyncClock.format(if (target == null) c.tick() else c.observe(target))
+        }
+        persistClock()
+        return given
+    }
+
     fun persistClock() {
         val last = clockLock.withLock { clock?.current() } ?: return
         store.setMeta(META_HLC, SyncClock.format(last))
@@ -125,8 +141,14 @@ internal class SyncClockKeeper(
                 above(state.cleared) || above(state.deleted?.clock) ||
                     state.fields.values.any { it.dirty && above(it.clock) }
             }
+            // The clocks of the repository wishes are this device's own too (the account's are below the floor).
+            val intents = store.repoIntents().filter { intent -> RepositoryIntents.clocksOf(intent).any { above(it) } }
+            // So is the clock of a removal wished for every spelling of a repository ([SyncV3Store.forgetScopes]).
+            val scopes = store.forgetScopes().filterValues(::above)
             val old = HashSet<String>()
             rows.forEach { old += it.clock }
+            old += scopes.values
+            intents.forEach { intent -> RepositoryIntents.clocksOf(intent).filterTo(old) { above(it) } }
             for (record in records) {
                 val state = record.state
                 state.cleared?.takeIf(::above)?.let { old += it }
@@ -155,6 +177,8 @@ internal class SyncClockKeeper(
                     )
                 }
                 rows.forEach { row -> store.rebaseDirtyClock(row, fresh.getValue(row.clock)) }
+                scopes.forEach { (identity, clock) -> store.setForgetScope(identity, fresh.getValue(clock)) }
+                intents.forEach { intent -> store.saveRepoIntent(RepositoryIntents.rebased(intent) { fresh[it] ?: it }) }
             }
             persistClock()
         }

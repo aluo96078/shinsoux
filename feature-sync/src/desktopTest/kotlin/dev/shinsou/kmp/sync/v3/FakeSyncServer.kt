@@ -33,6 +33,7 @@ internal class FakeSyncServer {
 
     private val accounts = HashMap<String, Account>()
     private val accessTokens = HashMap<String, Pair<Account, String>>() // token -> account, device id
+    private val tokenOwners = HashMap<String, Account>() // every access token ever issued, for the guard of an attempt that is refused
     private val refreshTokens = HashMap<String, Pair<Account, String>>()
     private val usedRefreshTokens = HashSet<String>()
     private var counter = 0
@@ -46,8 +47,61 @@ internal class FakeSyncServer {
     /** Fails the next pull from the beginning (since = 0) with this status. */
     var failNextFullPullWith: Int? = null
 
+    /**
+     * Runs as every push arrives, after the guard looked at it and before it is answered (an 401 from
+     * [failNextPushWith] included), as if the user acted while the request was on the way.
+     */
+    var onPush: (() -> Unit)? = null
+
+    /**
+     * Runs as every push HTTP attempt arrives, before its token is looked at (so one that expires the
+     * tokens here is answered 401) and after the guard and [pushAttempts] saw its body.
+     */
+    var onPushAttempt: (() -> Unit)? = null
+
+    /** One HTTP attempt at a push, answered or not: its body, and whether its token was refused (401). */
+    class PushAttempt(val request: WirePushRequest, var unauthorized: Boolean = false)
+
+    /** Every push HTTP attempt in order, the ones answered 401 included. */
+    val pushAttempts: MutableList<PushAttempt> = java.util.Collections.synchronizedList(mutableListOf())
+
+    /**
+     * Behaves as a server from before the `full` parameter and the `floor` of a page: it does not know the
+     * parameter (the floor check stands for every page) and names no floor.
+     */
+    var legacyServer = false
+
+    /** Runs as every pull ([since] given) starts, as if the user acted while it was on the way. */
+    var onPull: ((since: Long) -> Unit)? = null
+
+    /**
+     * Whether a repository URL may be on the account as a live record, as the device means it
+     * (https, pinned to a publisher): set, it checks every repository record of every push when it
+     * arrives (docs/architecture/0017 I2, I4) and notes what it finds in [repositoryViolations].
+     */
+    var repositoryGuard: ((url: String) -> Boolean)? = null
+
+    /**
+     * What [repositoryGuard] objected to, one line each; a test of repositories ends by asserting it is empty.
+     * The guard looks at the repository URLs of the records, and at the ones a `package` record and a work
+     * descriptor name too: none that may not leave the device may be in what is pushed.
+     */
+    /** Hosts no push may name (a name that resolves to the user's own network): any body that has one is a violation. */
+    var deniedHosts: Set<String> = emptySet()
+
+    val repositoryViolations: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+
+    /** Every repository record a push carried, in order, as `url live|tombstone` (a retry after a 401 shows twice). */
+    val repositoryPushes: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+
     /** Pulls from the beginning (since = 0) answered so far. */
     var fullPulls = 0
+
+    /** Later pages of a download from the beginning (`full=1`, since above 0) answered so far, with or without a 410 floor in the way. */
+    var fullDownloadPages = 0
+
+    /** The size of every push body in UTF-8 bytes, in order; the real server refuses one over 1 MiB. */
+    val pushBodyBytes: MutableList<Int> = java.util.Collections.synchronizedList(mutableListOf())
 
     /** Runs as a pull from the beginning starts, as if the user acted while it was on the way. */
     var onFullPull: (() -> Unit)? = null
@@ -113,9 +167,25 @@ internal class FakeSyncServer {
         a.records[kind to key] = Stored(state, a.seq, null, null)
     }
 
-    /** Removes the record entirely, as if tombstone cleanup had purged it. */
+    /** Pretends the account holds this exact state, a clear included (a record an older version left half done, say). */
+    fun putState(username: String, kind: String, key: String, state: RecordState) {
+        val a = accounts.getValue(username)
+        a.seq++
+        a.records[kind to key] = Stored(state, a.seq, null, null)
+    }
+
+    /**
+     * Removes the record entirely, as tombstone cleanup does. The real server purges only tombstones
+     * (sync-semantics section 7): a live record is never purged, so asking for it is a test that
+     * describes something the server cannot do. Remove it first (a tombstone), then purge it.
+     */
     fun purgeRecord(username: String, kind: String, key: String) {
-        accounts.getValue(username).records.remove(kind to key)
+        val records = accounts.getValue(username).records
+        val held = records[kind to key]
+        if (held != null && held.state.isLive) {
+            throw AssertionError("purgeRecord($kind, $key): the server purges tombstones only; this record is live")
+        }
+        records.remove(kind to key)
     }
 
     /** Invalidates every access token so the next call must refresh. */
@@ -152,6 +222,7 @@ internal class FakeSyncServer {
             val access = "access-${counter}-0"
             val refresh = "refresh-${counter}-0"
             accessTokens[access] = account to device.id
+            tokenOwners[access] = account
             refreshTokens[refresh] = account to device.id
             WireSession(
                 accessToken = access,
@@ -192,11 +263,15 @@ internal class FakeSyncServer {
                 val access = "access-$counter"
                 val refresh = "refresh-$counter"
                 accessTokens[access] = owner
+                tokenOwners[access] = owner.first
                 refreshTokens[refresh] = owner
                 ok(WireTokens.serializer(), WireTokens(access, nowMillis() + 15 * 60_000L, refresh))
             }
             else -> {
-                val (account, deviceId) = auth(request) ?: return error(HttpStatusCode.Unauthorized, "unauthorized")
+                if (path == "/api/v1/sync/push" && request.method == HttpMethod.Post) lookAtPushAttempt(request)
+                val (account, deviceId) = auth(request) ?: return error(HttpStatusCode.Unauthorized, "unauthorized").also {
+                    if (path == "/api/v1/sync/push") pushAttempts.last().unauthorized = true
+                }
                 authed(request, path, account, deviceId)
             }
         }
@@ -230,13 +305,27 @@ internal class FakeSyncServer {
             else -> error(HttpStatusCode.NotFound, "not_found")
         }
 
+    /** Every attempt at a push is looked at as it arrives, before its token is: the guard, the record of it, and the hook. */
+    private fun lookAtPushAttempt(request: HttpRequestData) {
+        val req = SyncWireJson.decodeFromString(WirePushRequest.serializer(), body(request))
+        pushAttempts += PushAttempt(req)
+        val text = body(request)
+        deniedHosts.filter { it in text }.forEach { repositoryViolations += "$it: a push names a host that resolves to the user's own network" }
+        request.headers[HttpHeaders.Authorization]?.removePrefix("Bearer ")?.let { tokenOwners[it] }?.let { guardRepositoryRecords(it, req) }
+        onPushAttempt?.invoke()
+    }
+
     private fun MockRequestHandleScope.push(request: HttpRequestData, account: Account): HttpResponseData {
         pushCount++
+        val text = body(request)
+        pushBodyBytes += text.encodeToByteArray().size
+        val req = SyncWireJson.decodeFromString(WirePushRequest.serializer(), text)
+        if (pushBodyBytes.last() > MAX_BODY_BYTES) return error(HttpStatusCode.PayloadTooLarge, "payload_too_large")
+        onPush?.invoke()
         failNextPushWith?.let { status ->
             failNextPushWith = null
             return error(HttpStatusCode.fromValue(status), "internal")
         }
-        val req = SyncWireJson.decodeFromString(WirePushRequest.serializer(), body(request))
         if (req.since != 0L && req.since < account.floor) return error(HttpStatusCode.Gone, "resync_required").also { goneCount++ }
         maxBatch = maxOf(maxBatch, req.records.size)
         for (work in req.works) {
@@ -298,6 +387,54 @@ internal class FakeSyncServer {
         return ok(WirePushResponse.serializer(), WirePushResponse(results, account.seq))
     }
 
+    /**
+     * What a repository record in a push may be (docs/architecture/0017): a live one is whole (I4) and of
+     * a repository [repositoryGuard] allows; anything else is a bare removal (I2) of a record the account
+     * holds live. Both are checked as the push arrives, whatever the server then does with it.
+     */
+    private fun guardRepositoryRecords(account: Account, req: WirePushRequest) {
+        val allowed = repositoryGuard
+        // A push the floor refuses (410) merges nothing: a removal in it is not one of a record the account lacks.
+        val refused = req.since != 0L && req.since < account.floor
+        for (record in req.records.filter { it.kind == SyncKinds.REPOSITORY }) {
+            val live = record.deleted?.value == false
+            repositoryPushes += "${record.key} ${if (live) "live" else "tombstone"}"
+            if (allowed == null) continue
+            val found = when {
+                record.deleted == null -> "no deleted mark"
+                live -> liveRepositoryProblem(record, allowed(record.key))
+                !record.fields.isNullOrEmpty() || !record.clocks.isNullOrEmpty() -> "a removal that carries fields ${record.fields?.keys}"
+                !refused && account.records[SyncKinds.REPOSITORY to record.key]?.state?.isLive != true ->
+                    "a removal of a record the account does not hold live"
+                else -> null
+            }
+            found?.let { repositoryViolations += "${record.key}: $it" }
+        }
+        if (allowed != null) guardRepositoryUrls(req, allowed)
+    }
+
+    /** No repository URL that may not leave the device is in a work descriptor or a `package` record. */
+    private fun guardRepositoryUrls(req: WirePushRequest, allowed: (String) -> Boolean) {
+        fun check(where: String, url: String?) {
+            if (url != null && !(isSyncableRepositoryUrl(url) && allowed(url))) repositoryViolations += "$url: a repository that may not leave the device, named by $where"
+        }
+        req.works.forEach { check("a work descriptor", it.repositoryUrl) }
+        req.records.filter { it.kind == SyncKinds.PACKAGE }.forEach { record ->
+            check("the package ${record.key}", (record.fields?.get("repositoryUrl") as? kotlinx.serialization.json.JsonPrimitive)?.content)
+        }
+    }
+
+    private fun liveRepositoryProblem(record: WirePushRecord, allowed: Boolean): String? {
+        val names = record.fields?.keys.orEmpty()
+        val url = (record.fields?.get("url") as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+        return when {
+            !allowed || !isSyncableRepositoryUrl(record.key) -> "a live record of a repository that may not leave the device"
+            names != setOf("url", "name", "trustedPublishers") || record.clocks?.keys != names -> "a live record that is not whole: $names"
+            url != record.key -> "a live record whose url field is ${record.fields?.get("url")}, not its key"
+            else -> null
+        }
+    }
+
     private fun wire(account: Account, id: Pair<String, String>, s: Stored) = WireRecord(
         kind = id.first,
         key = id.second,
@@ -312,8 +449,12 @@ internal class FakeSyncServer {
 
     private fun MockRequestHandleScope.changes(request: HttpRequestData, account: Account): HttpResponseData {
         val since = request.url.parameters["since"]!!.toLong()
+        onPull?.invoke(since)
         val limit = pageLimit ?: request.url.parameters["limit"]?.toInt() ?: 500
-        if (since != 0L && since < account.floor) return error(HttpStatusCode.Gone, "resync_required").also { goneCount++ }
+        // full=1: a page of a download from the beginning, which a floor above its start does not cut short (as the real server).
+        val fullDownload = request.url.parameters["full"] == "1" && !legacyServer
+        if (fullDownload && since != 0L) fullDownloadPages++
+        if (since != 0L && since < account.floor && !fullDownload) return error(HttpStatusCode.Gone, "resync_required").also { goneCount++ }
         if (since != 0L && inFullPull && goneOnNextFullPullPage) {
             goneOnNextFullPullPage = false
             inFullPull = false
@@ -335,11 +476,20 @@ internal class FakeSyncServer {
             WireChanges.serializer(),
             WireChanges(
                 records = slice.map { wire(account, it.key, it.value) },
-                // The last page reaches the account's head, as the real server answers: a sequence
-                // taken by a record since purged is behind the cursor too.
-                nextSince = if (page.size > limit) slice.last().value.seq else maxOf(since, account.seq),
+                nextSince = when {
+                    page.size > limit -> slice.last().value.seq
+                    // As the real server: the last record's seq, and at the end of a download from the start no less than the floor.
+                    !legacyServer && (fullDownload || since == 0L) -> maxOf(slice.lastOrNull()?.value?.seq ?: since, account.floor)
+                    else -> slice.lastOrNull()?.value?.seq ?: since
+                },
                 hasMore = page.size > limit,
+                floor = account.floor.takeUnless { legacyServer },
             ),
         )
+    }
+
+    private companion object {
+        /** What the real server takes of a push body (`MaxBodyBytes`). */
+        const val MAX_BODY_BYTES = 1 shl 20
     }
 }

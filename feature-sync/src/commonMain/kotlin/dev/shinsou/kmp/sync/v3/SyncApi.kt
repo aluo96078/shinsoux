@@ -70,9 +70,16 @@ internal class SyncApi(http: HttpClient) {
         baseUrl, HttpMethod.Post, "/api/v1/sync/push", token, request, WirePushRequest.serializer(), WirePushResponse.serializer(),
     )
 
-    suspend fun changes(baseUrl: String, token: String, since: Long, limit: Int = PAGE_SIZE): WireChanges = call<Unit, WireChanges>(
-        baseUrl, HttpMethod.Get, "/api/v1/sync/changes?since=$since&limit=$limit", token, null, null, WireChanges.serializer(),
-    )
+    /**
+     * [fullDownload] marks a page of a download that began at `since=0`: the server then skips its
+     * 410 floor check (a purge can only have removed tombstones, and the end of such a download prunes
+     * what it did not list). A server that does not know the parameter ignores it.
+     */
+    suspend fun changes(baseUrl: String, token: String, since: Long, limit: Int = PAGE_SIZE, fullDownload: Boolean = false): WireChanges =
+        call<Unit, WireChanges>(
+            baseUrl, HttpMethod.Get, "/api/v1/sync/changes?since=$since&limit=$limit${if (fullDownload) "&full=1" else ""}",
+            token, null, null, WireChanges.serializer(),
+        )
 
     // ---- sharing ----------------------------------------------------------------------------
 

@@ -80,6 +80,23 @@ internal class SyncSessionTokens(
         if (current != null && current != rejectedToken && accessExpiresAt > nowMillis()) current else refreshLocked()
     }
 
+    /**
+     * [authed] for a request whose body must be made right before each try: [build] runs again for the
+     * retry that follows a 401, after the token was refreshed, and [send] only gets what the try just
+     * built (docs/architecture/0017 I1). No network round trip lies between [build] and [send]. Use
+     * [authed] only for requests that do not depend on state that can change while it is in flight.
+     */
+    suspend fun <R, T> authedRequest(build: suspend () -> R, send: suspend (token: String, request: R) -> T): T {
+        val token = accessTokenOrRefresh()
+        return try {
+            send(token, build())
+        } catch (error: SyncApiException) {
+            if (!error.isUnauthorized) throw error
+            val refreshed = forceRefresh(token)
+            send(refreshed, build())
+        }
+    }
+
     suspend fun <T> authed(block: suspend (String) -> T): T {
         val token = accessTokenOrRefresh()
         return try {

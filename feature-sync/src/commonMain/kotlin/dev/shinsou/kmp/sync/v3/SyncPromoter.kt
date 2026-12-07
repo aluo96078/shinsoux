@@ -3,6 +3,7 @@ package dev.shinsou.kmp.sync.v3
 import dev.shinsou.kmp.domain.model.Category
 import dev.shinsou.kmp.domain.model.Manga
 import dev.shinsou.kmp.contract.AccountPackage
+import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.PROMOTE_CHUNK
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -11,187 +12,92 @@ import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
 /**
- * Turns the marks of local edits into key-addressed records ready to push. [installedPackages] is
- * what this device last reported as installed, null until it reported.
+ * Turns the marks of local edits into key-addressed records ready to push. Repositories have no
+ * marks: their wish is kept in `sync3_repo_intent` and sent by [planRepository]. [installedPackages]
+ * is what this device last reported as installed, null until it reported.
  */
 @OptIn(ExperimentalUuidApi::class)
 internal class SyncPromoter(
     private val context: SyncV3Context,
     private val installedPackages: () -> List<AccountPackage>?,
+    /** Runs after the snapshot is read and before any mark is; a seam for tests, nothing in production. */
+    private val beforeChunks: () -> Unit = {},
 ) {
     private val repository = context.repository
     private val store = context.store
     private val identity = context.identity
 
-    /**
-     * Turns observed edits (by local ref) into key-addressed records with their current values.
-     * [afterPull]: run again after the pull for repository marks only, so those waiting on what the
-     * account holds (field edits of a removed repository) are decided against it.
-     */
-    fun promoteAll(repositories: RepositorySyncability, afterPull: Boolean = false) {
+    /** Turns observed edits (by local ref) into key-addressed records with their current values. */
+    fun promoteAll() {
         // A kind switched off here keeps its edits marked: they are promoted, with the clocks they
         // were made at, once the switch is turned back on.
-        val enabled = context.enabledKinds().let { if (afterPull) it intersect setOf(SyncKinds.REPOSITORY) else it }
+        val enabled = context.enabledKinds()
         val refs = store.dirtyRefs(Int.MAX_VALUE).filter { (kind, _) -> kind in enabled }
         if (refs.isEmpty()) return
         val snapshot = repository.currentSnapshot
         identity.resetCache()
-        val outgoing = SyncOutgoing(snapshot, identity, ::categoryKeyFor, repositories)
+        val outgoing = SyncOutgoing(snapshot, identity, ::categoryKeyFor)
+        beforeChunks()
         // Tombstones first: a title removed and re-added under a new local id must end up live.
         val (gone, present) = refs.partition { (kind, ref) -> entityMissing(kind, ref, outgoing) }
-        (gone + present).chunked(PROMOTE_CHUNK).forEach { chunk ->
-            store.transaction { chunk.forEach { (kind, ref) -> promoteRef(kind, ref, outgoing, afterPull) } }
+        for (chunk in (gone + present).chunked(PROMOTE_CHUNK)) {
+            // The marks, the bindings and the snapshot they are read against must be one state: a whole replacement of the library
+            // that was recorded after this snapshot was published is not in it, and what is promoted from it would be filed under
+            // the new bindings. Then nothing is used up; the next cycle promotes from the snapshot that has it.
+            val consistent = store.transaction {
+                // An edit whose marks are stored and whose library is not published: the snapshot has not got it, and what is promoted from the
+                // marks and the snapshot together would say the opposite of the edit (a removal promoted as live). Nothing is used up; the
+                // cycle ends deferred, and the next one has the edit (section 9.31).
+                if (store.editInFlight(repository.currentSnapshot.revision)) throw RemapPendingException()
+                // A replacement whose snapshot is not on disk yet is one a restart may take back: what it marked, of every kind (a read
+                // chapter as much as a category), is promoted once it is on disk, from the snapshot that is on disk. Nothing is used up.
+                val waiting = store.meta(SyncV3Service.META_PENDING_REMAP) != null
+                val current = !waiting && snapshot.revision >= (store.meta(SyncV3Service.META_REMAP_REV)?.substringBefore(':')?.toLongOrNull() ?: Long.MIN_VALUE)
+                if (current) chunk.forEach { (kind, ref) -> promoteRef(kind, ref, outgoing) }
+                current
+            }
+            if (!consistent) return
         }
     }
 
     /**
-     * Holds back live repository records still queued to go up although their repository stays on
-     * this device (an earlier version promoted them before only signed https repositories synced).
-     * A record the account never held is dropped. One it holds loses its local edits: the edited
-     * fields (and a local re-add) are dropped, not kept as if pushed, so pulling the account again
-     * brings back what it holds. Removals from the account still go out.
-     *
-     * A record that lost edits is noted ([SyncV3Service.META_REPAIR_PULL]) in the same transaction,
-     * so the pull that takes back what the account holds is retried until it completes.
-     *
-     * [beforePull]: run before this cycle's pull, so a pull from the start in it (a resync) is the
-     * pull that repairs; it only drops edits. Records without a sequence are left to the pass after
-     * the pull, which may give them one. Returns whether edits were dropped.
+     * The records the marks of local edits are for, as [promoteAll] will find them, without promoting anything
+     * (nothing is written, no mark is taken, no value is read): [snapshot] is only asked which entity a ref is.
+     * What a resync must not remove is what is in here, and what it must not touch is every other mark.
      */
-    fun withholdExcludedRepositories(repositories: RepositorySyncability, beforePull: Boolean = false): Boolean {
-        // Read first: most cycles have nothing to hold back, and open no write transaction.
-        val keys = store.dirtyRecordsOf(SyncKinds.REPOSITORY).map { it.key }.filter(repositories::isExcluded)
-        return keys.isNotEmpty() && store.transaction { withholdExcluded(keys, beforePull) }
+    fun pendingKeys(snapshot: AppSnapshot): Set<Pair<String, String>> {
+        val enabled = context.enabledKinds()
+        val refs = store.dirtyRefs(Int.MAX_VALUE).filter { (kind, _) -> kind in enabled }
+        if (refs.isEmpty()) return emptySet()
+        identity.resetCache()
+        val out = SyncOutgoing(snapshot, identity) { id -> if (id == Category.Default.id) "default" else store.categoryUuid(id) }
+        val keys = HashSet<Pair<String, String>>()
+        for ((kind, ref) in refs) keyOf(kind, ref, out)?.let { keys += kind to it }
+        // A removal marked with the key of its record names that record, whatever the ref now is.
+        refs.forEach { (kind, ref) -> store.dirtyFor(kind, ref).forEach { row -> row.tombKey?.let { keys += kind to it } } }
+        return keys
     }
 
-    private fun withholdExcluded(keys: List<String>, beforePull: Boolean): Boolean {
-        var edited = false
-        for (key in keys) {
-            val record = store.loadRecord(SyncKinds.REPOSITORY, key)?.takeIf { it.state.hasDirty() } ?: continue
-            // Only a pending removal from the account still goes out, without any field edits. After
-            // the pull, a record the account holds has a sequence, so one without it was never
-            // uploaded and goes, removal or not, rather than its URL going up as a tombstone.
-            if (record.seq == 0L) {
-                if (!beforePull) forgetLocally(record)
-            } else if (dropLocalEdits(record)) {
-                edited = true
-            }
-        }
-        if (edited) store.setMeta(SyncV3Service.META_REPAIR_PULL, "1")
-        return edited
-    }
-
-    /**
-     * After a pull from the start that saw [seen]: a repository record with a sequence the pull did
-     * not return was purged from the account without a 410 (the cursor had already passed it). One
-     * with nothing left to send, or that stays on this device, is dropped, so neither a ghost
-     * suggestion nor a removal of its URL remains; an undecided one with edits loses its sequence,
-     * so it is held back until decided (see [RepositorySyncability.holdsBack]), and goes up whole
-     * once it is (see [SyncPuller.unheld]).
-     */
-    fun forgetRepositoriesTheAccountDropped(seen: Set<String>, repositories: RepositorySyncability) {
-        for (key in store.recordKeys(SyncKinds.REPOSITORY)) {
-            if (SyncPuller.seenKey(SyncKinds.REPOSITORY, key) in seen) continue
-            val record = store.loadRecord(SyncKinds.REPOSITORY, key)?.takeIf { it.seq != 0L } ?: continue
-            if (!record.state.hasDirty() || repositories.isExcluded(key)) {
-                forgetLocally(record)
-            } else {
-                store.saveRecord(SyncPuller.unheld(record))
-            }
+    /** The record key of the entity [ref] stands for in [out], as [promoteRef] works it out; null when it has none (yet). */
+    private fun keyOf(kind: String, ref: String, out: SyncOutgoing): String? {
+        val id = ref.substring(2).toLongOrNull()
+        return when {
+            kind == SyncKinds.PACKAGE || kind == SyncKinds.SETTING -> ref.substring(2)
+            REMOVED_REF_SEPARATOR in ref || id == null -> null
+            kind == SyncKinds.CATEGORY -> out.categoryById[id]?.let { if (id == Category.Default.id) "default" else store.categoryUuid(id) }
+            kind == SyncKinds.UNIT -> unitKeyOf(out, id)
+            else -> out.mangaById[id]?.let { identity.workOf(it)?.recordKey }
         }
     }
 
-    /**
-     * Removals from the account left marked by [promoteAll], decided after the pull and after
-     * [withholdExcludedRepositories] repaired their records:
-     * - of a repository that may not go up, the record is then what the account holds: a removal (or
-     *   nothing, once purged) sends nothing, so the URL is not uploaded again; a live record gets
-     *   the removal;
-     * - of one that may go up but had no record before the pull (this device had not pulled it
-     *   yet), the record the pull brought gets the removal; with none, the account does not hold it.
-     * Undecided repositories wait for a cycle that decides them, and marks survive a failed pull.
-     */
-    fun promoteDeferredRemovals(repositories: RepositorySyncability) {
-        if (SyncKinds.REPOSITORY !in context.enabledKinds()) return
-        val refs = store.dirtyRefs(Int.MAX_VALUE)
-            .filter { (kind, ref) ->
-                kind == SyncKinds.REPOSITORY && ref.substring(2).let { it in repositories.syncable || repositories.isExcluded(it) }
-            }
-            .map { it.second }
-        if (refs.isEmpty()) return
-        store.transaction {
-            for (ref in refs) {
-                val rows = store.dirtyFor(SyncKinds.REPOSITORY, ref)
-                if (!removedFromAccount(rows)) continue
-                val url = ref.substring(2)
-                when {
-                    // The account does not hold it: remembered here, so it is not seeded back.
-                    (store.loadRecord(SyncKinds.REPOSITORY, url)?.seq ?: 0L) == 0L -> rememberRemoval(url, rows)
-                    url !in repositories.syncable && accountAlreadyRemoved(url) -> store.deleteDirty(rows)
-                    else -> tombstone(SyncKinds.REPOSITORY, rows)
-                }
-            }
-        }
-    }
-
-    /**
-     * A removal from the account of [url], which the account does not hold: kept as a removal that
-     * is never sent (no sequence, nothing to push), so the repository is not seeded back while it
-     * stays on this device (see SyncDirtyTracker.unseededRepositoryFields) and its later edits stay
-     * local. Adding it again here, or the account holding a newer record, revives it.
-     */
-    private fun rememberRemoval(url: String, rows: List<DirtyEntry>) {
-        val clock = rows.filter { it.field == DirtyEntry.DELETED_FIELD && it.aux == "true" }
-            .maxOfWithOrNull({ a, b -> LwwMerge.compare(a, b) }) { it.clock }
-        if (clock != null) store.saveRecord(localRemoval(url, clock))
-        store.deleteDirty(rows)
-    }
-
-    /**
-     * Drops [record], which the account does not hold; a removal from the account it carries is
-     * remembered as in [rememberRemoval], not dropped with it.
-     */
-    private fun forgetLocally(record: StoredRecord) {
-        val removal = record.state.deleted?.takeIf { it.value && it.dirty }
-        if (removal == null) store.deleteRecord(record.kind, record.key) else store.saveRecord(localRemoval(record.key, removal.clock))
-    }
-
-    private fun localRemoval(url: String, clock: String) = StoredRecord(
-        SyncKinds.REPOSITORY,
-        url,
-        state = LwwMerge.LocalState(emptyMap(), LwwMerge.LocalDeleted(true, clock, dirty = false), clock),
-    )
-
-    /** Whether the newest delete mark among [rows] is a removal from the account (not a re-add). */
-    private fun removedFromAccount(rows: List<DirtyEntry>): Boolean = rows
-        .filter { it.field == DirtyEntry.DELETED_FIELD }
-        .maxWithOrNull { a, b -> LwwMerge.compare(a.clock, b.clock) }
-        ?.aux == "true"
-
-    /**
-     * Whether the record of repository [url] here is a removal the account sent (not one waiting to
-     * go up): the account holds that removal, or has purged it, so another removal of a repository
-     * that may not go up would only upload its URL again.
-     */
-    private fun accountAlreadyRemoved(url: String): Boolean {
-        val state = store.loadRecord(SyncKinds.REPOSITORY, url)?.state ?: return false
-        return !state.isLive && state.deleted?.dirty != true
-    }
-
-    /** Drops the field edits and a local re-add of [record]; false when it carries nothing but a removal. */
-    private fun dropLocalEdits(record: StoredRecord): Boolean {
-        val state = record.state
-        val removal = state.deleted?.takeIf { it.value && it.dirty }
-        val fields = state.fields.filterValues { !it.dirty }
-        val deleted = removal ?: state.deleted?.takeUnless { it.dirty }
-        // A removal alone keeps its rejection and backoff, and needs no pull.
-        if (fields.size == state.fields.size && deleted == state.deleted) return false
-        store.saveRecord(record.copy(state = state.copy(fields = fields, deleted = deleted), rejectReason = null, rejectedAt = null))
-        return true
+    private fun unitKeyOf(out: SyncOutgoing, chapterId: Long): String? {
+        val chapter = out.chapterById[chapterId]
+        val manga = chapter?.let { out.mangaById[it.mangaId] }
+        val work = manga?.let { identity.workOf(it) } as? SyncedWork.Sourced
+        return if (chapter == null || manga == null || work == null) null else identity.unitRemoteId(manga, work, chapter)?.let { work.key.unitHash(it) }
     }
 
     private fun entityMissing(kind: String, ref: String, out: SyncOutgoing): Boolean {
-        if (kind == SyncKinds.REPOSITORY) return ref.substring(2) !in out.repositoryByUrl
         if (kind == SyncKinds.SETTING || kind == SyncKinds.PACKAGE) return false
         val id = ref.substring(2).toLongOrNull() ?: return true
         return when (kind) {
@@ -206,10 +112,9 @@ internal class SyncPromoter(
         return store.categoryUuid(localId) ?: Uuid.random().toString().also { store.bindCategory(localId, it) }
     }
 
-    private fun promoteRef(kind: String, ref: String, out: SyncOutgoing, afterPull: Boolean) {
+    private fun promoteRef(kind: String, ref: String, out: SyncOutgoing) {
         val rows = store.dirtyFor(kind, ref)
         if (rows.isEmpty()) return
-        if (kind == SyncKinds.REPOSITORY) return promoteRepository(ref.substring(2), rows, out, afterPull)
         if (kind == SyncKinds.PACKAGE) {
             val packageId = ref.substring(2)
             // Not reported yet: keep the marks until it is. Uninstalled since: nothing goes out,
@@ -276,39 +181,6 @@ internal class SyncPromoter(
                     promoteLocalLibraryExtras(work.recordKey, manga, rows)
                 }
             }
-        }
-    }
-
-    private fun promoteRepository(url: String, rows: List<DirtyEntry>, out: SyncOutgoing, afterPull: Boolean) {
-        val kind = SyncKinds.REPOSITORY
-        val record = store.loadRecord(kind, url)
-        val repo = out.repositoryByUrl[url]
-        val syncable = url in out.repositories.syncable
-        val readded = rows.any { it.field == DirtyEntry.DELETED_FIELD }
-        val removedHere = record?.state?.isLive == false
-        when {
-            // The newest delete mark decides: "remove from the account" followed by adding the
-            // repository again before the next push must go out live, not as a tombstone.
-            // A repository that may not go up (removing it released its pin) is decided after the
-            // pull and the repair of its record (promoteDeferredRemovals): the account may have
-            // removed, revived or purged it since this device last pulled. One that may go up waits
-            // too unless the account holds its record (a sequence): with none, or only a removal
-            // remembered here, the account may hold it unpulled, or not at all.
-            removedFromAccount(rows) -> if (syncable && record != null && record.seq != 0L) tombstone(kind, rows)
-            // Deleted here only: the account keeps suggesting it, so nothing goes out.
-            repo == null -> store.deleteDirty(rows)
-            // Removed from the account: a rename or new key stays local, since fields alone would
-            // put its URL back on an account that purged it. Decided after the pull: another device
-            // may have added it back, and the edit then goes up like any other.
-            !readded && removedHere -> if (afterPull) store.deleteDirty(rows)
-            syncable -> promoteInto(kind, url, rows, null, null, null, live = true) { field -> out.repositoryValue(repo, field) }
-            // Undecided this cycle (the check failed, or the repository was added after it): the
-            // marks wait for a cycle that decides. Added again here over a removal: the re-add
-            // waits too, and goes up whole once the repository is signed.
-            !out.repositories.isExcluded(url) || (readded && removedHere) -> Unit
-            // Local, http, developer-mode or unsigned: never uploaded, and not tombstoned either,
-            // so a record an earlier version uploaded stays on the account untouched.
-            else -> store.deleteDirty(rows)
         }
     }
 

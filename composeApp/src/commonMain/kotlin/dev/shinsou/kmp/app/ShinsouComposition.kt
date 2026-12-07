@@ -244,7 +244,9 @@ public class ShinsouComposition(
             resolveLegacySource = { id -> plugins.exactSourceKeyForLegacyId(id) },
             resolveCreatableSource = { packageId, sourceId -> plugins.creatableSourceKey(packageId, sourceId) },
             sourceInfo = { plugins.describeSources(SyncSourceInfo.WHOLE_PACKAGE, ::SyncSourceInfo) },
-            repositorySyncable = plugins::isRepositorySyncable,
+            repositoriesSyncable = plugins::syncableRepositories,
+            resolveRepositoryHost = plugins::resolveHostForSync,
+            repositoryIdentityOf = plugins::repositoryIdentityOf,
         )
     }
     /** Staged ShuYue migration. */
@@ -338,6 +340,9 @@ public class ShinsouComposition(
                 override val repositories = service.accountRepositories
 
                 override suspend fun forget(url: String) = service.forgetRepository(url)
+
+                override suspend fun forgetAll(urls: Collection<String>, identity: String) =
+                    service.forgetRepositories(urls, identity)
             }
         },
         accountPackages = sync?.let { service ->
@@ -490,12 +495,14 @@ public class ShinsouComposition(
                 // package is what lets them join the library, so sync re-checks them right away.
                 installedSourcesSyncJob = trackingScope.launch {
                     var first = true
+                    val packages = InstalledPackagesRelay(this, { plugins.installedAccountPackages() }, { list -> sync.packagesChanged(list) })
                     browse.state
                         .map { snapshot -> snapshot.extensions.filter { it.installed }.mapTo(HashSet()) { it.id } }
                         .distinctUntilChanged()
                         .collect {
-                            // The account also records which packages were installed (the package kind).
-                            sync.packagesChanged(plugins.installedAccountPackages())
+                            // The account also records which packages were installed (the package kind). A list that cannot be read
+                            // is read again later, whatever else is reported meanwhile; the collector stays.
+                            packages.changed()
                             if (!first) sync.sourcesChanged()
                             first = false
                         }

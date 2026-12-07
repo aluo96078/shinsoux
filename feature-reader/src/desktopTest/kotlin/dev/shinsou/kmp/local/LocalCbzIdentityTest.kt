@@ -14,6 +14,7 @@ import dev.shinsou.kmp.contract.ImportedDocument
 import dev.shinsou.kmp.contract.LocalBatchImportLog
 import dev.shinsou.kmp.contract.ZipNameEncoding
 import dev.shinsou.kmp.data.ShinsouRepository
+import dev.shinsou.kmp.data.SnapshotChange
 import dev.shinsou.kmp.data.SnapshotReplacementOrigin
 import dev.shinsou.kmp.domain.model.AcquisitionAvailability
 import dev.shinsou.kmp.domain.model.LocalPackageKind
@@ -71,7 +72,7 @@ class LocalCbzIdentityTest {
         val publications = foundation.publications.all()
         val grants = foundation.rightsGrants.all()
         val scratch = ShinsouRepository()
-        scratch.commitSnapshotMutationAtomically(scratch.currentSnapshot, SnapshotReplacementOrigin.DIRECT) { _, _, commitSyncJournal ->
+        scratch.commitSnapshotMutationAtomically(scratch.currentSnapshot, SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, commitSyncJournal ->
             commitSyncJournal()
             foundation.transactions.commit(
                 ContentCommitBatch<LegacyOutboxDraft>(

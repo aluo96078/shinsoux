@@ -21,6 +21,15 @@ public interface AccountRepositoryDirectory {
 
     /** Removes [url] from the account so other devices stop receiving it as a suggestion. */
     public suspend fun forget(url: String)
+
+    /**
+     * Removes every one of [urls] from the account, and every other repository record the account holds (listed or not, now or
+     * when it is downloaded later) whose identity is [identity] (the repository's trust key), as one step: a stop leaves all of
+     * them removed or none. The default does one after the other and sees only what the account lists.
+     */
+    public suspend fun forgetAll(urls: Collection<String>, identity: String) {
+        urls.distinct().forEach { forget(it) }
+    }
 }
 
 /**

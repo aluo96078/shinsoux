@@ -17,6 +17,7 @@ import dev.shinsou.kmp.content.blob.ManifestAttachment
 import dev.shinsou.kmp.content.access.ContentBodyOfflineStoreAuthorizer
 import dev.shinsou.kmp.content.access.PendingContentBodyStoreRequest
 import dev.shinsou.kmp.data.ShinsouRepository
+import dev.shinsou.kmp.data.SnapshotChange
 import dev.shinsou.kmp.data.SnapshotReplacementOrigin
 import dev.shinsou.kmp.domain.model.AcquisitionAvailability
 import dev.shinsou.kmp.domain.model.Publication
@@ -165,6 +166,7 @@ public class PortableContentBackupV2RestoreCoordinator(
             repository.commitSnapshotMutationAtomically(
                 requested = state.legacySnapshot,
                 origin = SnapshotReplacementOrigin.DIRECT,
+                change = SnapshotChange.WHOLE_REPLACEMENT,
             ) { _, _, commitSyncJournal ->
                 // Under the repository lock, where a local import of the same book commits too: a
                 // receipt it shared and consumed since the bodies were published is claimed again.

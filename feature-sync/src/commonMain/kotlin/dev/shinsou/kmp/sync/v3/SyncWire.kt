@@ -176,7 +176,13 @@ internal data class WirePushResult(val kind: String, val key: String, val result
 internal data class WirePushResponse(val results: List<WirePushResult>, val seq: Long = 0)
 
 @Serializable
-public data class WireChanges(val records: List<WireRecord>, val nextSince: Long, val hasMore: Boolean)
+public data class WireChanges(
+    val records: List<WireRecord>,
+    val nextSince: Long,
+    val hasMore: Boolean,
+    /** The tombstone floor of the snapshot this page was read from; null from a server that does not say. */
+    val floor: Long? = null,
+)
 
 @Serializable
 internal data class WireStreamMessage(val seq: Long = 0)

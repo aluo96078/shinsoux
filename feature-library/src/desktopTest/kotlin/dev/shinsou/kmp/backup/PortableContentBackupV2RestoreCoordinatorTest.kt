@@ -217,7 +217,7 @@ class PortableContentBackupV2RestoreCoordinatorTest {
             val repository = ShinsouRepository()
             lateinit var restore: Job
             // Runs inside the durable transaction: the caller is cancelled while the commit is open.
-            repository.setMutationObserver(SnapshotMutationObserver { _, _ -> restore.cancel() })
+            repository.setMutationObserver(SnapshotMutationObserver { _, _, _ -> restore.cancel() })
             val coordinator = PortableContentBackupV2RestoreCoordinator(
                 repository = repository,
                 foundation = foundation,
@@ -985,7 +985,7 @@ class PortableContentBackupV2RestoreCoordinatorTest {
         ).value
     }
 
-    private fun journalObserver(driver: SqlDriver, journalId: String) = SnapshotMutationObserver { _, _ ->
+    private fun journalObserver(driver: SqlDriver, journalId: String) = SnapshotMutationObserver { _, _, _ ->
         driver.execute(
             null,
             "INSERT OR IGNORE INTO test_sync_journal(journal_id) VALUES (?)",

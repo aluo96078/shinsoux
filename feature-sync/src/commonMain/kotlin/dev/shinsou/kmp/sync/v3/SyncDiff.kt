@@ -91,12 +91,12 @@ private class DirtyCollector(val env: SyncDiffEnv) {
  * the affected lists with no allocation and no serialisation.
  */
 internal object SyncDiff {
-    fun diff(previous: AppSnapshot, next: AppSnapshot, env: SyncDiffEnv): List<DirtyEntry> {
+    fun diff(previous: AppSnapshot, next: AppSnapshot, env: SyncDiffEnv, categories: Boolean = true): List<DirtyEntry> {
         if (previous === next) return emptyList()
         val c = DirtyCollector(env)
         if (previous.mangas !== next.mangas) diffMangas(previous, next, c)
         if (previous.mangaCategories !== next.mangaCategories) diffMangaCategories(previous, next, c)
-        if (previous.categories !== next.categories) diffCategories(previous, next, c)
+        if (categories && previous.categories !== next.categories) diffCategories(previous, next, c)
         if (previous.chapters !== next.chapters) diffChapters(previous, next, c)
         if (previous.histories !== next.histories) diffHistories(previous, next, c)
         if (previous.extensionRepositories !== next.extensionRepositories) diffRepositories(previous, next, c)

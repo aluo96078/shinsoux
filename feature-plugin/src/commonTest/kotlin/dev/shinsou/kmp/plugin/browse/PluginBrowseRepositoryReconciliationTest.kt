@@ -335,6 +335,59 @@ class PluginBrowseRepositoryReconciliationTest {
     }
 
     @Test
+    fun theRemovalFromTheAccountIsMadeDurableInOneStepBeforeTheLocalDeletion() = runTest {
+        val kv = InMemoryPluginKeyValueStore()
+        val store = KeyValueExtensionRepositoryStore(kv)
+        val portable = ShinsouRepository()
+        val directory = FakeDirectory(emptyList())
+        val harness = createHarness(kv, store, portable, accountRepositories = directory)
+
+        try {
+            harness.adapter.addRepository("https://added.example")
+            var presentWhenForgotten = false
+            directory.onForgetAll = { presentWhenForgotten = portable.currentSnapshot.extensionRepositories.isNotEmpty() }
+            harness.adapter.removeRepository("https://added.example", fromAccount = true)
+            assertTrue(presentWhenForgotten, "the account's removal was written while the repository was still here")
+            assertEquals(1, directory.batches.size, "every spelling in one step")
+            assertTrue(portable.currentSnapshot.extensionRepositories.isEmpty())
+        } finally {
+            harness.client.close()
+        }
+    }
+
+    @Test
+    fun aStopRightAfterTheAccountRemovalLeavesTheRepositoryHereToBeRemovedAgain() = runTest {
+        val kv = InMemoryPluginKeyValueStore()
+        val store = KeyValueExtensionRepositoryStore(kv)
+        val portable = ShinsouRepository()
+        val directory = FakeDirectory(emptyList())
+        val harness = createHarness(kv, store, portable, accountRepositories = directory)
+
+        try {
+            harness.adapter.addRepository("https://added.example")
+            // The step that wrote the removal is the last one that ran: the local deletion never did.
+            directory.onForgetAll = { directory.onForgetAll = null }
+            val failing = object : dev.shinsou.kmp.contract.AccountRepositoryDirectory by directory {
+                override suspend fun forgetAll(urls: Collection<String>, identity: String) {
+                    directory.forgetAll(urls, identity)
+                    throw IllegalStateException("the app stopped")
+                }
+            }
+            val stopped = createHarness(kv, store, portable, accountRepositories = failing)
+            try {
+                assertFailsWith<IllegalStateException> { stopped.adapter.removeRepository("https://added.example", fromAccount = true) }
+            } finally {
+                stopped.client.close()
+            }
+            assertTrue(portable.currentSnapshot.extensionRepositories.isNotEmpty(), "still here, with its removal on the account wished for")
+            harness.adapter.removeRepository("https://added.example", fromAccount = true)
+            assertTrue(portable.currentSnapshot.extensionRepositories.isEmpty(), "pressing again completes it")
+        } finally {
+            harness.client.close()
+        }
+    }
+
+    @Test
     fun removingFromTheAccountForgetsTheRepository() = runTest {
         val kv = InMemoryPluginKeyValueStore()
         val store = KeyValueExtensionRepositoryStore(kv)
@@ -1239,6 +1292,18 @@ class PluginBrowseRepositoryReconciliationTest {
 
         override suspend fun forget(url: String) {
             forgotten += url
+        }
+
+        /** What [forgetAll] was asked, one entry per call: the removal from the account is one step. */
+        val batches = mutableListOf<List<String>>()
+        var onForgetAll: (() -> Unit)? = null
+
+        override suspend fun forgetAll(urls: Collection<String>, identity: String) {
+            onForgetAll?.invoke()
+            fun norm(u: String) = u.trim().substringBefore('?').trimEnd('/').removeSuffix("/index.json").trimEnd('/').lowercase()
+            val all = (urls + repositories.value.map { it.url }.filter { norm(it) == norm(identity) }).distinct()
+            batches += all
+            forgotten += all
         }
     }
 

@@ -24,6 +24,36 @@ internal class TestFileSqliteDriver(private val url: String) : JdbcDriver() {
     private val connections = ThreadLocal<Connection>()
     private val listeners = linkedMapOf<String, MutableSet<Query.Listener>>()
 
+    /**
+     * Makes a write fail, for a test of what a failure half way leaves behind: asked with the text of every
+     * statement that changes something, it throws (an I/O error, as a full disk would) when it says so.
+     */
+    @Volatile var failWrite: ((sql: String) -> Boolean)? = null
+
+    /** Makes a read fail: asked with the text of every query, it throws (an I/O error) when it says so. */
+    @Volatile var failRead: ((sql: String) -> Boolean)? = null
+
+    override fun <R> executeQuery(
+        identifier: Int?,
+        sql: String,
+        mapper: (app.cash.sqldelight.db.SqlCursor) -> app.cash.sqldelight.db.QueryResult<R>,
+        parameters: Int,
+        binders: (app.cash.sqldelight.db.SqlPreparedStatement.() -> Unit)?,
+    ): app.cash.sqldelight.db.QueryResult<R> {
+        if (failRead?.invoke(sql) == true) throw java.io.IOException("the disk cannot be read (injected)")
+        return super.executeQuery(identifier, sql, mapper, parameters, binders)
+    }
+
+    override fun execute(
+        identifier: Int?,
+        sql: String,
+        parameters: Int,
+        binders: (app.cash.sqldelight.db.SqlPreparedStatement.() -> Unit)?,
+    ): app.cash.sqldelight.db.QueryResult<Long> {
+        if (failWrite?.invoke(sql) == true) throw java.io.IOException("the disk is full (injected)")
+        return super.execute(identifier, sql, parameters, binders)
+    }
+
     override fun getConnection(): Connection =
         connections.get() ?: DriverManager.getConnection(url, properties).also(connections::set)
 

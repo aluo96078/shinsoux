@@ -311,10 +311,10 @@ internal fun SectionPane(
                     compactChrome = compactChrome,
                     onCategorySelected = onCategorySelected,
                     onCreateCategory = { name ->
-                        actions.inStores { repository.createCategory(name) }
+                        actions.committed { repository.createCategory(name) }
                     },
                     onRenameCategory = { category, name ->
-                        actions.inStores { repository.renameCategory(category.id, name) }
+                        actions.committed { repository.renameCategory(category.id, name) }
                     },
                     onDeleteCategory = { categoryId -> actions.inStores { repository.deleteCategory(categoryId) } },
                     onReorderCategories = { ids ->
@@ -1254,10 +1254,10 @@ internal fun MoreDestinationPane(
             onBack = onBack,
             onChange = { edit -> actions.editSettings(repository, edit) },
             onCreateCategory = { name ->
-                actions.inStores { repository.createCategory(name) }
+                actions.committed { repository.createCategory(name) }
             },
             onRenameCategory = { category, name ->
-                actions.inStores { repository.renameCategory(category.id, name) }
+                actions.committed { repository.renameCategory(category.id, name) }
             },
             onDeleteCategory = { categoryId -> actions.inStores { repository.deleteCategory(categoryId) } },
             onReorderCategories = { ids ->

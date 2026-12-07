@@ -327,6 +327,8 @@ private fun SignedInSection(sync: SyncAccount, state: SyncUiState, kinds: SyncKi
     var confirmLogout by remember { mutableStateOf(false) }
     var refreshTick by remember { mutableStateOf(0) }
     var syncBusy by remember { mutableStateOf(false) }
+    // The notice is about one press: a cycle that starts or finishes afterwards (the deferred one tried again, a background one) ends it.
+    LaunchedEffect(state.syncing, state.lastSyncAt) { syncBusy = false }
 
     // The operator can turn sharing on or off at any time; ask again whenever this page opens.
     LaunchedEffect(state.serverUrl) { sync.refreshFeatures() }

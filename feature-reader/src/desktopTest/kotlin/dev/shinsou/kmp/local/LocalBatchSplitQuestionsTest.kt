@@ -18,6 +18,7 @@ import dev.shinsou.kmp.content.transaction.ContentSyncMode
 import dev.shinsou.kmp.content.transaction.LegacyOutboxDraft
 import dev.shinsou.kmp.contract.LocalEpubReadingClass
 import dev.shinsou.kmp.crypto.Sha256
+import dev.shinsou.kmp.data.SnapshotChange
 import dev.shinsou.kmp.data.SnapshotReplacementOrigin
 import dev.shinsou.kmp.domain.model.AcquisitionAvailability
 import java.io.ByteArrayOutputStream
@@ -343,7 +344,7 @@ class LocalBatchSplitQuestionsTest {
         val publications = foundation.publications.all()
         val grants = foundation.rightsGrants.all()
         val journal = ShinsouRepository()
-        journal.commitSnapshotMutationAtomically(journal.currentSnapshot, SnapshotReplacementOrigin.DIRECT) { _, _, commitSyncJournal ->
+        journal.commitSnapshotMutationAtomically(journal.currentSnapshot, SnapshotReplacementOrigin.DIRECT, SnapshotChange.EDIT) { _, _, commitSyncJournal ->
             commitSyncJournal()
             foundation.transactions.commit(
                 ContentCommitBatch<LegacyOutboxDraft>(

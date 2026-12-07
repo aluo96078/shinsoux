@@ -3,6 +3,7 @@ package dev.shinsou.kmp.plugin.browse
 import kotlinx.coroutines.sync.Mutex
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.data.ShinsouRepository
+import dev.shinsou.kmp.data.SnapshotChange
 import dev.shinsou.kmp.domain.model.ExtensionRepo
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.withLock
@@ -13,6 +14,7 @@ import dev.shinsou.kmp.plugin.contracts.BrowseRepositorySuggestion
 import dev.shinsou.kmp.plugin.model.ExtensionRepository
 import dev.shinsou.kmp.plugin.repository.ExtensionRepositoryClient
 import dev.shinsou.kmp.plugin.repository.ExtensionRepositoryException
+import dev.shinsou.kmp.plugin.trust.PublisherTrustStore
 
 private const val PORTABLE_REPOSITORY_MIGRATION_KEY: String =
     "plugin.repositories.portable-migration.v1"
@@ -62,6 +64,7 @@ internal class PluginBrowseRepositories(
                         portable.replaceSnapshotIfRevision(
                             expectedRevision = current.revision,
                             imported = current.copy(extensionRepositories = legacyRepositories),
+                            change = SnapshotChange.EDIT,
                         ) != null
                 }
                 keyValueStore.putString(PORTABLE_REPOSITORY_MIGRATION_KEY, "true")
@@ -282,4 +285,21 @@ internal fun syncableTrustKeyOf(baseUrl: String, client: ExtensionRepositoryClie
         null
     }
     return key?.takeIf { it.startsWith("https://", ignoreCase = true) }
+}
+
+/**
+ * Which of [baseUrls] may be uploaded as they are written: the trust key of each ([syncableTrustKeyOf]) is
+ * pinned to a publisher in [publishers] (all read in one step, one snapshot of the pins), and the key says all
+ * of what is written (the scheme in any case apart). Normalization drops a query, a fragment, an index file
+ * name and a trailing slash from the spelling that is looked up; the spelling that goes to the account is the
+ * one written, so one that normalization would change is not carried (it could hold a token the pin never covered).
+ */
+internal suspend fun repositoriesMaySync(baseUrls: Set<String>, client: ExtensionRepositoryClient, publishers: PublisherTrustStore): Set<String> {
+    val keys = HashMap<String, String>()
+    for (url in baseUrls) {
+        val key = syncableTrustKeyOf(url, client) ?: continue
+        if (lowerCaseScheme(url) == lowerCaseScheme(key)) keys[url] = key
+    }
+    val pinned = publishers.pinnedRepositories(keys.values.toSet())
+    return keys.filterValues { it in pinned }.keys
 }

@@ -195,6 +195,10 @@ internal class PluginExtensionManagement(
         // Every stored spelling of the repository goes, each by its own stored URL (an exact match
         // is what the stores delete by); the normalized form too, for a store that holds only that.
         val stored = repositoryConfig.storedSpellingsOf(base).filter(::belongsToRemovedRepository)
+        // The removal from the account is made durable first, every spelling in one step: a stop between it and the local
+        // deletion leaves the repository here with its removal wished for (a second press completes the rest), never the
+        // repository gone here and the account still holding it for the next cycle to suggest or re-add.
+        if (fromAccount) accountRepositories?.forgetAll(stored + repositoryId + base + baseKey, baseKey)
         (stored + repositoryId + base).distinct().forEach { repositoryConfig.deleteRepository(it) }
         // Deleting here must not bring the repository straight back as a suggestion from the account:
         // both the spelling suggestions are keyed by and the trust key are dismissed.
@@ -236,25 +240,6 @@ internal class PluginExtensionManagement(
             isRefreshing = false,
             errorMessage = null,
         )
-        if (fromAccount) forgetFromAccount(accountRepositories, stored + repositoryId + base + baseKey, ::belongsToRemovedRepository)
-    }
-
-    /**
-     * Marks every spelling of the removed repository as removed from the account: the account may
-     * hold it as it was first written ("…/index.json", a trailing slash, an upper-case scheme), and
-     * records are keyed by that exact text. [localSpellings] (the stored spellings, the URL removed,
-     * the normalized and trust-key forms) go too: a spelling the account listing filters out (an
-     * earlier version uploaded it) would otherwise never be tombstoned. Forgetting a key the account
-     * does not hold is a no-op.
-     */
-    private suspend fun forgetFromAccount(
-        directory: AccountRepositoryDirectory?,
-        localSpellings: List<String>,
-        belongsToRemovedRepository: (String) -> Boolean,
-    ) {
-        directory ?: return
-        val onAccount = directory.repositories.value.map { it.url }.filter(belongsToRemovedRepository)
-        (onAccount + localSpellings).distinct().forEach { directory.forget(it) }
     }
 
     override suspend fun dismissRepositorySuggestion(url: String) {
