@@ -155,7 +155,8 @@ private fun canonicalDirectoryKey(directory: Path, fileSystem: FileSystem): Stri
     val rest = ArrayList<String>()
     while (existing != null) {
         val real = try {
-            fileSystem.canonicalize(existing)
+            // java.io.File canonicalization does not follow symlinks on Windows, so the system file system asks for the real path first.
+            (if (fileSystem === FileSystem.SYSTEM) realPathOrNull(existing.toString())?.toPath() else null) ?: fileSystem.canonicalize(existing)
         } catch (_: okio.IOException) {
             null
         }

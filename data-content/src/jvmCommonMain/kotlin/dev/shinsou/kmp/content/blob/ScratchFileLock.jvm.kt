@@ -38,10 +38,18 @@ internal actual fun tryLockScratchFile(path: String, create: Boolean): ScratchFi
     return if (create || target.exists()) lockedOrNull(target) else null
 }
 
+internal actual fun realPathOrNull(path: String): String? = try {
+    java.nio.file.Paths.get(path).toRealPath().toString()
+} catch (_: IOException) {
+    null
+} catch (_: java.nio.file.InvalidPathException) {
+    null
+}
+
 private fun identitiesOf(target: File): Set<String> {
     val ids = HashSet<String>()
     ids += "path:" + try {
-        target.canonicalPath
+        realPathOrNull(target.path) ?: target.canonicalPath
     } catch (_: IOException) {
         target.absolutePath
     }

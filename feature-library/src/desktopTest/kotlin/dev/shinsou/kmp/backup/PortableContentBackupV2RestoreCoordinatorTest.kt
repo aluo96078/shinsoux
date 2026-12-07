@@ -651,6 +651,8 @@ class PortableContentBackupV2RestoreCoordinatorTest {
             val again = openSnapshotPersistence(AppSnapshotJson.decode(checkNotNull(file.json)), file, store)
             assertEquals(HotStateOpening.SQL_CURRENT, again.opening)
             assertEquals(reopened.snapshot, again.snapshot)
+            // The writer's own connection to the database file must be closed before withRuntime deletes the file (an open file cannot be deleted on Windows).
+            repository.closePersistence()
         }
     }
 
