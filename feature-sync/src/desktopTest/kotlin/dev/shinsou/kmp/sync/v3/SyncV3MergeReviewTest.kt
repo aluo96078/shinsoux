@@ -1,5 +1,6 @@
 package dev.shinsou.kmp.sync.v3
 
+import dev.shinsou.kmp.sync.v3.e2ee.SyncCipher
 import dev.shinsou.kmp.contract.AccountPackage
 import dev.shinsou.kmp.crypto.SodiumPrimitives
 import dev.shinsou.kmp.data.AppSnapshot
@@ -164,7 +165,7 @@ class SyncV3MergeReviewTest {
     }
 
     @Test
-    fun aBlindedRemovalOfARepositoryTheGateNoLongerAllowsCarriesNoIdent() = runBlocking<Unit> {
+    fun aBlindedRemovalOfARepositoryTheGateNoLongerAllowsKeepsOnlyItsSealedIdentAndNeverThePlainUrl() = runBlocking<Unit> {
         SodiumPrimitives.initialize()
         val server = fakeServer()
         val pinned = hashSetOf(repoUrl)
@@ -182,7 +183,8 @@ class SyncV3MergeReviewTest {
 
             val sent = server.pushAttempts.drop(before).flatMap { it.request.records }.filter { it.kind == SyncKinds.REPOSITORY }
             assertTrue(sent.isNotEmpty(), "the removal went up")
-            assertTrue(sent.all { it.deleted?.value == true && it.fields.isNullOrEmpty() && it.clocks.isNullOrEmpty() }, "a bare removal: no sealed ident, no field")
+            assertTrue(sent.all { it.deleted?.value == true && it.fields.orEmpty().keys == setOf(SyncCipher.IDENT_FIELD) }, "a removal with its sealed ident only")
+            assertTrue(sent.none { SyncWireJson.encodeToString(WirePushRecord.serializer(), it).contains(repoUrl) }, "the URL never goes in the clear")
             assertEquals(emptyList(), repositoriesOnTheAccount(server), "the account no longer holds it")
             assertEquals(emptyList(), server.repositoryViolations.toList())
         } finally {

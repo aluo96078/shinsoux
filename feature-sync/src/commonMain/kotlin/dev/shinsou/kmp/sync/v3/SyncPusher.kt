@@ -691,9 +691,10 @@ internal class SyncPusher(
 
     /**
      * [plan] as it goes on the wire: in the clear for an account without encryption; otherwise every field sealed, and in blinded mode the key
-     * blinded with a fresh `ident` (ADR-0015 §5). A removal carries nothing but its key: its `ident` would seal the URL, which the gate may no
-     * longer let leave the device (docs/architecture/0017 I2, I9); the other devices name it by the local record it blinds (ADR-0015 §11, item 1
-     * of the blinded tombstones). Null when the sealed record is over what the server takes.
+     * blinded with a fresh `ident` (ADR-0015 §5). A removal keeps its `ident` too, even for a URL the gate no longer allows: it is only sent while
+     * the account holds the record live (I5), so the account already keeps that URL sealed under the same key, and without it a device that never
+     * mirrored the record cannot tell the removal across an encryption transition (docs/architecture/0017 §9.36). Null when the sealed record is
+     * over what the server takes.
      */
     @Suppress("ReturnCount") // A tombstone, a record without a cipher and a sealed one are each their own way out.
     private fun sealRepository(plan: RepoSend, cipher: SyncCipher?): WirePushRecord? {
@@ -703,8 +704,7 @@ internal class SyncPusher(
         val wireKey = cipher.wireKey(kind, plan.url)
         val fieldClocks = plain.clocks.orEmpty()
         val sealed = cipher.sealFields(kind, wireKey, plain.fields.orEmpty(), fieldClocks)
-        val removal = plain.deleted?.value == true && plain.fields.isNullOrEmpty()
-        val ident = if (cipher.blinded && !removal) sealedIdent(cipher, kind, wireKey, Ident(key = plan.url, work = null, unitRemoteId = null)) else null
+        val ident = if (cipher.blinded) sealedIdent(cipher, kind, wireKey, Ident(key = plan.url, work = null, unitRemoteId = null)) else null
         val fields = if (ident == null) sealed else sealed + (SyncCipher.IDENT_FIELD to JsonPrimitive(ident.sealed))
         if (E2eeLimits.exceeds(fields, encrypted = true, identPlainBytes = ident?.plainBytes ?: 0)) return null
         val clocksOut = if (ident == null) fieldClocks else fieldClocks + (SyncCipher.IDENT_FIELD to ident.clock)

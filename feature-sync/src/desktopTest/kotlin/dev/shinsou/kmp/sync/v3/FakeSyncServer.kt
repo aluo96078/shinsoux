@@ -1,5 +1,6 @@
 package dev.shinsou.kmp.sync.v3
 
+import dev.shinsou.kmp.sync.v3.e2ee.SyncCipher
 import dev.shinsou.kmp.crypto.Sha256
 import dev.shinsou.kmp.crypto.e2ee.Base64Url
 import dev.shinsou.kmp.crypto.e2ee.Keyring
@@ -1104,7 +1105,9 @@ internal class FakeSyncServer(val baseUrl: String = "http://127.0.0.1:8787") {
             val found = when {
                 record.deleted == null -> "no deleted mark"
                 live -> liveRepositoryProblem(record, allowed(record.key))
-                !record.fields.isNullOrEmpty() || !record.clocks.isNullOrEmpty() -> "a removal that carries fields ${record.fields?.keys}"
+                // A blinded removal keeps its sealed ident (docs/architecture/0017 §9.36); nothing else.
+                record.fields.orEmpty().keys.any { it != SyncCipher.IDENT_FIELD } || record.clocks.orEmpty().keys.any { it != SyncCipher.IDENT_FIELD } ->
+                    "a removal that carries fields ${record.fields?.keys}"
                 !refused && account.records[SyncKinds.REPOSITORY to record.key]?.state?.isLive != true ->
                     "a removal of a record the account does not hold live"
                 else -> null
