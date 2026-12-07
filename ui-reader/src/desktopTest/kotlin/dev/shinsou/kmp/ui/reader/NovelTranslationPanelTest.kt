@@ -116,9 +116,9 @@ class NovelTranslationPanelTest {
         // Nothing is said over the page while translation is off.
         assertTrue(notice() == null, "no notice while translation is off: ${notice()}")
         rule.onNode(isToggleable()).performClick()
-        rule.waitUntil(10_000) { "T(" in body() }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { "T(" in body() }
         // The reader is told it happened, without opening the panel.
-        rule.waitUntil(5_000) { notice() == "Translated" }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { notice() == "Translated" }
         // Japanese was detected; every line went through the engine and blank lines stayed blank.
         assertTrue(engine.models.first().startsWith("ja-en-"), engine.models.toString())
         assertTrue(body().lines().size == 3 && body().lines()[1].isEmpty(), body())
@@ -129,13 +129,13 @@ class NovelTranslationPanelTest {
         rule.onNodeWithText("Shown as").performTextInput("小葵")
         rule.onNodeWithTag("translation-panel").performScrollToNode(hasText("Add"))
         rule.onNodeWithText("Add").performClick()
-        rule.waitUntil(10_000) { "小葵" in body() }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { "小葵" in body() }
         // One hop or two: the machine's language decides the target, so only the name is checked.
         assertTrue(body().lines().first().let { it.startsWith("T(") && "(小葵は剣を抜いた。)" in it }, body())
 
         rule.onNodeWithTag("translation-panel").performScrollToNode(hasText("Original only"))
         rule.onNodeWithText("Original only").performClick()
-        rule.waitUntil(5_000) { body() == chapter }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { body() == chapter }
     }
 
     @Test
@@ -146,7 +146,7 @@ class NovelTranslationPanelTest {
 
         rule.onNode(isToggleable()).performClick()
         val message = "Not enough free memory to translate right now. Close other apps and try again."
-        rule.waitUntil(10_000) { rule.onAllNodes(hasText(message)).fetchSemanticsNodes().isNotEmpty() }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { rule.onAllNodes(hasText(message)).fetchSemanticsNodes().isNotEmpty() }
         assertTrue(engine.models.isEmpty(), "no model was loaded")
         rule.onNodeWithTag("body").assertTextContains(chapter)
         // Over the page too, and tapping it leads to the panel.
@@ -157,7 +157,7 @@ class NovelTranslationPanelTest {
         status = dev.shinsou.kmp.translation.TranslationMemoryStatus.ENOUGH
         rule.onNodeWithTag("translation-panel").performScrollToNode(hasText("Retry"))
         rule.onNodeWithText("Retry").performClick()
-        rule.waitUntil(10_000) { "T(" in body() }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { "T(" in body() }
     }
 
     @Test
@@ -170,7 +170,7 @@ class NovelTranslationPanelTest {
         )
 
         rule.onNode(isToggleable()).performClick()
-        rule.waitUntil(10_000) { rule.onAllNodes(hasText("Offline translation is not available on this device.")).fetchSemanticsNodes().isNotEmpty() }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { rule.onAllNodes(hasText("Offline translation is not available on this device.")).fetchSemanticsNodes().isNotEmpty() }
         assertTrue(rule.onAllNodes(hasText("Download models")).fetchSemanticsNodes().isEmpty())
         assertTrue(engine.models.isEmpty())
     }
@@ -181,21 +181,21 @@ class NovelTranslationPanelTest {
         show(translation(Files.createTempDirectory("mt-panel").toFile(), engine, installed = false))
 
         rule.onNode(isToggleable()).performClick()
-        rule.waitUntil(10_000) { rule.onAllNodes(hasText("Download models")).fetchSemanticsNodes().isNotEmpty() }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { rule.onAllNodes(hasText("Download models")).fetchSemanticsNodes().isNotEmpty() }
         assertTrue(engine.models.isEmpty())
         rule.onNodeWithTag("body").assertTextContains(chapter)
 
         // The download fails here (no network in tests): the panel says so and stays usable.
         rule.onNodeWithTag("translation-panel").performScrollToNode(hasText("Download models"))
         rule.onNodeWithText("Download models").performClick()
-        rule.waitUntil(10_000) { rule.onAllNodes(hasText("The download failed. Check the connection and try again.")).fetchSemanticsNodes().isNotEmpty() }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { rule.onAllNodes(hasText("The download failed. Check the connection and try again.")).fetchSemanticsNodes().isNotEmpty() }
     }
 
     @Test
     fun aChapterThatCannotBeTranslatedYetSaysSoOverThePage() {
         show(translation(Files.createTempDirectory("mt-panel").toFile(), MarkingEngine(), installed = false))
         rule.onNode(isToggleable()).performClick()
-        rule.waitUntil(10_000) { notice()?.startsWith("Not translated: translation models must be downloaded first") == true }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { notice()?.startsWith("Not translated: translation models must be downloaded first") == true }
         rule.onNodeWithTag("body").assertTextContains(chapter)
     }
 
@@ -206,12 +206,12 @@ class NovelTranslationPanelTest {
         show(translation)
 
         // Japanese, read in English: nothing to press.
-        rule.waitUntil(10_000) { "T(" in body() }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { "T(" in body() }
         assertTrue(kotlinx.coroutines.runBlocking { translation.chapters.settings("work") } == null, "starting by itself saves nothing")
 
         rule.onNode(isToggleable()).performClick()
-        rule.waitUntil(5_000) { body() == chapter }
-        rule.waitUntil(5_000) { kotlinx.coroutines.runBlocking { translation.chapters.settings("work") }?.enabled == false }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { body() == chapter }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { kotlinx.coroutines.runBlocking { translation.chapters.settings("work") }?.enabled == false }
     }
 
     @Test
@@ -230,7 +230,7 @@ class NovelTranslationPanelTest {
         assertTrue("T(" !in body(), "a page in the reader's own language is left as it is")
 
         opened = "c1" to chapter
-        rule.waitUntil(10_000) { "T(" in body() }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { "T(" in body() }
         assertTrue(kotlinx.coroutines.runBlocking { translation.chapters.settings("work") } == null, "starting by itself saves nothing")
     }
 
@@ -242,10 +242,10 @@ class NovelTranslationPanelTest {
         rule.setContent {
             state = rememberNovelTranslation(translation, workKey = "work", chapterKey = opened.first, canonicalText = opened.second)!!
         }
-        rule.waitUntil(5_000) { state?.loaded == true }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { state?.loaded == true }
         rule.runOnIdle { state!!.change(state!!.settings.copy(to = "zh-Hans")) }
         opened = "c1" to chapter
-        rule.waitUntil(5_000) { state!!.settings.enabled }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { state!!.settings.enabled }
         assertTrue(state!!.settings.to == "zh-Hans", "the target picked while it was off, not the app's language: ${state!!.settings.to}")
     }
 
@@ -257,14 +257,14 @@ class NovelTranslationPanelTest {
         rule.setContent {
             state = rememberNovelTranslation(translation, workKey = "work", chapterKey = opened.first, canonicalText = opened.second)!!
         }
-        rule.waitUntil(5_000) { state?.settings?.enabled == true && state!!.settings.from == "ja" }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { state?.settings?.enabled == true && state!!.settings.from == "ja" }
         // a title page of a few characters is not enough to say the work changed language
         opened = "c1" to "第二章 再会之日 序幕与回忆"
-        rule.waitUntil(5_000) { state!!.decidedFor?.startsWith("zh") == true }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { state!!.decidedFor?.startsWith("zh") == true }
         rule.waitForIdle()
         assertTrue(state!!.settings.enabled && state!!.settings.from == "ja", "a short page changed it: ${state!!.settings}")
         opened = "c2" to "他拔出了剑。然后健太睡着了，这个故事还没有结束。".repeat(4)
-        rule.waitUntil(5_000) { opened.first == "c2" && state!!.settings.from.startsWith("zh") }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { opened.first == "c2" && state!!.settings.from.startsWith("zh") }
         rule.waitForIdle()
         assertTrue(state!!.settings.from.startsWith("zh"), "not read as the language of the chapter it started on: ${state!!.settings}")
         assertTrue(kotlinx.coroutines.runBlocking { translation.chapters.settings("work") } == null, "still nothing saved")
@@ -287,11 +287,11 @@ class NovelTranslationPanelTest {
         rule.setContent {
             state = rememberNovelTranslation(translation, workKey = "work", chapterKey = opened.first, canonicalText = opened.second)!!
         }
-        rule.waitUntil(5_000) { state?.loaded == true && state!!.settings.from == "en" }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { state?.loaded == true && state!!.settings.from == "en" }
         rule.runOnIdle { state!!.change(state!!.settings.copy(from = "en", fromPicked = true)) }
         opened = "c1" to chapter
         // decided for the later, Japanese chapter: only then does "kept" say anything
-        rule.waitUntil(5_000) { state!!.decidedFor == "ja" }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { state!!.decidedFor == "ja" }
         rule.waitForIdle()
         assertTrue(state!!.settings.from == "en" && !state!!.settings.enabled, "English picked by hand stays: ${state!!.settings}")
     }

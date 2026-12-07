@@ -51,36 +51,36 @@ class ReaderTocScreenTest {
     fun aMultiChapterTextOffersTheTableOfContentsAndAPickJumpsTheReader() {
         show(multiChapterText)
         showControls()
-        rule.waitUntil(10_000) { rule.onAllNodesWithTagCount("reader-toc-button") > 0 }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { rule.onAllNodesWithTagCount("reader-toc-button") > 0 }
 
         rule.onNodeWithTag("reader-toc-button").performClick()
-        rule.waitUntil(5_000) { rule.onAllNodesWithTagCount("reader-toc-item-2") > 0 }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { rule.onAllNodesWithTagCount("reader-toc-item-2") > 0 }
         rule.onNodeWithText("第一章 起").assertExists()
         rule.onNodeWithText("第三章 合").assertExists()
 
         rule.onNodeWithTag("reader-toc-item-1").performClick()
-        rule.waitUntil(5_000) { jumps.isNotEmpty() }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { jumps.isNotEmpty() }
         assertEquals(listOf(1L to multiChapterText.indexOf("第二章 承")), jumps)
         // the sheet is dismissed by the pick
-        rule.waitUntil(5_000) { rule.onAllNodesWithTagCount("reader-toc-sheet") == 0 }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { rule.onAllNodesWithTagCount("reader-toc-sheet") == 0 }
     }
 
     @Test
     fun aPickInTheMiddleOfAPageStaysHighlightedUntilTheReaderMovesAway() {
         show(multiChapterText)
         showControls()
-        rule.waitUntil(10_000) { rule.onAllNodesWithTagCount("reader-toc-button") > 0 }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { rule.onAllNodesWithTagCount("reader-toc-button") > 0 }
         val second = multiChapterText.indexOf("第二章 承")
 
         rule.onNodeWithTag("reader-toc-button").performClick()
-        rule.waitUntil(5_000) { rule.onAllNodesWithTagCount("reader-toc-item-1") > 0 }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { rule.onAllNodesWithTagCount("reader-toc-item-1") > 0 }
         rule.onNodeWithTag("reader-toc-item-1").performClick()
         // The paged reader lands on the page that holds the heading and reports that page's start,
         // which lies in the first chapter.
-        rule.waitUntil(5_000) { jumps.isNotEmpty() }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { jumps.isNotEmpty() }
         rule.runOnIdle { reportedOffset = second - 5 }
         rule.waitForIdle()
-        rule.waitUntil(5_000) { rule.onAllNodesWithTagCount("reader-toc-sheet") == 0 }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { rule.onAllNodesWithTagCount("reader-toc-sheet") == 0 }
 
         reopenSheet()
         rule.onNodeWithTag("reader-toc-item-1").assertIsSelected()
@@ -99,24 +99,24 @@ class ReaderTocScreenTest {
     fun theReaderTakesFocusBackWhenTheTableOfContentsCloses() {
         show(multiChapterText)
         showControls()
-        rule.waitUntil(10_000) { rule.onAllNodesWithTagCount("reader-toc-button") > 0 }
+        rule.waitUntil(CiBudget.millis(10_000.0).toLong()) { rule.onAllNodesWithTagCount("reader-toc-button") > 0 }
         rule.onNodeWithTag("reader-toc-button").performClick()
-        rule.waitUntil(5_000) { rule.onAllNodesWithTagCount("reader-toc-item-1") > 0 }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { rule.onAllNodesWithTagCount("reader-toc-item-1") > 0 }
         rule.onNodeWithTag("reader-toc-item-1").performClick()
-        rule.waitUntil(5_000) { rule.onAllNodesWithTagCount("reader-toc-sheet") == 0 }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { rule.onAllNodesWithTagCount("reader-toc-sheet") == 0 }
         rule.waitForIdle()
         // Smoke test: a desktop test window gives a modal sheet no focus tree of its own, so this holds
         // without the sheet's key in the focus effect too; the key is what matters on iPadOS and desktop.
         // The reader's root, which hardware paging and Escape need focused, holds focus again.
-        rule.waitUntil(5_000) { rule.onAllNodes(isFocused()).fetchSemanticsNodes().isNotEmpty() }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { rule.onAllNodes(isFocused()).fetchSemanticsNodes().isNotEmpty() }
     }
 
     private fun reopenSheet() {
         // A pick leaves the controls as they were; toggle them only when they are hidden.
         if (rule.onAllNodesWithTagCount("reader-toc-button") == 0) showControls()
-        rule.waitUntil(5_000) { rule.onAllNodesWithTagCount("reader-toc-button") > 0 }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { rule.onAllNodesWithTagCount("reader-toc-button") > 0 }
         rule.onNodeWithTag("reader-toc-button").performClick()
-        rule.waitUntil(5_000) { rule.onAllNodesWithTagCount("reader-toc-item-1") > 0 }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { rule.onAllNodesWithTagCount("reader-toc-item-1") > 0 }
     }
 
     @Test

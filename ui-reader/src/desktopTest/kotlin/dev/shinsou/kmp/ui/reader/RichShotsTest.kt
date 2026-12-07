@@ -67,7 +67,7 @@ class RichShotsTest {
                 }
             },
         )
-        rule.waitUntil(5_000) { RichImageCaches.shared.count > 0 }
+        rule.waitUntil(CiBudget.millis(5_000.0).toLong()) { RichImageCaches.shared.count > 0 }
         rule.saveShot("r5-horizontal-rich")
         assertTrue(pages.isNotEmpty())
     }
