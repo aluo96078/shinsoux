@@ -21,14 +21,23 @@ import dev.shinsou.kmp.contract.ContentCallbacks
 import dev.shinsou.kmp.data.LegacyPublicationProjection
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.domain.model.InMemoryPortableAliasLedger
+import dev.shinsou.kmp.domain.model.LOCAL_SOURCE_ID
 import dev.shinsou.kmp.domain.model.LegacyPublicationBundle
+import dev.shinsou.kmp.domain.model.PublicationKey
+import dev.shinsou.kmp.domain.model.decodeTypedLocalPublicationUrl
+import dev.shinsou.kmp.domain.model.isTypedLocalCompatibilityUrl
 import dev.shinsou.kmp.download.BackgroundDownloadCoordinator
 import dev.shinsou.kmp.download.DownloadManager
 import dev.shinsou.kmp.download.DownloadManagerChapterDownloads
 import dev.shinsou.kmp.files.AppFileSystem
 import dev.shinsou.kmp.files.KeyValueStore
 import dev.shinsou.kmp.files.TransactionalKeyValueStore
+import dev.shinsou.kmp.local.LocalChapterNaming
 import dev.shinsou.kmp.local.LocalContentManager
+import dev.shinsou.kmp.ui.i18n.ShinsouStrings
+import dev.shinsou.kmp.ui.i18n.StringKey
+import dev.shinsou.kmp.ui.i18n.shinsouStringsForPreference
+import dev.shinsou.kmp.ui.i18n.text
 import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.manga.asMangaTranslator
 import dev.shinsou.kmp.plugin.network.PlatformPluginNetworkCapability
@@ -134,7 +143,7 @@ public class ShinsouComposition(
                     )
                 }
             },
-        )
+        ).also { features -> features.searchExcludedPublications = ::retiredLocalPublications }
     }
     /** Outbox discard, blob recovery and the derived-data pass; absent without the shared foundation. */
     private val contentBackgroundWork: ContentBackgroundWork? = contentFoundation?.let { foundation ->
@@ -236,6 +245,9 @@ public class ShinsouComposition(
             resolveLegacySource = { id -> plugins.exactSourceKeyForLegacyId(id) },
             resolveCreatableSource = { packageId, sourceId -> plugins.creatableSourceKey(packageId, sourceId) },
             sourceInfo = { plugins.describeSources(SyncSourceInfo.WHOLE_PACKAGE, ::SyncSourceInfo) },
+            repositoriesSyncable = plugins::syncableRepositories,
+            resolveRepositoryHost = plugins::resolveHostForSync,
+            repositoryIdentityOf = plugins::repositoryIdentityOf,
         )
     }
     /** Staged ShuYue migration. */
@@ -329,6 +341,9 @@ public class ShinsouComposition(
                 override val repositories = service.accountRepositories
 
                 override suspend fun forget(url: String) = service.forgetRepository(url)
+
+                override suspend fun forgetAll(urls: Collection<String>, identity: String) =
+                    service.forgetRepositories(urls, identity)
             }
         },
         accountPackages = sync?.let { service ->
@@ -357,6 +372,15 @@ public class ShinsouComposition(
         epubArchiveExtractor = BoundedEpubArchiveExtractor(),
         onTypedContentCommitted = ::scheduleSearchIndexReconciliation,
         remoteAssetScopeFor = { sourceKey -> plugins.contentNetworkScope(sourceKey) },
+        // Which local texts were converted to chapters, and how often a conversion failed.
+        migrationStore = pluginKeyValueStore,
+        // How the account's other devices made the local texts they hold: the same file imported here is that publication (docs/architecture/0011 section 8.7).
+        syncedSources = { sync?.waitingLocalSources().orEmpty() },
+        // Named in the language the app is shown in when the book is imported.
+        chapterNaming = LocalChapterNaming(
+            beginning = { currentStrings().text(StringKey.TOC_BEGINNING) },
+            part = { number -> currentStrings().text(StringKey.TOC_PART_X, number) },
+        ),
     )
     public val content: ContentCallbacks = localContent
 
@@ -476,12 +500,14 @@ public class ShinsouComposition(
                 // package is what lets them join the library, so sync re-checks them right away.
                 installedSourcesSyncJob = trackingScope.launch {
                     var first = true
+                    val packages = InstalledPackagesRelay(this, { plugins.installedAccountPackages() }, { list -> sync.packagesChanged(list) })
                     browse.state
                         .map { snapshot -> snapshot.extensions.filter { it.installed }.mapTo(HashSet()) { it.id } }
                         .distinctUntilChanged()
                         .collect {
-                            // The account also records which packages were installed (the package kind).
-                            sync.packagesChanged(plugins.installedAccountPackages())
+                            // The account also records which packages were installed (the package kind). A list that cannot be read
+                            // is read again later, whatever else is reported meanwhile; the collector stays.
+                            packages.changed()
                             if (!first) sync.sourcesChanged()
                             first = false
                         }
@@ -521,8 +547,19 @@ public class ShinsouComposition(
             // the startup work above is done.
             contentBackgroundWork?.startOutboxDiscarder()
             scheduleContentOutboxDiscard()
+            // Last, and a job of its own: converting books is never part of what startup waits for.
+            // On failure: each title keeps its own record of attempts and the next launch goes on.
+            localTextMigrationJob = trackingScope.launch {
+                startupStep("Could not convert the local texts to chapters") {
+                    // The earlier version of each converted title is left out of the search index.
+                    if (localContent.migrateLocalTextBooks().converted > 0) scheduleSearchIndexReconciliation()
+                }
+            }
         }
     }
+
+    /** The background conversion of single-chapter local TXT titles ([LocalContentManager.migrateLocalTextBooks]). */
+    private var localTextMigrationJob: Job? = null
 
     /**
      * One step of [start]: a failure is logged as [failure] and startup goes on without it;
@@ -608,6 +645,25 @@ public class ShinsouComposition(
     private fun scheduleContentOutboxDiscard() {
         contentBackgroundWork?.scheduleOutboxDiscard()
     }
+
+    /**
+     * The local titles that are not in the library any more: a text converted to chapters leaves its
+     * earlier version, kept but retired, and the search index leaves it out (it holds the text its
+     * replacement does). Both the publication URL and the `publication/acquisition` URL of titles
+     * written before the split name their publication.
+     */
+    private fun retiredLocalPublications(): Set<PublicationKey> =
+        repository.currentSnapshot.mangas.asSequence()
+            .filter { it.source == LOCAL_SOURCE_ID && !it.favorite && isTypedLocalCompatibilityUrl(it.url) }
+            .mapNotNull { manga ->
+                decodeTypedLocalPublicationUrl(manga.url)
+                    ?: runCatching { PublicationKey(manga.url.removePrefix("local://typed/v1/").substringBefore('/')) }.getOrNull()
+            }
+            .toSet()
+
+    /** The strings of the language the app is shown in now. */
+    private fun currentStrings(): ShinsouStrings =
+        shinsouStringsForPreference(repository.currentSnapshot.settings.general.languagePreference)
 
     private fun scheduleSearchIndexReconciliation() {
         contentBackgroundWork?.scheduleDerivedDataReconciliation()

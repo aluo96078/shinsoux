@@ -1,6 +1,5 @@
 package dev.shinsou.kmp.sync.v3
 
-import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.domain.model.Acquisition
@@ -96,6 +95,9 @@ internal class TestDevice(
     initial: AppSnapshot = AppSnapshot(),
     pushDebounceMillis: Long = 3_600_000L,
     automaticIntervalMillis: Long = 0L,
+    repositorySyncable: suspend (String) -> Boolean = { true },
+    repositoriesSyncable: (suspend (Set<String>) -> Set<String>)? = null,
+    withStorage: Boolean = false,
 ) {
     constructor(
         server: FakeSyncServer,
@@ -104,7 +106,13 @@ internal class TestDevice(
         legacy: Map<Long, SourceKey> = emptyMap(),
         initial: AppSnapshot = AppSnapshot(),
         pushDebounceMillis: Long = 3_600_000L,
-    ) : this(server.baseUrl, name, server.client(), fixtures, legacy, initial, pushDebounceMillis)
+        repositorySyncable: suspend (String) -> Boolean = { true },
+        repositoriesSyncable: (suspend (Set<String>) -> Set<String>)? = null,
+        withStorage: Boolean = false,
+    ) : this(
+        server.baseUrl, name, server.client(), fixtures, legacy, initial, pushDebounceMillis,
+        repositorySyncable = repositorySyncable, repositoriesSyncable = repositoriesSyncable, withStorage = withStorage,
+    )
 
     /** Runs every time the service reads the clock; lets a test interleave work mid-cycle. */
     @Volatile var onClockRead: (() -> Unit)? = null
@@ -115,12 +123,26 @@ internal class TestDevice(
     /** What the installed packages say about their sources; empty means nothing is installed. */
     @Volatile var sources: Map<Pair<String, String>, SyncSourceInfo> = emptyMap()
 
+    /** Runs while the creatable source of a title the account holds is being resolved, as a source that takes a while to answer would. */
+    @Volatile var onResolveSource: (suspend () -> Unit)? = null
+
+    /**
+     * What a host name resolves to on this device: by default any name resolves to one public address. A test sets it to answer
+     * with the user's own network, to fail, or to wait.
+     */
+    @Volatile var resolveHost: suspend (String) -> List<String> = { listOf("93.184.216.34") }
+
     /** Whether the test source's package is installed, so titles from it can be created here. */
     @Volatile var sourceInstalled: Boolean = true
 
     private val file = Files.createTempFile("sync-v3-$name", ".db").toFile().also { it.deleteOnExit() }
-    val driver = JdbcSqliteDriver("jdbc:sqlite:${file.absolutePath}")
-    val repository = ShinsouRepository(initial)
+    val driver = TestFileSqliteDriver("jdbc:sqlite:${file.absolutePath}")
+    /**
+     * Where the library snapshot is written, when the device has storage ([withStorage]): a test makes it fail or wait,
+     * as a disk does. Nothing is written before it is set to something.
+     */
+    @Volatile var onPersist: ((String) -> Unit)? = null
+    val repository = if (withStorage) ShinsouRepository(initial, persist = { json: String -> onPersist?.invoke(json) }) else ShinsouRepository(initial)
     val keyValues = InMemoryKeyValues()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val store = SyncV3Store(driver)
@@ -137,6 +159,7 @@ internal class TestDevice(
         device = SyncDeviceInfo(name, "desktop", "test"),
         resolveLegacySource = { legacy[it] },
         resolveCreatableSource = { pkg, source ->
+            onResolveSource?.invoke()
             TestSourceKey.takeIf { sourceInstalled && it.packageId == pkg && it.sourceId == source }
         },
         nowMillis = {
@@ -147,6 +170,8 @@ internal class TestDevice(
         autoSyncAfterSignIn = false,
         automaticIntervalMillis = automaticIntervalMillis,
         sourceInfo = { sources },
+        repositoriesSyncable = repositoriesSyncable ?: { urls -> urls.filterTo(HashSet()) { repositorySyncable(it) } },
+        resolveRepositoryHost = { host -> resolveHost(host) },
     )
 
     suspend fun signIn(register: Boolean = false, user: String = "alice", password: String = "password-123") {

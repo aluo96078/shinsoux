@@ -148,6 +148,49 @@ class PortableContentBackupV2Test {
     }
 
     @Test
+    fun aLibraryWithSourceEvidenceIsBackedUpInFormat3AndOneWithoutStaysFormat2() {
+        // docs/reports/0013 section 9.G: the field is one an app that reads only format 2 cannot decode; it refuses a backup that has it by the container.
+        val fixture = fixture()
+        val evidenced = fixture.publication.copy(
+            acquisitions = fixture.publication.acquisitions.map { it.copy(sourceEvidence = "local-archive-source:sha256:" + "a".repeat(64)) },
+        )
+        fun backup(publication: dev.shinsou.kmp.domain.model.Publication) = PortableContentBackupV2Service.create(
+            state = BackupV2PortableState(legacySnapshot = AppSnapshot(), publications = listOf(publication)),
+            candidates = listOf(BackupV2AttachmentCandidate(fixture.attachment, fixture.access)),
+            blobStore = fixture.blobStore,
+            operationGate = FixedGate(RightsDecision.ALLOW),
+            createdAtEpochMillis = 10,
+        )
+        val plain = BackupV2BinaryCodec.encode(backup(fixture.publication).archive)
+        assertEquals(SHINSOU_CONTENT_BACKUP_FORMAT_VERSION, BackupV2BinaryCodec.decodeInspected(plain).inspection.envelope.manifest.formatVersion)
+        val encoded = BackupV2BinaryCodec.encode(backup(evidenced).archive)
+        val decoded = BackupV2BinaryCodec.decodeInspected(encoded)
+        assertEquals(SHINSOU_CONTENT_BACKUP_SEGMENTED_FORMAT_VERSION, decoded.inspection.envelope.manifest.formatVersion)
+        assertEquals(listOf(evidenced.copy(acquisitions = evidenced.acquisitions.map { it.copy(units = it.units.map { unit -> unit.copy(manifestRevisions = emptyList()) }) })).map { it.acquisitions.single().sourceEvidence },
+            decoded.inspection.portableState.publications.map { it.acquisitions.single().sourceEvidence })
+    }
+
+    @Test
+    fun aLibraryWhoseSplitPlanCarriesATitleHintIsBackedUpInFormat3() {
+        // docs/architecture/0011 section 8.10: a plan with a title hint is a field an older app's plan reader refuses, so it is the container that refuses the backup.
+        val fixture = fixture()
+        val hinted = fixture.publication.copy(
+            acquisitions = fixture.publication.acquisitions.map {
+                it.copy(splitPlanJson = "{\"detectorVersion\":3,\"chapters\":[{\"startUtf16\":0,\"title\":\"a\",\"kind\":\"HEADING\"}],\"titleHint\":\"book\"}")
+            },
+        )
+        val created = PortableContentBackupV2Service.create(
+            state = BackupV2PortableState(legacySnapshot = AppSnapshot(), publications = listOf(hinted)),
+            candidates = listOf(BackupV2AttachmentCandidate(fixture.attachment, fixture.access)),
+            blobStore = fixture.blobStore,
+            operationGate = FixedGate(RightsDecision.ALLOW),
+            createdAtEpochMillis = 10,
+        )
+        val decoded = BackupV2BinaryCodec.decodeInspected(BackupV2BinaryCodec.encode(created.archive))
+        assertEquals(SHINSOU_CONTENT_BACKUP_SEGMENTED_FORMAT_VERSION, decoded.inspection.envelope.manifest.formatVersion)
+    }
+
+    @Test
     fun deniedExportOmitsTheCompleteManifestGraph() {
         val fixture = fixture()
         val created = PortableContentBackupV2Service.create(
@@ -318,6 +361,42 @@ class PortableContentBackupV2Test {
 
         assertEquals(BackupV2OmissionReason.ARCHIVE_LIMIT, created.omittedAttachments.single().reason)
         assertEquals(0, bodyOpenCount)
+    }
+
+    @Test
+    fun aBookWhoseBodyDidNotFitIsNamedWithItsSizeAndOneThatDidIsNot() {
+        // docs/architecture/0011 section 3.9: what a backup leaves out is told by title and size, so a restored title is not a silent dead end.
+        val fixture = fixture("x".repeat(128 * 1024))
+        fun inspectionOf(limit: Long): BackupV2Inspection {
+            val created = PortableContentBackupV2Service.create(
+                state = BackupV2PortableState(legacySnapshot = AppSnapshot(), publications = listOf(fixture.publication)),
+                candidates = listOf(BackupV2AttachmentCandidate(fixture.attachment, fixture.access)),
+                blobStore = fixture.blobStore,
+                operationGate = FixedGate(RightsDecision.ALLOW),
+                createdAtEpochMillis = 10,
+                policy = BackupV2CreatePolicy(maximumArchiveBytes = limit),
+            )
+            return PortableContentBackupV2Service.inspect(created.archive)
+        }
+
+        val tooSmall = inspectionOf(64L * 1024).booksWithoutText()
+        assertEquals(listOf(BackupBookWithoutText("Portable fixture", 128L * 1024)), tooSmall)
+        assertEquals(emptyList(), inspectionOf(1024L * 1024).booksWithoutText())
+    }
+
+    @Test
+    fun aBookLeftOutOnPurposeOrByRightsIsNotReportedAsLost() {
+        val fixture = fixture()
+        val created = PortableContentBackupV2Service.create(
+            state = BackupV2PortableState(legacySnapshot = AppSnapshot(), publications = listOf(fixture.publication)),
+            candidates = listOf(BackupV2AttachmentCandidate(fixture.attachment, fixture.access)),
+            blobStore = fixture.blobStore,
+            operationGate = FixedGate(RightsDecision.ALLOW),
+            createdAtEpochMillis = 10,
+            policy = BackupV2CreatePolicy(includeContentBlobs = false),
+        )
+        assertEquals(BackupV2OmissionReason.NOT_REQUESTED, created.omittedAttachments.single().reason)
+        assertEquals(emptyList(), PortableContentBackupV2Service.inspect(created.archive).booksWithoutText())
     }
 
     private fun fixture(text: String = "hello portable body"): Fixture {

@@ -391,7 +391,7 @@ internal class InMemoryDerivedLocalFullTextIndex(
         return FullTextSearchHit(
             documentId = source.documentId,
             locator = locator,
-            snippet = source.text.substring(snippetStart, boundedSnippetEnd),
+            snippet = searchSnippetOf(source.text, snippetStart, boundedSnippetEnd),
             matchedTerms = queryTokens,
             score = score,
         )
@@ -525,4 +525,17 @@ private const val MAX_RESULT_LIMIT: Int = 100
 private const val QUOTE_CONTEXT_CHARS: Int = 64
 private const val SNIPPET_CONTEXT_CHARS: Int = 96
 private const val MAX_SNIPPET_CHARS: Int = 256
+
+/** What a search result shows in the place of a picture of a rich text (docs/architecture/0010 section 3.5). */
+private const val SEARCH_PICTURE_MARK: String = "〔圖〕"
+
+/**
+ * [text] from [start] to [end] as the snippet of a search result: the object characters that stand for pictures of a rich
+ * text are shown as [SEARCH_PICTURE_MARK], and the snippet is kept within [MAX_SNIPPET_CHARS].
+ */
+internal fun searchSnippetOf(text: String, start: Int, end: Int): String {
+    val raw = text.substring(start, end)
+    val marked = if ('\uFFFC' in raw) raw.replace("\uFFFC", SEARCH_PICTURE_MARK) else raw
+    return if (marked.length <= MAX_SNIPPET_CHARS) marked else marked.take(MAX_SNIPPET_CHARS).dropLastWhile { it.isHighSurrogate() }
+}
 internal const val MAX_FULL_TEXT_DOCUMENT_UTF16_LENGTH: Int = 16 * 1024

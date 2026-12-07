@@ -11,6 +11,7 @@ import dev.shinsou.kmp.plugin.v2.ExtensionBrowseContentGatewayV2
 import dev.shinsou.kmp.plugin.v2.ExtensionContentConsumerV2
 import dev.shinsou.kmp.plugin.events.ExactSourceRefreshInvalidations
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import dev.shinsou.kmp.plugin.contracts.BrowseSnapshot
@@ -59,6 +60,11 @@ internal data class PluginBrowseDependencies(
     val defaultDispatcher: CoroutineDispatcher,
     /** ADR-0014: covers of self-hosted server sources, fetched with that server's own client. */
     val serverSources: dev.shinsou.kmp.plugin.server.ServerSourceRuntimeHost? = null,
+    /**
+     * Runs work that must outlive the browse operation that started it (the publisher documents of
+     * repositories a refresh did not fetch). Null in previews and tests: that work then runs inline.
+     */
+    val backgroundScope: CoroutineScope? = null,
 )
 
 /**
@@ -81,6 +87,12 @@ internal class PluginBrowseState {
     /** Repositories whose new signed publisher the user has not trusted yet (ADR-0002 S8). */
     @Volatile
     var repositoriesNeedingTrust: Set<String> = emptySet()
+
+    /** Repositories whose last refresh was refused because their signing key changed meanwhile. */
+    var repositoriesWithChangedKey: Set<String> = emptySet()
+    /** Why the last refresh of a repository failed, by base URL; cleared when it succeeds. */
+    @Volatile
+    var repositoryErrors: Map<String, String> = emptyMap()
     var sourceProjections: Map<Long, BrowseSourceProjection> = emptyMap()
     private val v2SourceRowIds = linkedMapOf<SourceKey, Long>()
     private val v2SourceKeysByRowId = linkedMapOf<Long, SourceKey>()

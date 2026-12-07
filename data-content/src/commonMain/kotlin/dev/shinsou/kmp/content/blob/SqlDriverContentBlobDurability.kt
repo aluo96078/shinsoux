@@ -162,6 +162,23 @@ internal class SqlDriverContentBlobDurability(
         }
     }
 
+    override fun openRandomRead(blob: DurableContentBlob): DurableContentBlobRandomHandle? {
+        val opaqueName = readOpaqueName(blob)
+        return if (opaqueName != null) {
+            bodyFiles?.openRandomRead(blob.reference, opaqueName)
+        } else {
+            // A body in a SQLite column is at most 64 MiB (the store's limit without a blob directory): held, verified once.
+            readPayload(blob)?.let { payload ->
+                if (payload.size.toLong() != blob.reference.byteSize ||
+                    dev.shinsou.kmp.crypto.Sha256.hex(payload) != blob.reference.plaintextDigest
+                ) {
+                    throw ContentBlobStoreException.CorruptBlob(blob.reference.blobId)
+                }
+                ByteArrayRandomHandle(payload)
+            }
+        }
+    }
+
     override fun verifyPayload(blob: DurableContentBlob): Boolean {
         val opaqueName = readOpaqueName(blob)
         return if (opaqueName != null) {

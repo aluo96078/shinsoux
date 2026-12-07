@@ -1,6 +1,9 @@
 package dev.shinsou.kmp.ui.settings
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.ui.platform.testTag
+import dev.shinsou.kmp.backup.BackupBookWithoutText
+import dev.shinsou.kmp.ui.work.formatWorkBytes
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -555,15 +558,34 @@ public fun ContentBackupV2Screen(
                 item("failure") { PortabilityFailureCard(failure.message) }
             }
 
+            if (state.restoreCancelled) {
+                // Cancelled before its commit: the library is as it was, and the archive can be restored again.
+                item("restore-cancelled") {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().testTag("restore-cancelled"),
+                        shape = RoundedCornerShape(13.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ) {
+                        Text(strings.text(StringKey.WORK_CANCELLED), modifier = Modifier.padding(14.dp))
+                    }
+                }
+            }
+
             state.lastExport?.let { summary ->
                 item("last-export") {
-                    ContentBackupSummaryCard(strings.text(StringKey.ARCHIVE_READY), summary)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ContentBackupSummaryCard(strings.text(StringKey.ARCHIVE_READY), summary)
+                        BooksWithoutTextNotice(summary.booksWithoutText, BooksWithoutTextMoment.CREATED)
+                    }
                 }
             }
 
             state.restoreReview?.let { summary ->
                 item("restore-review") {
-                    ContentBackupSummaryCard(strings.text(StringKey.VERIFIED_RESTORE_PREVIEW), summary)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ContentBackupSummaryCard(strings.text(StringKey.VERIFIED_RESTORE_PREVIEW), summary)
+                        BooksWithoutTextNotice(summary.booksWithoutText, BooksWithoutTextMoment.REVIEW)
+                    }
                 }
                 item("restore-action") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -596,23 +618,27 @@ public fun ContentBackupV2Screen(
 
             state.restoreResult?.let { result ->
                 item("restore-complete") {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(13.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                    ) {
-                        Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Outlined.CheckCircle, null)
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                strings.text(
-                                    StringKey.RESTORED_X_PUBLICATIONS_X_ANNOTATIONS_AND_X,
-                                    result.publicationCount,
-                                    result.annotationCount,
-                                    result.contentBlobCount,
-                                ),
-                            )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(13.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                        ) {
+                            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Outlined.CheckCircle, null)
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    strings.text(
+                                        StringKey.RESTORED_X_PUBLICATIONS_X_ANNOTATIONS_AND_X,
+                                        result.publicationCount,
+                                        result.annotationCount,
+                                        result.contentBlobCount,
+                                    ),
+                                )
+                            }
                         }
+                        // The books the archive had no text for: in the library, and opening nothing until their file is imported again.
+                        BooksWithoutTextNotice(state.restoredWithoutText, BooksWithoutTextMoment.RESTORED)
                     }
                 }
             }
@@ -729,6 +755,58 @@ private fun ImportCompletedCard(replayed: Boolean) {
         }
     }
 }
+
+/**
+ * Says which books have no text in a backup, and how large that text is (docs/architecture/0011 section 3.9): what a person must do about
+ * it (import the original files again after restoring) is in the text, not left to be guessed. [review]: the archive is the one to restore.
+ */
+@Composable
+internal fun BooksWithoutTextNotice(books: List<BackupBookWithoutText>, moment: BooksWithoutTextMoment) {
+    if (books.isEmpty()) return
+    val strings = LocalShinsouStrings.current
+    val total = books.sumOf(BackupBookWithoutText::bytes)
+    Surface(
+        modifier = Modifier.fillMaxWidth().testTag("backup-books-without-text"),
+        shape = RoundedCornerShape(13.dp),
+        color = MaterialTheme.colorScheme.errorContainer,
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (moment == BooksWithoutTextMoment.CREATED) {
+                Text(strings.text(StringKey.BACKUP_OMITTED_TITLE), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onErrorContainer)
+            }
+            Text(
+                when (moment) {
+                    BooksWithoutTextMoment.CREATED -> strings.text(StringKey.BACKUP_OMITTED_BODY, books.size, formatWorkBytes(total))
+                    BooksWithoutTextMoment.REVIEW -> strings.text(StringKey.BACKUP_REVIEW_WITHOUT_TEXT, books.size, formatWorkBytes(total))
+                    BooksWithoutTextMoment.RESTORED -> strings.text(StringKey.BACKUP_RESTORED_WITHOUT_TEXT, books.size)
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            books.take(MAX_BOOKS_LISTED).forEach { book ->
+                Text(
+                    "· ${book.title} (${formatWorkBytes(book.bytes)})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (books.size > MAX_BOOKS_LISTED) {
+                Text(
+                    strings.text(StringKey.BACKUP_OMITTED_MORE, books.size - MAX_BOOKS_LISTED),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+        }
+    }
+}
+
+/** When the notice is shown: the backup was just made, it is about to be restored, or it was. */
+internal enum class BooksWithoutTextMoment { CREATED, REVIEW, RESTORED }
+
+private const val MAX_BOOKS_LISTED: Int = 8
 
 @Composable
 private fun ContentBackupSummaryCard(title: String, summary: PortableContentBackupV2Summary) {

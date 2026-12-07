@@ -24,12 +24,14 @@ import dev.shinsou.kmp.domain.model.SourceKey
 import dev.shinsou.kmp.domain.model.extensionUnitKey
 import dev.shinsou.kmp.domain.model.UnitKey
 import dev.shinsou.kmp.crypto.Sha256
+import dev.shinsou.kmp.domain.model.PublicationKey
 import dev.shinsou.kmp.domain.model.extensionPublicationKey
 import dev.shinsou.kmp.rights.ContentOperation
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -1341,6 +1343,23 @@ class ExtensionContentConsumerV2Test {
             epubArchiveExtractor = epubArchiveExtractor,
             imagePolicy = imagePolicy,
         )
+    }
+
+    @Test
+    fun libraryBindingIsReadFromTheOutlineAloneNotFromTheUnitsOfThePublication() = runTest {
+        withReopenableFoundation { driver, foundation ->
+            val source = FixtureSource(payloads = { remoteUnitId -> listOf(inlinePayload("primary", remoteUnitId, "body")) })
+            val consumer = consumer(foundation, source)
+            val materialized = consumer.materialize(consumer.publicationPage(SOURCE_KEY, PUBLICATION_ID).units.single(), "primary")
+            val key = materialized.publicationKey
+            val expected = assertNotNull(consumer.extensionLibraryBinding(key))
+            // A local book of hundreds of chapters is read on every title open and every cover: the lookup must not decode its units.
+            driver.execute(null, "UPDATE content_units SET unit_json = 'not json'", 0)
+            assertFails { foundation.publications.find(key) }
+
+            assertEquals(expected, consumer.extensionLibraryBinding(key))
+            assertEquals(null, consumer.extensionLibraryBinding(PublicationKey("00000000-0000-4000-8000-000000000001")))
+        }
     }
 
     private inline fun withFoundation(block: (ContentFoundationRuntime) -> Unit) {

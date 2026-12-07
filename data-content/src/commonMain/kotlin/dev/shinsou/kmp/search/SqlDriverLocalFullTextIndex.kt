@@ -1029,7 +1029,7 @@ public class DerivedLocalFullTextIndex(
                 absoluteOffset = absoluteOffset,
                 quote = text.searchQuoteAt(first.startUtf16, first.endUtf16),
             ),
-            snippet = text.substring(snippetStart, boundedSnippetEnd),
+            snippet = searchSnippetOf(text, snippetStart, boundedSnippetEnd),
             matchedTerms = queryTokens,
             score = matchedTokens.size,
         )

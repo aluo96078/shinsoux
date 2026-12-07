@@ -10,19 +10,12 @@
     <ID>ComplexCondition:ContentTransactions.kt:durable.key != candidate.key || durable.title != candidate.title || durable.workLinks != candidate.workLinks || durable.description != candidate.description || durable.authors != candidate.authors</ID>
     <ID>ComplexCondition:EpubAcquisitionService.kt:EpubAcquisitionService$label.length &gt; MAX_METADATA_VALUE_LENGTH || label.any(Char::isISOControl) || declaredHref.length &gt; MAX_RESOLVED_HREF_LENGTH || declaredHref.any(Char::isISOControl)</ID>
     <ID>ComplexCondition:EpubAcquisitionService.kt:value.isBlank() || value.length &gt; MAX_TOKEN_LENGTH || value.any(Char::isWhitespace) || value.any(Char::isISOControl)</ID>
-    <ID>ComplexCondition:EpubArchive.kt:compressedSize == ZIP64_U32_SENTINEL || expandedSize == ZIP64_U32_SENTINEL || localOffset == ZIP64_U32_SENTINEL || startingDisk == ZIP64_U16_SENTINEL</ID>
-    <ID>ComplexCondition:EpubArchive.kt:offset &lt; 0 || byteCount &lt; 0 || offset &gt; byteSize || byteCount.toLong() &gt; byteSize - offset</ID>
-    <ID>ComplexCondition:EpubArchive.kt:offset &lt; 0 || size &lt; 0 || offset &gt; archive.size || size &gt; archive.size - offset</ID>
-    <ID>ComplexCondition:EpubArchive.kt:start &lt; 0 || size &lt; 0 || start &gt; bound || size &gt; bound - start</ID>
     <ID>ComplexCondition:InMemoryContentBlobStore.kt:InMemoryContentBlobStore$existing.reference != reference || (candidateBytes != null &amp;&amp; !payloadBytesLocked(existing).contentEquals(candidateBytes)) || (durablePending != null &amp;&amp; !isIntact(existing))</ID>
     <ID>ComplexCondition:InMemoryContentBlobStore.kt:InMemoryContentBlobStore$stored.reference != receipt.reference || stored.incarnation != receipt.incarnation || stored.lifecycleState != BlobLifecycleState.AVAILABLE || !isIntact(stored)</ID>
     <ID>ComplexCondition:LocalFullTextIndex.kt:end &lt; block.endUtf16 &amp;&amp; end &gt; start &amp;&amp; canonicalText[end - 1].isHighSurrogate() &amp;&amp; canonicalText[end].isLowSurrogate()</ID>
     <ID>ComplexCondition:SqlDriverContentTransactionStore.kt:SqlDriverContentTransactionStore$previous.receiptDescriptors.isNotEmpty() &amp;&amp; (rememberedReceipts == null || rememberedReceipts.size != batch.receipts.size || rememberedReceipts.zip(batch.receipts).any { (expected, actual) -&gt; expected !== actual })</ID>
     <ID>CyclomaticComplexMethod:BoundedXml.kt:BoundedXmlParser.NamespaceScope.Companion$fun child: NamespaceScope</ID>
     <ID>CyclomaticComplexMethod:BoundedXml.kt:BoundedXmlParser.Parser$private fun consumeDoctype</ID>
-    <ID>CyclomaticComplexMethod:BoundedXml.kt:BoundedXmlParser.Parser$private fun parseTagBody: Pair&lt;String, Map&lt;String, String&gt;&gt;</ID>
-    <ID>CyclomaticComplexMethod:BoundedXml.kt:BoundedXmlParser.Parser$private fun validateDoctypeBody: String</ID>
-    <ID>CyclomaticComplexMethod:BoundedXml.kt:private fun decodeXmlEntities: String</ID>
     <ID>CyclomaticComplexMethod:ContentAnnotations.kt:ContentAnnotation$public fun validate</ID>
     <ID>CyclomaticComplexMethod:ContentAnnotations.kt:RightsEnforcedAnnotationService$public suspend fun purgeUnauthorizedDerivedDataInBackground: AnnotationDerivedDataCleanupResult</ID>
     <ID>CyclomaticComplexMethod:ContentCommitValidator.kt:ContentCommitValidator$fun validateSqlRows</ID>
@@ -32,7 +25,6 @@
     <ID>CyclomaticComplexMethod:EpubAcquisitionService.kt:EpubAcquisitionService$private fun requirePersistedGraphStringBudget</ID>
     <ID>CyclomaticComplexMethod:EpubAcquisitionService.kt:private fun inferMediaType: String</ID>
     <ID>CyclomaticComplexMethod:EpubArchive.kt:internal fun validateArchiveEntries: List&lt;EpubArchiveEntry&gt;</ID>
-    <ID>CyclomaticComplexMethod:EpubArchive.kt:private fun parseCentralDirectory: List&lt;ZipCentralRecord&gt;</ID>
     <ID>CyclomaticComplexMethod:FoundationFullTextIndexReconciler.kt:FoundationFullTextIndexReconciler$public suspend fun reconcile: FullTextIndexReconcileResult</ID>
     <ID>CyclomaticComplexMethod:InMemoryContentBlobStore.kt:InMemoryContentBlobStore$internal fun hydrateAttachmentsLocked</ID>
     <ID>CyclomaticComplexMethod:InMemoryContentBlobStore.kt:InMemoryContentBlobStore$internal fun validateAtomicAttachmentsLocked</ID>
@@ -46,7 +38,6 @@
     <ID>CyclomaticComplexMethod:SqlDriverLocalFullTextIndex.kt:DerivedLocalFullTextIndex$private fun loadRightsCleanupPageLocked: List&lt;SearchAccessRow&gt;</ID>
     <ID>CyclomaticComplexMethod:SqlDriverLocalFullTextIndex.kt:DerivedLocalFullTextIndex$public suspend fun purgeUnauthorizedInBackground: DerivedSearchCleanupResult</ID>
     <ID>CyclomaticComplexMethod:TextAcquisitionService.kt:StrictTextDecoder$public fun decode: DecodedText</ID>
-    <ID>CyclomaticComplexMethod:TextAcquisitionService.kt:private fun ByteArray.decodeUtf8Strict: String</ID>
     <ID>LargeClass:EpubAcquisitionService.kt:EpubAcquisitionService</ID>
     <ID>LargeClass:InMemoryContentBlobStore.kt:InMemoryContentBlobStore : ContentBlobStore</ID>
     <ID>LargeClass:InMemorySharedContentTransactionStore.kt:InMemorySharedContentTransactionStore&lt;D : Any&gt; : SharedContentTransactionStore</ID>
@@ -97,7 +88,6 @@
     <ID>ThrowsCount:AppPrivateContentBlobFiles.kt:AppPrivateContentBlobFiles.FileStage$fun publish: String</ID>
     <ID>ThrowsCount:AppPrivateContentBlobFiles.kt:AppPrivateContentBlobFiles.FileStage$override fun seal: DurableContentBlobPendingHandle</ID>
     <ID>ThrowsCount:ContentAnnotations.kt:InMemoryContentAnnotationStore$private fun putInternal</ID>
-    <ID>ThrowsCount:ContentBlobStore.kt:ContentBlobStore$public fun read: ByteArray?</ID>
     <ID>ThrowsCount:ContentCommitValidator.kt:ContentCommitValidator$fun validateBlobSyncJobs</ID>
     <ID>ThrowsCount:ContentCommitValidator.kt:ContentCommitValidator$fun validateSqlRows</ID>
     <ID>ThrowsCount:ContentCommitValidator.kt:ContentCommitValidator$fun validateUniqueBatchEntries</ID>
@@ -107,12 +97,6 @@
     <ID>ThrowsCount:EpubAcquisitionService.kt:EpubAcquisitionService$private fun validatePreparedBodyGraph</ID>
     <ID>ThrowsCount:EpubAcquisitionService.kt:EpubAcquisitionService$public fun prepare: PreparedEpubAcquisition</ID>
     <ID>ThrowsCount:EpubArchive.kt:internal fun validateArchiveEntries: List&lt;EpubArchiveEntry&gt;</ID>
-    <ID>ThrowsCount:EpubArchive.kt:private fun EpubArchiveSource.readExact: ByteArray</ID>
-    <ID>ThrowsCount:EpubArchive.kt:private fun parseCentralDirectory: List&lt;ZipCentralRecord&gt;</ID>
-    <ID>ThrowsCount:EpubArchive.kt:private fun readCompressedBody: ByteArray</ID>
-    <ID>ThrowsCount:EpubArchive.kt:private fun readVerifiedEntry: ByteArray</ID>
-    <ID>ThrowsCount:EpubArchive.kt:private fun validateDeclaredZipLimits</ID>
-    <ID>ThrowsCount:EpubArchiveInflater.jvm.kt:internal actual fun platformInflateRawDeflate: ByteArray</ID>
     <ID>ThrowsCount:FoundationFullTextIndexReconciler.kt:private suspend fun ContentBlobStore.readCancellable: ByteArray</ID>
     <ID>ThrowsCount:InMemoryContentBlobStore.kt:InMemoryContentBlobStore$internal fun hydrateAttachmentsLocked</ID>
     <ID>ThrowsCount:InMemoryContentBlobStore.kt:InMemoryContentBlobStore$internal fun validateAtomicAttachmentsLocked</ID>
@@ -127,11 +111,11 @@
     <ID>ThrowsCount:SqlDriverContentBlobDurability.kt:SqlDriverContentBlobDurability$private fun verifyInlineMigrationSlice: ContentBlobStorageMaintenanceResult</ID>
     <ID>ThrowsCount:SqlDriverContentBlobDurability.kt:SqliteInlineContentBlobReadHandle$override fun readChunk: ByteArray?</ID>
     <ID>ThrowsCount:SqlDriverContentTransactionStore.kt:SqlDriverContentTransactionStore$private fun stageAttachments: StagedAttachments</ID>
+    <ID>TooGenericExceptionCaught:EpubArchive.kt:error: Throwable</ID>
     <ID>TooGenericExceptionCaught:AppPrivateContentBlobFiles.kt:AppPrivateContentBlobFiles$failure: Throwable</ID>
     <ID>TooGenericExceptionCaught:ContentBlobStore.kt:ContentBlobStore$error: Throwable</ID>
     <ID>TooGenericExceptionCaught:ContentFoundationRuntime.kt:ContentFoundationRuntime$failure: Throwable</ID>
     <ID>TooGenericExceptionCaught:EpubAcquisitionService.kt:EpubAcquisitionService$error: Throwable</ID>
-    <ID>TooGenericExceptionCaught:EpubArchive.kt:error: Throwable</ID>
     <ID>TooGenericExceptionCaught:FoundationFullTextIndexReconciler.kt:failure: Throwable</ID>
     <ID>TooGenericExceptionCaught:ImageSequenceAcquisitionService.kt:ImageSequenceAcquisitionService$failure: Throwable</ID>
     <ID>TooGenericExceptionCaught:InMemoryContentBlobStore.kt:InMemoryContentBlobStore$failure: Throwable</ID>

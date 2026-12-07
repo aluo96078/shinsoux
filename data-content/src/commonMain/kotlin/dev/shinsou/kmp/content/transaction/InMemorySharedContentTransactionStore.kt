@@ -5,6 +5,9 @@ import dev.shinsou.kmp.concurrent.withLock
 import dev.shinsou.kmp.crypto.Sha256
 import dev.shinsou.kmp.domain.model.Publication
 import dev.shinsou.kmp.domain.model.PublicationKey
+import dev.shinsou.kmp.domain.model.UnitKey
+import dev.shinsou.kmp.content.PublicationUnitRead
+import dev.shinsou.kmp.content.readFrom
 import dev.shinsou.kmp.rights.RightsGrant
 import dev.shinsou.kmp.domain.model.RightsGrantRef
 import dev.shinsou.kmp.rights.ContentOperation
@@ -67,6 +70,17 @@ internal class InMemorySharedContentTransactionStore<D : Any>(
                 blobRemovalIntents = blobRemovalIntents.toMap(),
             )
         }
+
+    /** [dev.shinsou.kmp.content.PublicationStore.findUnit] over the in-memory graph: one unit and the body-free outline. */
+    fun findPublicationUnit(unitKey: UnitKey): PublicationUnitRead? = withTransactionLock {
+        unitKey.validate()
+        publications[unitKey.publicationKey]?.withoutManifestRevisions()?.let { outline ->
+            unitKey.readFrom(outline)?.let { read ->
+                val unit = publications.getValue(unitKey.publicationKey).units.first { it.key == unitKey }
+                PublicationUnitRead(outline, read.acquisition, unit)
+            }
+        }
+    }
 
     override fun lookupMigrationLedger(
         namespace: String,

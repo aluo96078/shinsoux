@@ -44,8 +44,8 @@ Only the latest released version receives security fixes.
 
 - 第三方內容來源網站本身的問題 / Issues in third-party content websites
 - 已明確由使用者開啟的「開發者模式」所允許的行為 / Behavior explicitly allowed by Developer mode
-- 自架同步伺服器的漏洞請回報至 [shinsou_sync_service](https://github.com/aluo96078/shinsou_sync_service/blob/main/SECURITY.md)；官方外掛儲存庫請回報至 [shinsou_plugin](https://github.com/aluo96078/shinsou_plugin/blob/master/SECURITY.md)（同一個信箱即可）
-  / Report sync server and official plugin repository issues under their own repositories (same email address)
+- 自架同步伺服器的漏洞請回報至 [shinsou_sync_service](https://github.com/aluo96078/shinsou_sync_service/blob/main/SECURITY.md)（同一個信箱即可）；第三方外掛儲存庫的問題請回報給該儲存庫的發佈者
+  / Report sync server issues under its own repository (same email address); report plugin repository issues to that repository's publisher
 
 ## 帳號安全提醒｜Account Safety
 

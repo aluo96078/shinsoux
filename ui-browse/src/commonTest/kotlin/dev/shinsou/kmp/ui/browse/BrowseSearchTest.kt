@@ -3,6 +3,7 @@ package dev.shinsou.kmp.ui.browse
 import dev.shinsou.kmp.plugin.contracts.BrowseRepository
 import dev.shinsou.kmp.plugin.contracts.BrowseExtension
 import dev.shinsou.kmp.plugin.contracts.MigrationCandidate
+import dev.shinsou.kmp.plugin.contracts.SuggestedMigrationTarget
 import dev.shinsou.kmp.plugin.model.PluginContentType
 import dev.shinsou.kmp.plugin.contracts.BrowseManga
 import dev.shinsou.kmp.plugin.contracts.EmptyBrowseCallbacks
@@ -254,6 +255,53 @@ class BrowseSearchTest {
         assertEquals(listOf(2L), eligibleMigrationSources(sources, manga).map(BrowseSource::id))
         // R5-1: how the installed source names the title's current source and kind is
         // MigrationCandidateResolutionTest's (:feature-plugin, resolvedAgainst is internal there).
+    }
+
+    @Test
+    fun theSuggestedTargetPreselectsUntilTheUserPicksAndFollowsItsWithdrawal() {
+        val targetKey = dev.shinsou.kmp.domain.model.SourceKey(2, "all.pkg~0123456789abcdef", "1").canonicalId
+        val target = SuggestedMigrationTarget(targetKey, "0123456789abcdef")
+        val eligible = setOf(targetKey, "other")
+        assertEquals(targetKey, effectiveTargetKey(null, target, eligible))
+        // Suggestion withdrawn, or no longer an offered target: the auto preselection goes away.
+        assertEquals(null, effectiveTargetKey(null, null, eligible))
+        assertEquals(null, effectiveTargetKey(null, target, setOf("other")))
+        // The user's own pick survives any change of the suggestion, "all sources" included.
+        assertEquals("other", effectiveTargetKey(ManualTargetChoice("other"), target, eligible))
+        assertEquals("other", effectiveTargetKey(ManualTargetChoice("other"), null, eligible))
+        assertEquals(null, effectiveTargetKey(ManualTargetChoice(null), target, eligible))
+    }
+
+    @Test
+    fun aPickedSourceThatIsNoLongerOfferedIsReportedInsteadOfWideningTheSearch() {
+        val eligible = setOf("a", "b")
+        assertEquals(false, manualTargetUnavailable(null, eligible))
+        assertEquals(false, manualTargetUnavailable(ManualTargetChoice(null), eligible))
+        assertEquals(false, manualTargetUnavailable(ManualTargetChoice("a"), eligible))
+        assertEquals(true, manualTargetUnavailable(ManualTargetChoice("gone"), eligible))
+        assertEquals(true, manualTargetUnavailable(ManualTargetChoice("a"), emptySet()))
+    }
+
+    @Test
+    fun onlySuggestionsThatAreOfferedTargetsAreCounted() {
+        val targetKey = dev.shinsou.kmp.domain.model.SourceKey(2, "all.pkg~0123456789abcdef", "1")
+        val sources = listOf(
+            BrowseSource(id = 1, name = "T", language = "all", sourceKey = targetKey),
+            BrowseSource(id = 77, name = "Legacy T", language = "all"),
+        )
+        val offered = MigrationCandidate(
+            mangaId = 1, title = "a", currentSourceName = "x",
+            sourceKey = dev.shinsou.kmp.domain.model.SourceKey(2, "all.pkg", "1"),
+            suggestedTarget = SuggestedMigrationTarget(targetKey.canonicalId, "0123456789abcdef"),
+        )
+        val legacy = MigrationCandidate(
+            mangaId = 2, title = "b", currentSourceName = "123", sourceId = 123,
+            suggestedTarget = SuggestedMigrationTarget("legacy:77", "0123456789abcdef"),
+        )
+        val disabledTarget = sources.map { it.copy(enabled = false) }
+        assertEquals(2, rebindableTitleCount(listOf(offered, legacy), sources))
+        assertEquals(0, rebindableTitleCount(listOf(offered, legacy), disabledTarget))
+        assertEquals(0, rebindableTitleCount(listOf(offered.copy(suggestedTarget = null)), sources))
     }
 
     @Test

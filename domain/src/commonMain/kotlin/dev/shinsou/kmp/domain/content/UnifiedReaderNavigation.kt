@@ -47,6 +47,8 @@ public object UnifiedReaderNavigationFactory {
             requireNotNull(canonicalText) { "Plain-text navigation requires canonical text" },
         )
         is ContentRepresentation.EpubSpine -> EpubSpineNavigation(scope, representation)
+        // A stub is read first ([ExternalEpubSpineMetadata.resolve]): what it stands for is what is navigated.
+        is ExternalEpubSpine -> throw IllegalArgumentException("An external EPUB spine has to be resolved before it is read")
     }
 }
 

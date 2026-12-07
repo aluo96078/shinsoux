@@ -25,8 +25,13 @@ public object DataContentTestAccess {
     public const val MAX_FULL_TEXT_DOCUMENT_UTF16_LENGTH: Int = MAX_DOCUMENT_LENGTH
 
     /** Makes the next content transactions fail at [point]; null clears it. */
-    public fun injectTransactionFailure(runtime: ContentFoundationRuntime, point: ContentTransactionFailurePoint?) {
-        runtime.injectTransactionFailureForTesting(point)
+    public fun injectTransactionFailure(
+        runtime: ContentFoundationRuntime,
+        point: ContentTransactionFailurePoint?,
+        /** The failure is an [OutOfMemoryError], as one a commit that runs out of memory throws. */
+        outOfMemory: Boolean = false,
+    ) {
+        runtime.injectTransactionFailureForTesting(point, outOfMemory)
     }
 
     /** How many blob stages [store] has begun. */
@@ -44,6 +49,10 @@ public object DataContentTestAccess {
         private val store: InMemorySharedContentTransactionStore<D>,
     ) : SharedContentTransactionStore<D> by store {
         public val blobStore: InMemoryContentBlobStore get() = store.blobStore
+
+        /** The in-memory counterpart of [PublicationStore.findUnit]. */
+        public fun findPublicationUnit(unitKey: dev.shinsou.kmp.domain.model.UnitKey): PublicationUnitRead? =
+            store.findPublicationUnit(unitKey)
         public val state: InMemoryContentTransactionState<D> get() = store.state
         public var failureInjection: ContentTransactionFailurePoint?
             get() = store.failureInjection

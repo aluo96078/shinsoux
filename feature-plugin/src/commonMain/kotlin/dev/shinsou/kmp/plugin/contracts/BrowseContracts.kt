@@ -8,8 +8,10 @@ import dev.shinsou.kmp.contract.SourceLoginResult
 import dev.shinsou.kmp.contract.SourcePreference
 import dev.shinsou.kmp.contract.SourceSecretsResult
 import dev.shinsou.kmp.contract.TypedReaderContentSession
+import dev.shinsou.kmp.domain.model.LOCAL_SOURCE_ID
 import dev.shinsou.kmp.domain.model.PublicationKey
 import dev.shinsou.kmp.domain.model.SourceKey
+import dev.shinsou.kmp.plugin.model.PluginInstallKeys
 import dev.shinsou.kmp.plugin.v2.BrowseOptionsV2
 import dev.shinsou.kmp.plugin.events.PluginEventGrantReview
 import dev.shinsou.kmp.plugin.events.PluginHostPermission
@@ -587,6 +589,10 @@ public data class BrowseRepository(
     val signingFingerprint: String? = null,
     /** It now publishes signed documents; confirm its publisher to refresh it again. */
     val needsPublisherTrust: Boolean = false,
+    /** Why its index could not be refreshed last time; null when it refreshed or was not tried. */
+    val refreshError: String? = null,
+    /** Its last refresh was refused because its signing key changed meanwhile (a rotation); refresh it again. */
+    val signingKeyChangedDuringRefresh: Boolean = false,
 )
 
 /** A repository another device added to the account; adding it here goes through the usual trust flow. */
@@ -753,10 +759,51 @@ public data class MigrationCandidate(
     val remotePublicationId: String? = null,
     /** Manga or novel, from the current source; [PluginContentType.BOTH] when it is unknown. */
     val contentType: PluginContentType = PluginContentType.BOTH,
+    /**
+     * A newly installed publisher-scoped source with the same package and source id as this
+     * title's orphaned source (not necessarily the same publisher); the migration screen
+     * preselects it. Never acted on automatically: the user still searches, picks and confirms
+     * each title.
+     */
+    val suggestedTarget: SuggestedMigrationTarget? = null,
 )
 
-/** Fills the current source's name and content type from the installed source list. */
-internal fun MigrationCandidate.resolvedAgainst(sources: List<BrowseSource>): MigrationCandidate {
+/** The source a migration card preselects for an orphaned title; see [MigrationCandidate.suggestedTarget]. */
+public data class SuggestedMigrationTarget(
+    /** The [BrowseSource.identityKey] of the source to preselect. */
+    val sourceIdentityKey: String,
+    /**
+     * The publisher part of the target's install key: a digest of the publisher id, display only.
+     * It is not the publisher key fingerprint the trust screen shows.
+     */
+    val publisherIdSuffix: String,
+)
+
+/** One source of a package installed on this device, authorized or not (see [rebindTargetAmong]). */
+internal data class InstalledSourceIdentity(
+    /** The package's install key. */
+    val installKey: String,
+    /** The numeric id the source runs under here (projected for a publisher-scoped key). */
+    val localId: Long,
+    /** The exact v2 source id the package published (the number itself for a numeric source). */
+    val publishedSourceId: String,
+    /**
+     * The numeric id a legacy (Long-keyed) library row of this source records: its declared
+     * `legacyLongId` (a string-id source's compatibility number), else the numeric published id.
+     */
+    val legacyNumericId: Long? = publishedSourceId.toLongOrNull(),
+)
+
+/**
+ * Fills the current source's name and content type from the installed source list.
+ * [installedSources] are the sources of every package present on this device, whether or not it is
+ * authorized yet: they decide whether the title's own source is really gone, and whether exactly one
+ * package stands in for it (see [rebindTargetAmong]).
+ */
+internal fun MigrationCandidate.resolvedAgainst(
+    sources: List<BrowseSource>,
+    installedSources: List<InstalledSourceIdentity>,
+): MigrationCandidate {
     val current = if (sourceKey != null) {
         sources.firstOrNull { it.sourceKey == sourceKey }
     } else {
@@ -765,8 +812,94 @@ internal fun MigrationCandidate.resolvedAgainst(sources: List<BrowseSource>): Mi
     return copy(
         currentSourceName = current?.name ?: currentSourceName,
         contentType = current?.contentType ?: contentType,
+        suggestedTarget = if (current == null) {
+            rebindTargetAmong(sources, installedSources)?.let { target ->
+                SuggestedMigrationTarget(
+                    sourceIdentityKey = target.source.identityKey,
+                    publisherIdSuffix = target.installKey.substringAfter(PluginInstallKeys.SEPARATOR, ""),
+                )
+            }
+        } else {
+            null
+        },
     )
 }
+
+internal data class RebindTarget(val source: BrowseSource, val installKey: String)
+
+/**
+ * The listed source standing in for this title's orphaned bare-key source. The title's own source
+ * must be gone from every installed package (authorized or not): an extension-backed title's bare
+ * install key, or a legacy title's numeric source id. Among the installed packages exactly one
+ * publisher-scoped, non-developer source must match it: an extension-backed title by published
+ * package id and exact source id; a legacy row, which records only a number, by the source's
+ * legacy numeric id (its `legacyLongId`, else its numeric source id), never by package.
+ * Ambiguity is decided on the installed packages, so an unauthorized twin still prevents a guess.
+ * That one source must then be listed, on the title's identity path. The match is by ids only; it
+ * says nothing about the publisher.
+ */
+internal fun MigrationCandidate.rebindTargetAmong(
+    sources: List<BrowseSource>,
+    installedSources: List<InstalledSourceIdentity>,
+): RebindTarget? {
+    val orphaned = orphanedIdentity(installedSources) ?: return null
+    val match = soleStandIn(orphaned, installedSources)
+    val source = match?.let { listedSourceOf(it, sources) }
+    return source?.let { RebindTarget(it, match.installKey) }
+}
+
+/**
+ * The ids of the title's own source, on its identity path: an extension-backed title knows the
+ * published package and exact source id, a legacy row only the numeric id.
+ */
+private sealed interface OrphanedIdentity {
+    fun matches(installed: InstalledSourceIdentity): Boolean
+
+    class Exact(val publishedPackageId: String, val publishedSourceId: String) : OrphanedIdentity {
+        override fun matches(installed: InstalledSourceIdentity): Boolean =
+            installed.publishedSourceId == publishedSourceId &&
+                PluginInstallKeys.publishedPackageId(installed.installKey) == publishedPackageId
+    }
+
+    class Legacy(val numericId: Long) : OrphanedIdentity {
+        override fun matches(installed: InstalledSourceIdentity): Boolean = installed.legacyNumericId == numericId
+    }
+}
+
+private fun MigrationCandidate.orphanedIdentity(installedSources: List<InstalledSourceIdentity>): OrphanedIdentity? {
+    val key = sourceKey
+    return if (key != null) {
+        OrphanedIdentity.Exact(key.packageId, key.sourceId).takeUnless {
+            PluginInstallKeys.isPublisherScoped(key.packageId) || installedSources.any { installed -> installed.installKey == key.packageId }
+        }
+    } else {
+        // [LOCAL_SOURCE_ID] is an imported file, -1 the unset default: neither has a source to rebind.
+        OrphanedIdentity.Legacy(sourceId).takeUnless {
+            sourceId == LOCAL_SOURCE_ID || sourceId == -1L || installedSources.any { installed -> installed.localId == sourceId }
+        }
+    }
+}
+
+private fun soleStandIn(orphaned: OrphanedIdentity, installedSources: List<InstalledSourceIdentity>): InstalledSourceIdentity? =
+    installedSources
+        .filter { installed ->
+            PluginInstallKeys.isPublisherScoped(installed.installKey) &&
+                !PluginInstallKeys.isDeveloperKey(installed.installKey) &&
+                orphaned.matches(installed)
+        }
+        .distinctBy { it.installKey to it.publishedSourceId }
+        .singleOrNull()
+
+/** The listed source of [match] on the title's identity path: a v2 source for a v2 title, else a legacy one. */
+private fun MigrationCandidate.listedSourceOf(match: InstalledSourceIdentity, sources: List<BrowseSource>): BrowseSource? =
+    sources.firstOrNull { source ->
+        val listedKey = source.sourceKey
+        if (sourceKey != null) {
+            listedKey != null && listedKey.packageId == match.installKey && listedKey.sourceId == match.publishedSourceId
+        } else {
+            listedKey == null && source.id == match.localId
+        }
+    }
 
 /** ADR-0002 S5: a repository presenting a publisher key the user has not trusted yet. */
 public data class RepositoryTrustPrompt(
@@ -826,9 +959,8 @@ public data class PackagePublisher(
     val id: String,
     val displayFingerprint: String,
     val state: PublisherTrustState,
-    /** Trusted by a matched fingerprint or built into the app, rather than on first use. */
+    /** Trusted by a matched fingerprint, rather than on first use. */
     val fingerprintVerified: Boolean,
-    val official: Boolean,
     val blocked: Boolean,
 )
 

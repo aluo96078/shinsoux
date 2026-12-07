@@ -121,6 +121,8 @@ internal class HostReaderChapterSource(
             initialVisualPageIndex = localVisualPageIndex,
             initialVisualPageCount = localHistory?.lastPageCount,
             remoteAssetScope = typed.remoteAssetScope,
+            richLayout = typed.richLayout,
+            tocTitleHint = typed.tocTitleHint,
         )
     }
 

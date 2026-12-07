@@ -52,6 +52,7 @@ import coil3.compose.LocalPlatformContext
 import coil3.request.ImageRequest
 import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.domain.content.ContentRepresentation
+import dev.shinsou.kmp.domain.content.RichWritingMode
 import dev.shinsou.kmp.domain.content.TextBlock
 import dev.shinsou.kmp.rights.ContentAccessRequest
 import dev.shinsou.kmp.domain.model.ReaderSettings
@@ -111,6 +112,9 @@ private fun PlainTextUnifiedContentReader(
     onReaderTap: (ReaderTapAction) -> Unit,
     modifier: Modifier,
     requestedDocumentEnd: Boolean = false,
+    tocJumpSerial: Long = 0L,
+    tocJumpPosition: Int? = null,
+    onUnitLink: (unitId: String, offset: Int) -> Unit = { _, _ -> },
 ) {
     val strings = LocalShinsouStrings.current
     val canonicalText = requireNotNull(session.canonicalText)
@@ -150,6 +154,13 @@ private fun PlainTextUnifiedContentReader(
     // Switching between the original and a translation re-paginates: carry the reader's position
     // across instead of going back to where the chapter was opened.
     val latestLocator = remember(session) { arrayOf<ReadingLocator>(session.content.initialLocator) }
+    val navigation = session.content.navigation as PlainTextNavigation
+    // A pick in the table of contents goes to the reader as a request for a text position, as the
+    // slider's seek is one for a page: the surface is kept, and so is what it has measured.
+    // A link of the text to a place in the chapter is a jump as a pick in the table of contents is: the latest of the two asks.
+    val jumps = remember(session) { NovelJumps(tocJumpSerial) }
+    val tocJumpOffset = tocJumpPosition?.let { safeBoundaryAtOrBefore(canonicalText, it.coerceIn(0, canonicalText.length)) }
+    jumps.observeToc(tocJumpSerial, tocJumpOffset)
     val anchorLocator = remember(session, display?.text) { latestLocator[0] }
     val reopened = anchorLocator === session.content.initialLocator && display == null
     var translationSheetVisible by remember { mutableStateOf(false) }
@@ -163,10 +174,11 @@ private fun PlainTextUnifiedContentReader(
         onTranslationActiveChanged = onTranslationActiveChanged,
     )
 
+    val richContent = remember(session, features) { richNovelContentOf(session, features) }
     Box(modifier.fillMaxSize()) {
         NovelReaderSurface(
             canonicalText = canonicalText,
-            navigation = session.content.navigation as PlainTextNavigation,
+            navigation = navigation,
             initialLocator = anchorLocator,
             settings = settings,
             // Saved visual pages belong to the original text as it was first laid out.
@@ -175,6 +187,11 @@ private fun PlainTextUnifiedContentReader(
             requestedPageIndex = requestedPageIndex,
             pageRequestSerial = pageRequestSerial,
             requestedDocumentEnd = requestedDocumentEnd,
+            requestedOffsetUtf16 = jumps.offset,
+            offsetRequestSerial = jumps.serial(tocJumpSerial),
+            onRichLink = { unitId, offset ->
+                if (unitId == null) jumps.jumpToLink(safeBoundaryAtOrBefore(canonicalText, offset.coerceIn(0, canonicalText.length))) else onUnitLink(unitId, offset)
+            },
             // Only the position the session opened with was saved; one carried across a
             // translation switch is the reader's own.
             initialLocatorSaved = reopened && session.content.initialLocatorSaved,
@@ -188,6 +205,8 @@ private fun PlainTextUnifiedContentReader(
             onNavigationBoundary = onNavigationBoundary,
             onTapAction = onReaderTap,
             remoteAssetScope = session.remoteAssetScope,
+            rich = richContent,
+            bookVertical = (session.content.representation as? ContentRepresentation.PlainText)?.rich?.writingMode == RichWritingMode.VERTICAL_RL,
             display = display,
             modifier = Modifier.fillMaxSize(),
         )
@@ -198,6 +217,55 @@ private fun PlainTextUnifiedContentReader(
                 sheetVisible = translationSheetVisible,
                 onSheetVisible = { translationSheetVisible = it },
             )
+        }
+    }
+}
+
+/**
+ * The jumps to a text position that the text reader is asked for: by the table of contents (whose count the shell keeps) and by a
+ * link of the text (counted here). The reader acts on a jump whenever the count it is given differs from what it was made with, so
+ * the two counts are one number, and the position is that of the jump asked for last.
+ */
+internal class NovelJumps(private var tocSerial: Long) {
+    var offset: Int? = null
+        private set
+    private var links by mutableStateOf(0L)
+
+    fun observeToc(serial: Long, tocOffset: Int?) {
+        if (serial == tocSerial) return
+        tocSerial = serial
+        offset = tocOffset
+    }
+
+    fun jumpToLink(target: Int) {
+        offset = target
+        links++
+    }
+
+    fun serial(tocJumpSerial: Long): Long = tocJumpSerial + links * LINK_SERIAL_STEP
+
+    private companion object {
+        /** More than the table of contents is picked in a reading session. */
+        const val LINK_SERIAL_STEP = 1_000_003L
+    }
+}
+
+/**
+ * The layout of the chapter in [session], and how to get its pictures (read one at a time through the rights gate), when it
+ * has a layout (docs/architecture/0010); null for a text without one, which is shown as plain text.
+ */
+internal fun richNovelContentOf(
+    session: TypedReaderContentSession,
+    features: ContentFeatures,
+    workDispatcher: CoroutineDispatcher = Dispatchers.Default,
+): RichNovelContent? {
+    val layout = session.richLayout
+    val representation = session.content.representation as? ContentRepresentation.PlainText
+    val rich = representation?.rich
+    if (layout == null || representation == null || rich == null) return null
+    return RichNovelContent(layout, rich.images.map { it.id }, rich.images.map { it.blob.byteSize }) { imageIndex ->
+        withContext(workDispatcher) {
+            features.operations.display(session.access) { features.textImages.load(representation, imageIndex).bytes }
         }
     }
 }
@@ -301,6 +369,14 @@ public fun UnifiedContentReader(
     modifier: Modifier = Modifier,
     /** [requestedPageIndex] is the slider taken to its end ([UnifiedReaderRenderState.requestedDocumentEnd]). */
     requestedDocumentEnd: Boolean = false,
+    /** Bumped when an entry of the reader's table of contents is picked ([UnifiedReaderRenderState.tocJumpSerial]). */
+    tocJumpSerial: Long = 0L,
+    /** Where that pick goes: a plain text's UTF-16 offset, or an EPUB's spine document index. */
+    tocJumpPosition: Int? = null,
+    /** Leaves the reader; an EPUB that cannot be shown offers it, as the toolbar may be out of reach. */
+    onClose: () -> Unit = {},
+    /** A link of a text leads to [offset] of the chapter [unitId], not the one open. */
+    onUnitLink: (unitId: String, offset: Int) -> Unit = { _, _ -> },
 ) {
     val representation = session.content.representation
     if (representation is ContentRepresentation.ImageSequence) {
@@ -342,6 +418,9 @@ public fun UnifiedContentReader(
             onNavigationBoundary = onNavigationBoundary,
             onReaderTap = onReaderTap,
             onLocatorChanged = onLocatorChanged,
+            tocJumpSerial = tocJumpSerial,
+            tocJumpPosition = tocJumpPosition,
+            onClose = onClose,
             modifier = modifier,
         )
         return
@@ -369,6 +448,9 @@ public fun UnifiedContentReader(
         onReaderTap = onReaderTap,
         modifier = modifier,
         requestedDocumentEnd = requestedDocumentEnd,
+        tocJumpSerial = tocJumpSerial,
+        tocJumpPosition = tocJumpPosition,
+        onUnitLink = onUnitLink,
     )
 }
 
@@ -433,9 +515,19 @@ public suspend fun prefetchChapter(
         // A rights check that fails means "not exportable", the safe answer.
         exportable = runCatchingCancellable { features.operations.export(access, text.length.toLong()) { true } }.getOrDefault(false),
         labels = labels,
-        keep = { line -> parseNovelReaderSegments(line).any { it is NovelReaderSegment.Image } },
+        keep = ::novelLineIsNotTranslated,
     )
 }
+
+/**
+ * Whether a line of a chapter is left as it is by translation: one that holds a picture (an image marker, or a rich text's
+ * object character alone on its line), which is not prose.
+ */
+internal fun novelLineIsNotTranslated(line: String): Boolean =
+    line.trim() == NOVEL_OBJECT_CHARACTER.toString() || parseNovelReaderSegments(line).any { it is NovelReaderSegment.Image }
+
+/** What a rich text has in the place of a picture (docs/architecture/0010 section 3.1). */
+internal const val NOVEL_OBJECT_CHARACTER: Char = '\uFFFC'
 
 /** The small rich-text surface used by text chapters. Images stay in the source body as URLs. */
 internal sealed interface NovelReaderSegment {
@@ -1467,7 +1559,7 @@ private fun UnsupportedUnifiedContentReader(
     Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Text(
             when (representation) {
-                is ContentRepresentation.EpubSpine ->
+                is ContentRepresentation.EpubSpine, is dev.shinsou.kmp.domain.content.ExternalEpubSpine ->
                     strings.text(
                         StringKey.EPUB_RENDERING_IS_UNAVAILABLE_UNTIL_THIS_PLATFORM,
                     )

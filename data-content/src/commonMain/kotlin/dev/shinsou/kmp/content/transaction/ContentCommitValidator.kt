@@ -5,7 +5,6 @@ import dev.shinsou.kmp.content.blob.ManifestAttachment
 import dev.shinsou.kmp.content.schema.TABLE_ALIASES
 import dev.shinsou.kmp.content.schema.TABLE_METADATA
 import dev.shinsou.kmp.content.schema.TABLE_OUTBOX
-import dev.shinsou.kmp.content.schema.TABLE_PUBLICATIONS
 import dev.shinsou.kmp.content.schema.TABLE_RIGHTS_GRANTS
 import dev.shinsou.kmp.content.table.ContentOutboxTable
 import dev.shinsou.kmp.content.table.ContentSqlOps
@@ -14,6 +13,7 @@ import dev.shinsou.kmp.content.table.MAX_SQL_PAYLOAD_LENGTH
 import dev.shinsou.kmp.content.table.blobSyncAttachmentKey
 import dev.shinsou.kmp.content.table.requireSafeSqlKey
 import dev.shinsou.kmp.domain.content.BlobRef
+import dev.shinsou.kmp.domain.model.Publication
 import dev.shinsou.kmp.domain.model.PublicationKey
 import dev.shinsou.kmp.domain.model.RightsGrantRef
 import dev.shinsou.kmp.rights.ContentOperation
@@ -230,20 +230,16 @@ internal class ContentCommitValidator<D : Any>(
 
     fun validateRightsGrants(batch: ContentCommitBatch<D>) {
         if (batch.rightsGrants.isEmpty()) return
-        val publicationByKey = queryRows(TABLE_PUBLICATIONS, "publication_id ORDER BY publication_id")
-            .associateTo(linkedMapOf()) { row ->
-                val key = PublicationKey(row.string("publication_id"))
-                key to requireNotNull(tables.publications.findPublication(key))
-            }
-        batch.publications.forEach { publicationByKey[it.publicationKey] = it.publication }
-        val acquisitions = publicationByKey.values.flatMap { publication ->
-            publication.acquisitions.map { acquisition -> publication.key to acquisition }
-        }
+        // Only the publication a grant names is looked at (the one this batch writes, else the one stored), not every publication
+        // of the library: reading them all made a commit's memory grow with the size of the library (docs/architecture/0011 stage S5b).
+        val batchPublications = batch.publications.associateBy { it.publicationKey }
+        val stored = HashMap<PublicationKey, Publication?>()
         batch.rightsGrants.forEach { mutation ->
-            val exactScope = acquisitions.singleOrNull { (publicationKey, acquisition) ->
-                acquisition.rightsGrantRef == mutation.grantReference &&
-                    publicationKey == mutation.grant.scope.publicationId &&
-                    acquisition.id == mutation.grant.scope.acquisitionId
+            val publicationId = mutation.grant.scope.publicationId
+            val publication = batchPublications[publicationId]?.publication
+                ?: stored.getOrPut(publicationId) { tables.publications.findPublication(publicationId) }
+            val exactScope = publication?.acquisitions?.singleOrNull { acquisition ->
+                acquisition.rightsGrantRef == mutation.grantReference && acquisition.id == mutation.grant.scope.acquisitionId
             }
             if (exactScope == null) {
                 throw ContentTransactionException.DuplicateEntry(

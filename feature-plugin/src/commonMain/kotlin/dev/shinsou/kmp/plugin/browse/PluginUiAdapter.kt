@@ -56,10 +56,23 @@ internal fun interface PluginMangaResolver {
 }
 
 internal fun interface PluginMigrationHandler {
-    public suspend fun migrate(mangaId: Long, target: BrowseManga)
+    /**
+     * Migrates [mangaId] to [target]. The handler must run its library write only inside
+     * [guardCommit] (passing the write as `commit`): the guard may throw to stop the migration, and
+     * it holds back anything that could change the guarded condition until the write is done.
+     *
+     * Lock order: the handler's own mutation mutex -> the guard's operation mutex -> the repository
+     * mutex. The handler may re-check inside [guardCommit]'s `commit` (it runs under the operation
+     * mutex) that its target is still the same installed source.
+     */
+    public suspend fun migrate(
+        mangaId: Long,
+        target: BrowseManga,
+        guardCommit: suspend (commit: suspend () -> Unit) -> Unit,
+    )
 
     public companion object {
-        public val None: PluginMigrationHandler = PluginMigrationHandler { _, _ -> }
+        public val None: PluginMigrationHandler = PluginMigrationHandler { _, _, _ -> }
     }
 }
 
@@ -176,11 +189,15 @@ public class PluginBrowseAdapter private constructor(
                 accountPackages = accountPackages,
                 defaultDispatcher = defaultDispatcher,
                 serverSources = serverSources,
+                backgroundScope = suggestionScope,
             ),
         ),
     ) {
         parts.management.watchAccount(suggestionScope)
     }
+
+    /** Waits for the publisher-document sync the last refresh started in the background; for tests. */
+    internal suspend fun awaitPublisherDocumentSync(): Unit = parts.core.awaitPublisherSync()
 
     /** Where [preinstallAccountPackages] gets an index it has not displayed; replaced by tests. */
     internal var indexSnapshotFetcher: suspend (ExtensionRepository) -> RepositoryIndexSnapshot

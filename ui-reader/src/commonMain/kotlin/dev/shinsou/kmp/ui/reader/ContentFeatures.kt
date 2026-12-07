@@ -9,6 +9,7 @@ import dev.shinsou.kmp.domain.model.ReadingScope
 import dev.shinsou.kmp.reader.EpubRenderRequests
 import dev.shinsou.kmp.reader.EpubSemanticDocuments
 import dev.shinsou.kmp.reader.ImageRenderPages
+import dev.shinsou.kmp.reader.TextImagePages
 import dev.shinsou.kmp.rights.ContentAccessRequest
 import dev.shinsou.kmp.search.ReaderSearchIndex
 import dev.shinsou.kmp.translation.ReaderTranslation
@@ -40,6 +41,9 @@ public interface ContentFeatures {
 
     /** Reads only visible image bodies; opening a long comic never hydrates every page at once. */
     public val imageRenderPages: ImageRenderPages
+
+    /** Reads the pictures of a rich text chapter one at a time, after the reader passed the DISPLAY gate. */
+    public val textImages: TextImagePages
 
     /** Read-only format metadata used by library chrome; bodies remain lazy and unopened. */
     public fun publicationContentKinds(publicationKeys: Set<PublicationKey>): Map<PublicationKey, Set<ContentKind>>

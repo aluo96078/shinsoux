@@ -4,11 +4,11 @@
   結果與據此的修訂見 §16，開放問題 1–3 已由 S0 回答）
 - 日期：2026-10-25；決策回寫：2026-10-25；S0 結果回寫：2026-10-26
 - 程式碼基準：`v1.0.1-beta.8`（commit `f5fff7f`）；本機工作區較舊，下文引用的行為以 beta.8 為準
-- 適用專案：[Shinsou X KMP](https://github.com/aluo96078/shinsoux)、[Shinsou extension repository](https://github.com/aluo96078/shinsou_plugin)
+- 適用專案：[Shinsou X KMP](https://github.com/aluo96078/shinsoux)、[Shinsou extension 範例庫](https://github.com/aluo96078/shinsou_plugin_example)
 - 相關文件：[插件系統總覽](../PLUGIN_SYSTEM.md) · [插件系統事件接口架構](../PLUGIN_SYSTEM_EVENT_ARCHITECTURE.md) ·
   [統一插件儲存庫契約](../UNIFIED_PLUGIN_REPOSITORY.md) · [ADR-0001](0001-unified-publication-content-foundation.md)
 - 決策範圍：第三方 JavaScript 套件的執行引擎、隔離邊界、bridge／IPC、權限、發佈者信任、資源限制、
-  威脅模型、與既有 reviewed 官方套件的共存與遷移
+  威脅模型、與既有 reviewed 套件的共存與遷移
 
 ## 1. 背景
 
@@ -44,8 +44,8 @@
 
 - 任何開發者都能開發、簽署、發佈套件；使用者自行決定加入哪些 repository、信任哪些開發者、安裝哪些套件。
 - 惡意或有 bug 的第三方套件 **不能**：讀寫 App 核心資料、讀取其他套件的資料或 secrets、對宣告以外的
-  網路位址發出請求、讓 App 當機或長時間卡住、冒充官方或冒充 Host UI。
-- 不降低既有 reviewed 官方套件的相容性。
+  網路位址發出請求、讓 App 當機或長時間卡住、冒充 Host 或冒充 Host UI。
+- 不降低既有 reviewed 套件的相容性。
 
 ### 1.4 非目標
 
@@ -57,7 +57,7 @@
 ## 2. 決策摘要
 
 1. **兩級信任（Execution tier）**：
-   - `REVIEWED_IN_PROCESS`：維持現狀。官方內建 key 簽署 + reviewed catalog exact match → Rhino／JSC
+   - `REVIEWED_IN_PROCESS`：維持現狀。內建 key 簽署 + reviewed catalog exact match → Rhino／JSC
      in-process，可用 reviewed profile。`InProcessScriptProvenance` 的發放條件不變。
    - `SANDBOXED`：所有其他可執行套件。只在隔離環境執行，預設最小權限，權限上限（tier ceiling）由 Host 固定。
    - 沒有第三種「受信任的第三方 in-process」路徑。
@@ -85,8 +85,8 @@
    提供兩種由使用者選擇的信任模式（D3）：(a) TOFU＋顯示指紋＋可選比對（預設暫定）、(b) 一律要求指紋比對。
    新增 key rotation、self-revocation 與 index 到期時間；到期只警示、不停用（D8）。**不設中央 denylist**，
    改由每位使用者自行維護本機封鎖名單，可封鎖套件或發佈者金鑰（D5）。
-8. **相容性與 API**：沙箱內提供與現行相同的同步 `bridge.*` API，現有官方腳本可不修改在沙箱 tier 執行；
-   同時在第一階段（S1）就提供非同步 `bridge.net.fetch`（D10）。官方套件也搬進 sandbox tier，由作者的發佈者
+8. **相容性與 API**：沙箱內提供與現行相同的同步 `bridge.*` API，現有社群套件腳本可不修改在沙箱 tier 執行；
+   同時在第一階段（S1）就提供非同步 `bridge.net.fetch`（D10）。原社群套件也搬進 sandbox tier，由作者的發佈者
    金鑰簽署，更新免發 App；reviewed catalog 只保留真正需要 reviewed profile 的例外（D9）。
 9. **發佈管道**：App 只透過 GitHub Release 自行發佈，不上架 App Store、Google Play 或桌面商店（D12），
    因此設計不受商店審核政策限制，但仍受各平台簽章、公證與側載限制（§11）。
@@ -356,8 +356,8 @@ Host（App 程序，受信任）
 | **沙箱內 C 解析器**（建議，例如 lexbor：HTML5 tokenizer + CSS selector，需 S0 確認授權與 API 適配） | 不跨邊界；解析器漏洞被關在沙箱；記憶體算在套件配額；四平台同一份實作 | 新 C 依賴；要用 golden fixture 對齊現行 jsoup 語意 |
 
 決策：sandbox tier 採沙箱內 C 解析器，**選定 lexbor 3.0.1（Apache-2.0），S1 直接上線，不以 iOS JS bootstrap 過渡**（S0 修訂）。
-S0 結果：官方語料 151 個 selector × 13 份頁面共 1,963 次執行，與 jsoup 1.18.3 結果數量零差異；解析比純 JS bootstrap 快
-30–85 倍；純 JS bootstrap 在官方語料就有 4 次結果不同，且沒有 HTML 隱含結尾標籤處理（詳見 `spikes/sandbox-s0/html/`）。
+S0 結果：社群套件語料 151 個 selector × 13 份頁面共 1,963 次執行，與 jsoup 1.18.3 結果數量零差異；解析比純 JS bootstrap 快
+30–85 倍；純 JS bootstrap 在社群套件語料就有 4 次結果不同，且沒有 HTML 隱含結尾標籤處理（詳見 `spikes/sandbox-s0/html/`）。
 JS bootstrap 只保留作為 parity 測試的對照組。
 
 語意範圍（取代「與 jsoup 一致」的無界承諾）：
@@ -411,7 +411,7 @@ effective permission（sandbox tier）=
 ```
 
 - 現有公式（`PLUGIN_SYSTEM_EVENT_ARCHITECTURE.md`「權限與功能 capability 分離」）只多一個 tier ceiling 項。
-- 本 ADR 要求 sandbox tier 把 `contentKinds`、`capabilities`、`runtimePermissions` 的三方一致性從「官方發佈檢查」
+- 本 ADR 要求 sandbox tier 把 `contentKinds`、`capabilities`、`runtimePermissions` 的三方一致性從「套件庫發佈檢查」
   提升為 Host admission gate（目前 generic Host 尚未全部強制，見 `PLUGIN_SYSTEM.md` 已知限制）。
 
 ### 6.2 權限分級
@@ -457,7 +457,7 @@ effective permission（sandbox tier）=
 ### 6.5 權限 UI
 
 - **安裝確認頁**（Host 自繪，套件無法控制版面或文字樣式）：
-  - 發佈者名稱（自稱，標示「未驗證」）＋金鑰指紋＋信任狀態（TOFU／指紋已比對／官方）。
+  - 發佈者名稱（自稱，標示「未驗證」）＋金鑰指紋＋信任狀態（TOFU／指紋已比對）。
   - 「會連線到」：列出 `requestOrigins`、`contentOrigins`，超過 5 個時摺疊但顯示總數。
   - 預設權限一行摘要；敏感權限逐項開關，預設關閉，每項附一句白話風險說明。
   - 執行環境標示「隔離執行」。
@@ -474,7 +474,7 @@ effective permission（sandbox tier）=
 
 ## 7. 資源限制
 
-所有數值都是 Host policy 初值，套件不能提高；S0／S1 以官方語料量測後再調整。沿用 `PluginExecutionLimits`
+所有數值都是 Host policy 初值，套件不能提高；S0／S1 以社群套件語料量測後再調整。沿用 `PluginExecutionLimits`
 的欄位，sandbox tier 用一組獨立的 `SandboxExecutionLimits` 預設值。
 
 | 資源 | 機制 | 初值（sandbox tier） |
@@ -527,10 +527,10 @@ effective permission（sandbox tier）=
   → 瀏覽、安裝套件；每個套件仍各自走權限確認
 ```
 
-- CLI 以官方 plugin repository 現有的 `test/v2-migration-smoke.js` 與 `shinsou-extension-creator` skill 為基礎擴充。
-- 開發者模式：App 設定中可開啟「套件開發者模式」，允許從 loopback／指定 LAN 位址載入**未簽章**套件，
+- CLI 以原社群 plugin repository 當時的 `test/v2-migration-smoke.js` 與 `shinsou-extension-creator` skill 為基礎擴充。
+- 開發者模式：App「設定 → 開發者模式」的「擴充套件」群組中可開啟「擴充套件開發者模式」（原在 Extensions 頁的套件安全對話框，已移出；儲存與語意不變），允許從 loopback／指定 LAN 位址載入**未簽章**套件，
   但只能在 sandbox tier 執行、明顯標示「開發中」、不能取得敏感權限以外的任何放寬。它取代現在只服務
-  reviewed 套件的 `ReviewedLocalRepositoryPolicy` 開發入口（後者保留給官方套件）。
+  reviewed 套件的 `ReviewedLocalRepositoryPolicy` 開發入口（後者保留給既有 reviewed 套件）。
 
 ### 8.2 信任發佈者金鑰
 
@@ -545,7 +545,7 @@ effective permission（sandbox tier）=
 - 從 (a) 切換到 (b) 時，已用 TOFU 信任、尚未比對指紋的發佈者標為「待比對」：已安裝套件繼續執行，但在完成比對前
   不安裝新套件、不自動沿用更新授權（D4）。
 - 兩種模式共用同一個 `RepositoryTrustRootStore`；差別只在 pin 之前是否強制比對，以及信任記錄中的 `verification`
-  欄位（`TOFU`／`FINGERPRINT_MATCHED`／`OFFICIAL_BUILT_IN`）。
+  欄位（`TOFU`／`FINGERPRINT_MATCHED`；歷史設計曾有 `OFFICIAL_BUILT_IN`，已於 2026-11-27 移除）。
 
 - 指紋：SHA-256(public key) 取前 128 bit，以 4 個字元一組顯示；比對用完整值。
 - 信任單位改為發佈者金鑰：同一把金鑰可服務多個 URL（mirror），不同 URL 不會重新 TOFU；換 URL 不需重新信任。
@@ -585,7 +585,7 @@ App 不會因為作者或任何第三方的判斷而遠端停用使用者安裝�
 | `RepositoryTrustRootStore`（首次 pin 不可變、明確替換） | 沿用語意；key 由 normalized base URL 改為 publisher ID，另存 URL → publisher 對應 |
 | `RepositorySecurityStateStore`（replay／equivocation／downgrade watermark） | 沿用；watermark key 改為 `(publisherKey, type, documentId)`，讓 mirror 不能重播舊文件 |
 | `RepositoryTrustDecision.UnsignedDeveloperCompatibility` | 只在開發者模式使用 |
-| `isCanonicalOfficialUnsignedRepository` | 官方 repository 完成簽章後移除 |
+| `isCanonicalOfficialUnsignedRepository` | 原社群 repository 完成簽章後移除 |
 | 新增 | `expiresAt` 驗證（過期只產生警示狀態，不影響已安裝套件執行）、rotation 雙簽驗證、revocation 套用、指紋顯示格式、信任模式與 `verification` 欄位、本機封鎖名單 store（不屬於簽章文件） |
 
 ## 9. 威脅模型
@@ -607,7 +607,7 @@ App 不會因為作者或任何第三方的判斷而遠端停用使用者安裝�
 | **引擎漏洞逃逸** | Android isolated process；Desktop OS sandbox；iOS WASM 邊界；QuickJS 與解析器持續 fuzz、固定版本 | 要真正危害 App 需「引擎漏洞 + OS sandbox 或 WASM runtime 漏洞」串連；minSdk 29 後 Android 所有裝置都是每套件一程序，沒有共用程序的弱化情況；iOS 使用者若自行開啟原生 QuickJS 效能模式（D1，視 S0 是否提供），該套件的引擎漏洞 = App 被控制 |
 | **IPC／frame 攻擊** | 長度上限、strict CBOR、schema 驗證、fuzz；身分來自 channel 而非 payload | Host codec 漏洞；以 fuzz 與 bounded decode 降低 |
 | **Host 解析套件輸出** | bounded JSON／結果驗證；URL 只接受 https；文字當純文字 | Host 圖片解碼器（AVIF 等）會處理攻擊者可控的圖片 bytes，這與現在處理遠端網站圖片相同，但攻擊者可精準選擇；列為後續加固項目 |
-| **偽造官方套件** | 沒有官方套件或標章（§23）；名稱含「官方／official」一律拒絕；同一 packageId 依發佈者分開安裝；授權 identity 含發佈者金鑰 | 使用者仍可能被說服安裝名稱相似的第三方套件；UI 必須讓「發佈者」比「名稱」更醒目 |
+| **偽造官方套件** | 沒有享有特權的套件或標章（§23）；名稱含「官方／official」一律拒絕；同一 packageId 依發佈者分開安裝；授權 identity 含發佈者金鑰 | 使用者仍可能被說服安裝名稱相似的第三方套件；UI 必須讓「發佈者」比「名稱」更醒目 |
 | **偽造 Host UI／誘導輸入密碼** | 沿用 event 架構：Host 自繪 UI、套件文字當純文字、可信 source label；登入表單由 Host 顯示 | browser challenge 會顯示網站自己的頁面，網站本身可能是釣魚頁；只能靠 origin 顯示與敏感權限 |
 | **供應鏈：repository 主機被入侵** | 所有文件需發佈者簽章；主機被入侵但私鑰沒外洩 → 無法發佈新內容；replay／equivocation／expiry 防重播舊文件 | 攻擊者可讓 repository 無法使用（DoS） |
 | **供應鏈：開發者私鑰外洩** | 權限子集才自動更新（D4）；新增權限需使用者確認；發佈者 `key-revoked`；使用者本機封鎖名單；更新差異 UI | 攻擊者可在原有權限內推送惡意更新（例如把已授權的帳密送往原有 credential origin 的別的路徑），且因 D4 會自動沿用授權；沒有中央 denylist，只有原發佈者撤銷或使用者自己封鎖才能停用；這是開放生態固有風險 |
@@ -624,7 +624,7 @@ App 不會因為作者或任何第三方的判斷而遠端停用使用者安裝�
 ### 10.1 Tier 判定（`ExecutionTierResolver`）
 
 ```text
-if 發佈者金鑰 == App 內建官方金鑰 && OfficialShinsouReviewedCatalog（或 reviewed ShuYue catalog）exact match:
+if 發佈者金鑰 == App 內建金鑰（歷史設計） && OfficialShinsouReviewedCatalog（或 reviewed ShuYue catalog）exact match:
     REVIEWED_IN_PROCESS（保留 reviewed 的網路範圍與執行上限，但同樣在沙箱執行，見 §22）
 else if 簽章有效 && 發佈者已信任 && 不在使用者本機封鎖名單 && 未被發佈者撤銷 && 使用者已授權:
     SANDBOXED
@@ -634,19 +634,19 @@ else:
     inert（現狀）
 ```
 
-- 判定只用 Host 本機狀態，不讀 repository 自述的 tier。本機封鎖名單在所有分支之前檢查，連官方套件也可被使用者封鎖。
-- 官方套件不在 catalog 中（例如作者推了新版但 App 還沒更新）→ 落到 SANDBOXED，用 sandbox tier 的權限上限執行。
-  這讓官方套件更新也不再需要 App 發版，除非它需要 reviewed profile。
-- 已決策（D9）：官方套件也搬進 sandbox tier，由作者的發佈者金鑰簽署（該金鑰同時內建於 App，作為「官方」標章的依據）；
+- 判定只用 Host 本機狀態，不讀 repository 自述的 tier。本機封鎖名單在所有分支之前檢查，連 reviewed catalog 內的套件也可被使用者封鎖。
+- 套件不在 catalog 中（例如作者推了新版但 App 還沒更新）→ 落到 SANDBOXED，用 sandbox tier 的權限上限執行。
+  這讓這些套件更新也不再需要 App 發版，除非它需要 reviewed profile。
+- 已決策（D9）：原社群套件也搬進 sandbox tier，由作者的發佈者金鑰簽署（歷史設計：該金鑰同時內建於 App；§23 已取代，不再有標章）；
   reviewed catalog 只保留真正需要 reviewed profile 的例外，並在 S8 逐一列出與縮減。
 
 ### 10.2 既有套件
 
 | 類型 | 遷移後 |
 |---|---|
-| 官方 reviewed 套件（catalog 內） | 不變，仍為 `REVIEWED_IN_PROCESS` |
-| 官方套件的新版本（catalog 外） | `SANDBOXED`；不需要 reviewed profile 的套件可正常運作 |
-| 需要 reviewed profile 的官方套件（ShuYue large-text、`Connection` 移除、動態 CDN suffix） | 留在 reviewed tier；長期評估把這些能力做成 sandbox tier 可用的有限版本 |
+| reviewed 套件（catalog 內） | 不變，仍為 `REVIEWED_IN_PROCESS` |
+| 套件的新版本（catalog 外） | `SANDBOXED`；不需要 reviewed profile 的套件可正常運作 |
+| 需要 reviewed profile 的套件（ShuYue large-text、`Connection` 移除、動態 CDN suffix） | 留在 reviewed tier；長期評估把這些能力做成 sandbox tier 可用的有限版本 |
 | 現有 generic Shinsou 套件（今天 inert） | 若重新以發佈者金鑰簽署並經使用者授權 → `SANDBOXED`；未簽章 → 維持 inert |
 | Mihon／Tachiyomi metadata | 不變（metadata-only） |
 
@@ -658,7 +658,7 @@ else:
   不同發佈者的同名 packageId 是不同來源。必須遵守 ADR-0001 的 identity 規則：
   - `SourceKey` 仍是 opaque、版本化、可跨裝置穩定的 key，不從 URL、顯示名稱或 hash 推導；`publisherId` 來自
     Host 驗證過的金鑰，不讀 repository 自述欄位。
-  - 官方套件以內建官方金鑰對應既有 `contractVersion = 2` 的 key（v2 → v3 無損映射），既有書庫 binding、閱讀進度、
+  - 原社群套件以內建金鑰（歷史設計）對應既有 `contractVersion = 2` 的 key（v2 → v3 無損映射），既有書庫 binding、閱讀進度、
     下載與偏好不需要使用者動作。
   - 書庫 schema 遷移：shared SQLite 的來源 binding、`RemoteEntityKey`、下載 manifest、AppSnapshot／backup 與 sync
     payload 都要能保存 v3 key；舊版 App 讀到 v3 key 時必須保留原值而不是丟棄（沿用 ADR-0001 的 compatibility
@@ -668,8 +668,8 @@ else:
 
 ### 10.4 腳本相容性
 
-- 沙箱內 `bridge.*` 同步 API 與 Rhino／JSC 相同；Rhino 的 Java interop 不提供（現有官方腳本應未使用，S1 以語料確認）。
-- 每個官方套件在 S1 都以「錄製的 HTTP fixture」分別跑 Rhino（或 JSC）與 sandbox，比對所有 hook 輸出，作為相容 gate。
+- 沙箱內 `bridge.*` 同步 API 與 Rhino／JSC 相同；Rhino 的 Java interop 不提供（現有社群套件腳本應未使用，S1 以語料確認）。
+- 每個社群套件在 S1 都以「錄製的 HTTP fixture」分別跑 Rhino（或 JSC）與 sandbox，比對所有 hook 輸出，作為相容 gate。
 
 ## 11. 平台政策與發佈管道
 
@@ -694,15 +694,15 @@ else:
 
 | 階段 | 範圍 | 驗收標準 |
 |---|---|---|
-| **S0：Spike 與量測** | (1) quickjs-ng 嵌入 Android JNI、macOS／Windows helper、iOS WASM（WAMR 等）；(2) C HTML 解析器候選評估；(3) Android `bindIsolatedService` + pipe／`SharedMemory` 大 payload；(4) macOS helper sandbox、Windows AppContainer + Job；(5) 以 3–5 個官方套件量測冷啟動、單次 hook 延遲、記憶體；(6) 驗證 QuickJS job loop 與 WASM 直譯器能支援非同步 host 回呼 | 每平台有可執行原型；量測報告含與現況比較；**依 iOS WASM 量測結果決定是否提供原生 QuickJS 效能模式（D1）**；任何無法達成的隔離要求寫回本 ADR |
-| **S1：sandbox-core、協定與非同步 API** | `shinsou-sandbox-core`（QuickJS + 沙箱內 DOM + bridge shim + job loop）；commonMain 的 `SandboxProtocol v1` codec（含 `AsyncBridgeCall`／`AsyncBridgeResult`／`AsyncCancel`）、`SandboxBridgeDispatcher`、`SandboxRuntimeFactory`；同步相容層與 **`bridge.net.fetch` 非同步 API（D10）**；`async` hook 支援；JVM 測試用的 in-process transport（僅測試） | 官方語料以同步 API 的 parity 全通過；另以至少 2 個官方套件改寫為 `bridge.net.fetch` 版本，輸出與同步版一致；codec fuzz 24 小時無 crash；惡意語料（§13，含非同步項目）全數以穩定錯誤失敗；invocation 結束、取消、逾時、撤銷後沒有殘留 pending op 或跨 invocation 結果；`SandboxRuntimeFactory` 拒絕 provenance |
+| **S0：Spike 與量測** | (1) quickjs-ng 嵌入 Android JNI、macOS／Windows helper、iOS WASM（WAMR 等）；(2) C HTML 解析器候選評估；(3) Android `bindIsolatedService` + pipe／`SharedMemory` 大 payload；(4) macOS helper sandbox、Windows AppContainer + Job；(5) 以 3–5 個社群套件量測冷啟動、單次 hook 延遲、記憶體；(6) 驗證 QuickJS job loop 與 WASM 直譯器能支援非同步 host 回呼 | 每平台有可執行原型；量測報告含與現況比較；**依 iOS WASM 量測結果決定是否提供原生 QuickJS 效能模式（D1）**；任何無法達成的隔離要求寫回本 ADR |
+| **S1：sandbox-core、協定與非同步 API** | `shinsou-sandbox-core`（QuickJS + 沙箱內 DOM + bridge shim + job loop）；commonMain 的 `SandboxProtocol v1` codec（含 `AsyncBridgeCall`／`AsyncBridgeResult`／`AsyncCancel`）、`SandboxBridgeDispatcher`、`SandboxRuntimeFactory`；同步相容層與 **`bridge.net.fetch` 非同步 API（D10）**；`async` hook 支援；JVM 測試用的 in-process transport（僅測試） | 社群套件語料以同步 API 的 parity 全通過；另以至少 2 個套件改寫為 `bridge.net.fetch` 版本，輸出與同步版一致；codec fuzz 24 小時無 crash；惡意語料（§13，含非同步項目）全數以穩定錯誤失敗；invocation 結束、取消、逾時、撤銷後沒有殘留 pending op 或跨 invocation 結果；`SandboxRuntimeFactory` 拒絕 provenance |
 | **S2：Android isolated process 與 minSdk 29** | (1) **把 composeApp 的 Android minSdk 由 26 提高到 29**（beta.8 為 `gradle/libs.versions.toml` 的 `android-minSdk`），清除只為 API 26–28 存在的相容分支；(2) 在前一個 Release 的 release notes 預告：Android 8～9 使用者之後無法再更新 App，最後支援版本為何；(3) `SandboxService`、`bindIsolatedService`、AIDL、pipe／`SharedMemory` 串流、非同步 frame、生命週期與 LRU、crash-loop | minSdk 29 的建置與 Android 單元／儀器測試全數通過；release notes 已發佈預告；惡意語料在實機通過；沙箱內 `socket()`／讀 App 檔案皆失敗；每個 package 確認在不同 isolated process（不同 pid／uid）；kill 沙箱不影響 Host |
 | **S3：Desktop helper** | macOS 先、Windows 後；簽章與公證流程 | 同 S2；helper 無法連網、讀使用者檔案、開子程序；Host 結束不留孤兒程序 |
 | **S4：iOS WASM** | wasm32 編譯、WASM runtime 整合、非同步 host 回呼、terminate watchdog；若 S0 決定提供，另做原生 QuickJS 效能模式與其警示 UI | 同 S2 的功能面；WASM 效能達 S0 設定的門檻；效能模式（若提供）預設關閉且不能被套件或 repository 開啟 |
 | **S5：發佈者信任** | publisher-keyed trust store、兩種信任模式（D3）與 `verification` 欄位、rotation、revocations、expiry（只警示，D8）、指紋 UI 與 deep link、**使用者本機封鎖名單（D5）** | `RepositoryTrustTest` 擴充：rotation 雙簽、mirror 重播、過期只警示不停用、撤銷、金鑰替換；模式 (b) 下無指紋必定拒絕；(a)→(b) 切換後 TOFU 發佈者轉「待比對」；封鎖套件／artifact／發佈者後立即 inert 且重啟後仍有效 |
-| **S6：權限、授權與 identity** | tier ceiling、`COOKIE_READ`、一次性 login 沙箱（D7）、admission record 擴充、更新授權延續（D4）、`contentHostSuffixes` 敏感權限與完整 PSL（D11）、**`SourceKey` v3 + `publisherId` 與書庫 schema 遷移（D6，需同步修訂 ADR-0001）**、權限 UI | 權限矩陣測試：每個 bridge op × 每個權限有無；撤銷即時生效；公開後綴被拒；v2 → v3 遷移後既有官方來源的書庫 binding、進度、下載、偏好完整保留，舊版 App 讀到 v3 key 不丟資料；UI 文案經審閱 |
+| **S6：權限、授權與 identity** | tier ceiling、`COOKIE_READ`、一次性 login 沙箱（D7）、admission record 擴充、更新授權延續（D4）、`contentHostSuffixes` 敏感權限與完整 PSL（D11）、**`SourceKey` v3 + `publisherId` 與書庫 schema 遷移（D6，需同步修訂 ADR-0001）**、權限 UI | 權限矩陣測試：每個 bridge op × 每個權限有無；撤銷即時生效；公開後綴被拒；v2 → v3 遷移後既有社群來源的書庫 binding、進度、下載、偏好完整保留，舊版 App 讀到 v3 key 不丟資料；UI 文案經審閱 |
 | **S7：開發者工具與 Beta** | `shinsou-plugin` CLI（含非同步 API 範本與 lint）、開發者模式、作者文件；以 feature flag 在 GitHub Release beta 開放 | 外部開發者能從零完成發佈；beta 期間收集崩潰與限制觸發統計 |
-| **S8：官方套件遷移（D9）** | 官方套件以作者的發佈者金鑰簽署並改走 sandbox tier；reviewed catalog 只留真正需要 reviewed profile 的例外 | 官方套件更新不再需要 App 發版（例外清單除外）；例外清單逐項列出所需的 reviewed 能力 |
+| **S8：原社群套件遷移（D9）** | 原社群套件以作者的發佈者金鑰簽署並改走 sandbox tier；reviewed catalog 只留真正需要 reviewed profile 的例外 | 套件更新不再需要 App 發版（例外清單除外）；例外清單逐項列出所需的 reviewed 能力 |
 
 S1 工程量評估（粗估，S0 後重估）：只做同步相容層約 6–8 人週（sandbox-core、codec、dispatcher、parity）。加入
 `bridge.net.fetch` 後需要多做 job loop、非同步 frame 與取消語意、三種 transport 的非同步路徑、`async` hook 結果處理，
@@ -727,7 +727,7 @@ S1 前不改 production 行為；S2–S4 可獨立並行；S5、S6 是開放給�
 - **DOM parity**：`spikes/sandbox-s0/html/golden/` 的 fixture＋jsoup oracle 流程列入 parity 測試，任何新增差異必須先登記；
   `fuzz_dom` 列入常態 fuzz 與 ASan CI。
 - **Fuzz**：SandboxProtocol codec（Host 端）、QuickJS + 解析器（沙箱端，CI 夜間 libFuzzer）、bounded JSON decode。
-- **Parity**：官方套件 × 錄製 HTTP fixture，比對 reviewed 與 sandbox 輸出；`DomReleaseCompatibilityFixture` 擴充到 C 解析器。
+- **Parity**：社群套件 × 錄製 HTTP fixture，比對 reviewed 與 sandbox 輸出；`DomReleaseCompatibilityFixture` 擴充到 C 解析器。
 - **信任與生命週期**：兩種信任模式、TOFU、指紋不符、模式切換、金鑰替換、rotation、revocation、本機封鎖名單
   （套件／artifact／發佈者，含重啟後持續）、expiry（過期任意天數後仍執行並顯示警示）、downgrade、mirror 重播、
   更新權限擴大／縮小、撤銷中途的 pending bridge call。
@@ -750,7 +750,7 @@ D1–D12 已由使用者於 2026-10-25 決策。「原建議」保留規劃時�
 | D6 | packageId 命名衝突 | (a) `SourceKey` v3 加 `publisherId`；(b) 不改 `SourceKey`，Host 拒絕衝突 | (a) | **(a)** | 避免 packageId 先搶先贏；需書庫 schema 遷移並修訂 ADR-0001 identity contract（§10.3、§12 S6） |
 | D7 | 第三方能否取得帳密 | (a) 可以，僅限一次性 login 沙箱＋逐項核准；(b) 一律不能 | (a) | **(a)** | 保留帳密登入型來源的可行性，密碼不進入一般 runtime（§6.4） |
 | D8 ★ | index／revocations 過期後 | (a) 繼續執行並警示；(b) 停止執行；原建議為 (a) 但 90 天後改 (b) | (a)＋90 天後停用 | **(a)，不論過期多久都不停用** | 避免離線或 repository 消失時套件突然不能用；與 D5 合併後，被撤銷的套件可能長期留在未更新的裝置上（§8.4、§9.2） |
-| D9 | 官方套件是否移往 sandbox tier | (a) 是，reviewed catalog 只留例外；(b) 維持全部 reviewed | (a) | **(a)** | 官方套件由作者的發佈者金鑰簽署，更新免發 App（§10.1、§12 S8） |
+| D9 | 原社群套件是否移往 sandbox tier | (a) 是，reviewed catalog 只留例外；(b) 維持全部 reviewed | (a) | **(a)** | 套件由作者的發佈者金鑰簽署，更新免發 App（§10.1、§12 S8） |
 | D10 ★ | 第一版是否提供非同步 `bridge.net.fetch` | (a) S1 一起做；(b) 先只做同步相容層 | (b) | **(a)** | 套件從一開始就能並行請求；S1 工程量由約 6–8 人週增至約 9–12 人週，並增加取消語意與測試面（§5.3、§12 S1） |
 | D11 | 第三方能否使用動態 CDN 後綴 | (a) 可，作為敏感權限；(b) 只能 exact origin | (a) | **(a)** | 後綴至少到註冊網域層級，需引入完整 Public Suffix List（§6.2、§12 S6） |
 | D12 ★ | 發佈管道 | App Store／Google Play／桌面商店上架，或自行發佈 | 需使用者提供資訊 | **只透過 GitHub Release 自行發佈** | 不受商店審核政策限制；仍需處理側載、Developer ID 公證、Windows 程式碼簽章（§11） |
@@ -774,7 +774,7 @@ D1–D12 已由使用者於 2026-10-25 決策。「原建議」保留規劃時�
 - 任何人都能開發、簽署、發佈套件；使用者自行選擇信任與安裝，作者不再是唯一瓶頸。
 - 第三方套件的影響範圍被限制在：它宣告並經使用者核准的 origin、它自己的儲存、它被核准的敏感權限。
 - 四平台只剩一個第三方執行引擎，消除 Rhino／JSC 行為差異。
-- 官方套件也能在 sandbox tier 更新，大幅減少 App 發版次數。
+- 原社群套件也能在 sandbox tier 更新，大幅減少 App 發版次數。
 
 成本與風險：
 
@@ -804,7 +804,7 @@ D1–D12 已由使用者於 2026-10-25 決策。「原建議」保留規劃時�
 | Windows helper | GitHub Actions `windows-2022`：一般 AppContainer 仍可讀 HKCU，**改為要求 LPAC**（§4.4）；LPAC＋Job 下網路、使用者檔案、`C:\Users` 列舉、子程序、開啟 Host 程序、HKCU、超量記憶體全部被拒，執行緒可用；核心測試在其中全數通過；冷啟動 18.7 ms（無沙箱 18.0 ms）；Host 被 kill 時 Job 一併結束子程序；子程序在建立時即加入 Job。helper 原型（pipe）在 LPAC＋Job 內：invoke 往返 0.023–0.038 ms、同步 bridge 24–49 µs、1 MiB 結果 7.5–10.7 ms、working set 約 4–4.5 MiB；Job CPU hard cap 生效。Server 2022 與 2025 結果一致 |
 | iOS WASM | `.wasm` 只有 2 個 import；所有情境在 WAMR fast／classic／wasm2c 與原生一致；跨執行緒 terminate 約 2 ms 生效 |
 | HTML 解析器 | 採用 lexbor（§5.2） |
-| 官方套件量測 | 不碰 DOM 的步驟 QuickJS 耗時約為 Rhino（已 JIT 暖機）的 0.1–0.5 倍；以純 JS DOM 解析 HTML 則慢 3.5–25 倍，證明瓶頸在 DOM 而非引擎 |
+| 社群套件量測 | 不碰 DOM 的步驟 QuickJS 耗時約為 Rhino（已 JIT 暖機）的 0.1–0.5 倍；以純 JS DOM 解析 HTML 則慢 3.5–25 倍，證明瓶頸在 DOM 而非引擎 |
 | 非同步 host 回呼 | 原生、helper pipe、JNI、WASM 四種路徑都可行 |
 
 iOS WASM 相對原生 QuickJS 的耗時倍數：
@@ -874,9 +874,9 @@ S1 依相依順序切成可各自驗證的增量；每個增量完成時更新�
 | (a) SandboxProtocol v1 codec | ✅ 完成：10 項單元測試；mutation fuzz 20 分鐘 3.64 億筆輸入無失敗；24 小時 fuzz 171.6 億筆無失敗（17.6）；Codex 複審後修正「大量 1 位元組 chunk 造成 Host 記憶體放大」，非最後一塊必須是滿額大小 | `composeApp/src/commonMain/kotlin/dev/shinsou/kmp/plugin/sandbox/SandboxProtocol.kt`、`SandboxCbor.kt` |
 | (b) SandboxBridgeDispatcher（同步 bridge＋`net.fetch`） | ✅ 完成：11 項單元測試；Codex 複審後加入解析前的 JSON 形狀預檢（總節點、單一陣列／物件、深度，`pluginJsonShapeWithin`），最終判定 approve；完整 desktop 套件 1,485 項通過 | `…/sandbox/SandboxBridgeDispatcher.kt` |
 | (c1) 正式 `shinsou-sandbox-core`：C 端 codec、核心（§16.2 API 修訂）、frame driver、桌面 helper 入口 | ✅ 完成：C 測試（codec golden vector／惡意輸入／50 萬筆 fuzz、核心語料＋generation／保留進入點／請求預算、driver 端到端）在 Release 與 ASan＋UBSan 下通過；**Kotlin Host 驅動真正的 C 沙箱**的互通測試通過（真實腳本跑沙箱內 DOM、同步 bridge、並行 `net.fetch`、login 限縮；跨程序取消 3 ms、時間上限 3 秒）；Codex 五輪複審後判定 approve | `sandbox-core/` |
-| (c2) lexbor DOM 綁定進 JS（取代純 JS DOM bootstrap） | ✅ 完成：以 JS API 跑 S0 的 golden 語料（151＋邊界 selector × 13 份真實頁面），輸出與 S0 直接呼叫 C 的結果**逐位元組相同**（86,712 行），即官方語料與 jsoup 結果數量 0 差異；DOM 專屬測試 20 項；故障注入讓模組的 272 個配置點逐一失敗皆無崩潰；Release 與 ASan＋UBSan 全過；Codex 五輪複審後判定 approve | `sandbox-core/src/ssc_dom_js.c`、`sbx_dom.c` |
+| (c2) lexbor DOM 綁定進 JS（取代純 JS DOM bootstrap） | ✅ 完成：以 JS API 跑 S0 的 golden 語料（151＋邊界 selector × 13 份真實頁面），輸出與 S0 直接呼叫 C 的結果**逐位元組相同**（86,712 行），即社群套件語料與 jsoup 結果數量 0 差異；DOM 專屬測試 20 項；故障注入讓模組的 272 個配置點逐一失敗皆無崩潰；Release 與 ASan＋UBSan 全過；Codex 五輪複審後判定 approve | `sandbox-core/src/ssc_dom_js.c`、`sbx_dom.c` |
 | (d) `SandboxRuntime`／`SandboxRuntimeFactory`（`ScriptPluginRuntime` over transport，拒絕 provenance） | ✅ 完成：以「說協定的假沙箱」驅動 19 項測試（握手、版本不符、bridge 往返、非同步 fetch、各種協定違規、逾時、取消、login 限縮、結果上限、日誌、frame 洪水）；Codex 三輪複審後判定 approve | `…/sandbox/SandboxSession.kt`、`SandboxScriptPluginRuntime.kt`、`SandboxScriptJson.kt` |
-| (e) JVM 測試用 transport、官方語料 parity、2 個官方套件改寫為 `net.fetch`、24 小時 fuzz | ✅ 完成（24 小時 fuzz 無 crash，見 17.6）：14 個官方來源的中繼資料／filter／偏好設定／stub 呼叫與 Rhino 0 差異；5 個 S0 錄製套件的完整 hook 鏈逐項相同；komiic、mangacopy 的 `net.fetch` 改寫版在錄製資料與 7 個合成情境（含失敗與提前結束）上與同步原版結果、請求序列皆相同。parity 抓到 **source-failure 標記遺失**，FAILURE frame 因此加入 marker 欄位（17.1）；Linux CI 首次建置抓到 libm 連結順序，LeakSanitizer 抓到 quickjs-ng 的 OOM 洩漏（以修補檔修正，17.6）；Codex 多輪複審 | `…/desktopTest/…/sandbox/SandboxOfficialParityTest.kt`、`desktopTest/resources/sandbox-netfetch/`、`sandbox-core/fuzz/`、`.github/workflows/sandbox-fuzz.yml` |
+| (e) JVM 測試用 transport、社群套件語料 parity、2 個套件改寫為 `net.fetch`、24 小時 fuzz | ✅ 完成（24 小時 fuzz 無 crash，見 17.6）：14 個社群來源的中繼資料／filter／偏好設定／stub 呼叫與 Rhino 0 差異；5 個 S0 錄製套件的完整 hook 鏈逐項相同；komiic、mangacopy 的 `net.fetch` 改寫版在錄製資料與 7 個合成情境（含失敗與提前結束）上與同步原版結果、請求序列皆相同。parity 抓到 **source-failure 標記遺失**，FAILURE frame 因此加入 marker 欄位（17.1）；Linux CI 首次建置抓到 libm 連結順序，LeakSanitizer 抓到 quickjs-ng 的 OOM 洩漏（以修補檔修正，17.6）；Codex 多輪複審 | `…/desktopTest/…/sandbox/SandboxCorpusParityTest.kt`（原名 `SandboxOfficialParityTest`）、`desktopTest/resources/sandbox-netfetch/`、`sandbox-core/fuzz/`、`.github/workflows/sandbox-fuzz.yml` |
 
 ### 17.1 協定格式（修訂 §4.2）
 
@@ -895,7 +895,7 @@ S1 依相依順序切成可各自驗證的增量；每個增量完成時更新�
   `UNKNOWN_OPERATION`、`HOST_FAILURE`、`NETWORK_FAILED`、`REVOKED`）。
 - `Failure` 是 `[20, callId, code, marker]`（增量 e 加入）：`marker` 為 0 或 Host 擁有的 source-failure 標記編號
   （1 `HTTP_CHALLENGE`、2 `HTTP_BLOCKED`、3 `HTTP_FORBIDDEN`、4 `HTTP_UNAVAILABLE`、5 `QUOTA_EXCEEDED`），只能搭配
-  `SCRIPT_ERROR`，其他組合兩端都拒絕。官方套件以 `throw new Error("SHINSOU_SOURCE_…")` 讓 App 顯示固定指引與復原
+  `SCRIPT_ERROR`，其他組合兩端都拒絕。社群套件以 `throw new Error("SHINSOU_SOURCE_…")` 讓 App 顯示固定指引與復原
   動作（`SourceFailureMarker.kt`）；沙箱只在丟出的值**恰好**是標記名稱時設定編號（字串，或 Error 自身的資料屬性
   `message`；不執行 getter、不檢查 Proxy），Host 再還原成同一個標記訊息。除此之外腳本文字仍不離開沙箱。
 - 單元測試含固定位元組的 golden vector，C 端 codec（增量 c）必須通過同一組向量。
@@ -972,7 +972,7 @@ S1 依相依順序切成可各自驗證的增量；每個增量完成時更新�
 
 - **JVM 測試用 transport**：不另做 in-process 的 C 綁定。協定行為由 commonTest 的「說協定的假沙箱」覆蓋，真實
   行為由 desktopTest 以子程序 pipe 驅動 `shinsou-sandbox`（`SandboxProcessTransport`），兩者都不進產品程式碼。
-- **官方 parity**（`SandboxOfficialParityTest`）：比較 Rhino（同步原版）、沙箱（同一腳本）與沙箱跑 `net.fetch`
+- **語料 parity**（`SandboxCorpusParityTest`，原名 `SandboxOfficialParityTest`）：比較 Rhino（同步原版）、沙箱（同一腳本）與沙箱跑 `net.fetch`
   改寫版。hook 鏈為 popular → details → chapters → 最後一章的 pages；結果逐項相同、請求序列相同，只有四個 hook
   都成功才算完成。失敗只比較類別（腳本錯誤／各種上限）與 source-failure 標記，因為兩個引擎的錯誤措辭不同；
   `Date.now()` 產生的時間在 10 分鐘內視為相同。S0 錄製資料含真實網站內容，只在本機執行；CI 使用不含網站內容的
@@ -1298,8 +1298,8 @@ WorkManager、資料庫或其他 App 初始化；之後若新增自訂 `Applicat
 ### 20.3 Tier 判斷與接入
 
 - `ExecutionTierResolver.resolve` 依 §10.1 的順序判斷，只用本機狀態：
-  1. 封鎖名單最先檢查，連官方套件也能封鎖。
-  2. 官方：catalog 完全符合，且發佈者是內建官方金鑰（官方 repository 仍未簽章期間，暫時也接受來自標準官方 URL 的
+  1. 封鎖名單最先檢查，連 catalog 內的套件也能封鎖。
+  2. reviewed：catalog 完全符合，且發佈者是內建金鑰（原社群 repository 仍未簽章期間，暫時也接受來自標準原社群 URL 的
      catalog 套件），回傳 `ReviewedInProcess`。
   3. 未簽章：只有開發者模式加本機來源會得到開發中的 `Sandboxed`，其餘 inert。
   4. 發佈者未信任、金鑰被替換或撤銷、artifact 被撤回、使用者未授權：inert，並帶原因。
@@ -1310,7 +1310,7 @@ WorkManager、資料庫或其他 App 初始化；之後若新增自訂 `Applicat
   `ExecutionTierResolver`，repository client 改用 `PublisherRepositoryTrustPolicy`：
   - 對應到發佈者的 URL 要求該發佈者目前的金鑰。
   - 被撤銷、被替換或被封鎖的發佈者在送出任何請求前就被拒絕。
-  - 其他 URL 沿用原本的 URL pin 與官方未簽章例外。
+  - 其他 URL 沿用原本的 URL pin 與原社群未簽章例外。
 
   因為目前沒有任何流程會寫入發佈者記錄，正式行為不變。
 - **接進 App（S5 之後，接入階段）**：
@@ -1321,7 +1321,7 @@ WorkManager、資料庫或其他 App 初始化；之後若新增自訂 `Applicat
     與舊的「未審查」同樣處理，也就是撤銷授權。
   - 用不在發佈者對應中的 URL 寫法安裝時，`publisherId` 為 null，只會被判為 UNSIGNED，永遠不會執行。
   - `SandboxOnlyScriptPluginRuntimeFactory`（取代原本的 `TieredScriptPluginRuntimeFactory`，見 §22）：
-    - 所有套件都交給沙箱，包括官方 catalog 與 ShuYue。
+    - 所有套件都交給沙箱，包括 reviewed catalog 與 ShuYue。
     - 平台沒有沙箱時一律拒絕，絕不交給 in-process 引擎。
   - 桌面版 `Main.kt` 用 `desktopSandboxRuntimeFactory`，在 macOS 與 Windows 提供 OS 隔離的 helper。
   - **新增 repository**：`inspectRepositoryKey` 走嚴格的 transport，先取得 `repo.json`，確認它能以自己出示的金鑰驗證，
@@ -1346,7 +1346,7 @@ WorkManager、資料庫或其他 App 初始化；之後若新增自訂 `Applicat
   - 確認時只信任 prompt 顯示的那把金鑰（`keyFingerprint`）。之後再檢視一次若出示了別的金鑰，舊的 prompt 就失效。
   - 連結只在加入成功、或使用者明確拒絕時才標記為已處理；連不上時會保留並再送一次。每個對話框只標記自己的那個連結。
 - **沒有發佈者的套件也能封鎖**：
-  - `PluginBlockEntry.Package` 以空的發佈者 ID 封鎖官方 catalog 與 reviewed ShuYue 套件。
+  - `PluginBlockEntry.Package` 以空的發佈者 ID 封鎖 reviewed catalog 與 reviewed ShuYue 套件。
   - 交給 ShuYue coordinator 的 runtime factory 會先檢查封鎖名單。
   - 信任狀態改變時，`reevaluateReviewedRuntimesV2()` 立即讓被封鎖的 ShuYue runtime 下線，解除封鎖後重建。
 - 以上兩項 Codex 複審 5 輪後 approve。
@@ -1419,7 +1419,7 @@ WorkManager、資料庫或其他 App 初始化；之後若新增自訂 `Applicat
 
 ## 22. 所有套件一律在沙箱執行
 
-- **決策（使用者要求）**：不再依套件區分執行引擎。官方 catalog、reviewed ShuYue 與第三方套件都在各平台的沙箱執行：
+- **決策（使用者要求）**：不再依套件區分執行引擎。reviewed catalog、reviewed ShuYue 與第三方套件都在各平台的沙箱執行：
   - macOS／Windows：OS 隔離的 shinsou-sandbox helper。
   - Android：每個套件一個 isolated process。
   - iOS：WASM 沙箱。
@@ -1445,13 +1445,13 @@ WorkManager、資料庫或其他 App 初始化；之後若新增自訂 `Applicat
 - **驗證**：
   - reviewed ShuYue 整套測試（20 項）以 Rhino 與桌面沙箱 helper 各跑一次，全部通過
     （`ProductionShuYueReviewedRuntimeV2SandboxTest`）。超過 4 MiB 的測試在沙箱中改為驗證 `LIMIT_RESULT`。
-  - 官方套件的沙箱 parity 測試（`SandboxOfficialParityTest`）與原本相同。
+  - 社群套件的沙箱 parity 測試（`SandboxCorpusParityTest`，原名 `SandboxOfficialParityTest`）與原本相同。
 
 ## 23. S6–S8 實作狀態（2026-11）
 
 本節記錄實作後的現況；與前文不同處以本節為準。
 
-- **沒有官方套件。** 所有套件（包含專案作者維護的那些）都是第三方，走同一條「發佈者簽章 → 使用者信任 → 逐項授權 → 沙箱」
+- **沒有任何享有特權的套件。** 所有套件（包含專案作者維護的那些）都是第三方，走同一條「發佈者簽章 → 使用者信任 → 逐項授權 → 沙箱」
   路徑。App 不內建發佈者金鑰、不顯示官方標章；名稱含誤導字眼一律拒絕（`PluginNamePolicy`）。
   原「reviewed in-process」層級與審核清單（`OfficialShinsouReviewedCatalog`、reviewed ShuYue）仍在程式碼中，只服務
   既有、未簽章的社群儲存庫安裝；發佈者簽章的副本一律不配對審核清單。待社群儲存庫改為簽章發佈並經過過渡版後移除。
@@ -1463,7 +1463,7 @@ WorkManager、資料庫或其他 App 初始化；之後若新增自訂 `Applicat
   `Connection` header 對所有套件一律丟棄。
   尚未取代：嗶哩漫畫（`bilimanga.manga`）的瀏覽器圖片抓取、ShuYue 憑證範圍的搬移。
 - **套件身分（取代 `SourceKey` v3 構想）：** 本機安裝鍵為 `packageId~<發佈者金鑰摘要前 16 位十六進位>`，
-  數字來源 ID 由 SHA-256 投影到 [2^62, 2^63)；原社群儲存庫網址保留裸 `packageId` 以維持既有書庫；
+  數字來源 ID 由 SHA-256 投影到 [2^62, 2^63)；原社群儲存庫網址曾保留裸 `packageId` 以維持既有書庫（2026-11-27 已移除，見文末「後續」小節）；
   開發者模式的未簽章套件為 `packageId~dev`。詳見 ADR-0001「套件身分」。
 - **更新：** 沒有要求新東西的更新自動沿用授權並通知（D4）；要求新東西的更新會先顯示權限頁（依索引的 digest），
   使用者接受前舊版持續執行；索引沒有 digest 時改走一般流程。
@@ -1479,8 +1479,8 @@ WorkManager、資料庫或其他 App 初始化；之後若新增自訂 `Applicat
 - **審核層級已移除。** `OfficialShinsouReviewedCatalog`、`ExecutionTier.ReviewedInProcess`、`InProcessScriptProvenance`、
   reviewed 網路範圍與後綴家族、以及審核清單的 trust-token 例外都已刪除。可執行的套件只剩 `ExecutionTier.Sandboxed`：
   來自已信任發佈者的簽章儲存庫，或開發者模式（本機／使用者輸入的私有 IPv4）。
-- **官方網址不再放行未簽章內容。** `OFFICIAL_SHINSOU_REPOSITORY_BASE_URL` 只剩身分用途：從它安裝的套件保留裸
-  `packageId`，D4 在使用者信任該網址的發佈者後延續原授權。Reviewed local repository 由開發者模式取代。
+- **原社群網址不再放行未簽章內容。** 歷史上曾以 `OFFICIAL_SHINSOU_REPOSITORY_BASE_URL` 保留身分用途（從它安裝的套件保留裸
+  `packageId`，D4 在使用者信任該網址的發佈者後延續原授權），該特例已於 2026-11-27 移除（見文末「後續」小節）。Reviewed local repository 由開發者模式取代。
 - **ShuYue 執行路徑已移除。** App 不再執行 `contract: "shuyue"` 的套件，儲存庫中這類項目被略過。原 ShuYue 來源以一般
   Shinsou 套件重新發佈：索引的 `sourceId` 可為小寫點分隔字串（如 `zh.wenku8`），此時必須以 `legacyLongId` 提供數字
   引擎／儲存 ID。沿用原本的 package ID、字串 source ID 與 `-91100000000000xx` 數字 ID 時，書庫列（以 `SourceKey`
@@ -1504,3 +1504,34 @@ WorkManager、資料庫或其他 App 初始化；之後若新增自訂 `Applicat
 - 為了方便把 Host 的 Cookie、密碼或其他套件的資料以「唯讀」方式暴露給第三方套件。
 - 以線上簽章的審核清單代替開放發佈（已否決）。
 - 為了保留 Android API 26–28 支援，讓多個第三方套件共用同一個 isolated process（D2 已否決）。
+
+## 25. 後續：移除原社群 repository 的特例（2026-11-27）
+
+原社群套件庫 `shinsou_plugin` 轉為私人（僅作 CI 的 parity／admission 語料，以 secret `SHINSOU_PLUGIN_READ_TOKEN` checkout），
+公開教學範例庫改為 `shinsou_plugin_example`。App 因此刪除 `OFFICIAL_SHINSOU_REPOSITORY_BASE_URL` 與其相容邏輯；本節取代 §23、§24
+中對該特例的描述（歷史敘述保留不改）：
+
+1. **sidecar 必須宣告 runtime。** 舊 URL 的 sidecar 可省略 runtime 的例外移除，所有 repository 一視同仁。
+2. **不再保留裸 install key。** 從原社群 URL 安裝的套件，有發佈者者一律使用 `packageId~<發佈者 ID 的 SHA-256 前 16 位十六進位>`；
+   只有沒有發佈者金鑰的套件仍用裸 `packageId`。
+3. **移除首次簽章更新的發佈者延續。** 原社群套件首次改為簽章更新時的發佈者延續（`legacyCommunityPublisher`）刪除。
+4. **保留舊內建種子 URL 的一次性移除。** 舊內建種子 URL（`…/shinsou_plugin/master`）仍會被移除一次，旗標
+   `plugin.repositories.remove-bundled-seed.v1` 不變；之後使用者自行加回同一網址不會再被移除。只刪除它的「官方」稱呼。
+5. **移除內建信任語意。** `PublisherVerification.OFFICIAL_BUILT_IN`、`trustBuiltIn`、`PackagePublisher.official` 一併刪除；
+   信任狀態只剩 `TOFU`／`FINGERPRINT_MATCHED`。已儲存的 `OFFICIAL_BUILT_IN` 在讀取時轉為 `FINGERPRINT_MATCHED` 並寫回。
+6. **每個 repository 各自刷新。** Browse 刷新時每個 repository 的索引有自己的 8 秒期限，最多 4 個同時抓取；
+   一個 repository 的逾時、404、無法解析或無法列出的索引只成為該 repository 的錯誤，其他照常列出。
+   發佈者文件（rotation、撤回、金鑰撤銷）依序抓取，每份各有 4 秒期限。沒抓到的文件（逾時、傳輸錯誤、無法讀取）
+   算「未解決」，不等於「沒有發佈」（404）：之後的文件仍會抓取，但 rotation 未解決時跳過金鑰撤銷（它可能出自舊金鑰，
+   要等 rotation 確定後才能驗證）；任何一份未解決，該 repository 這次的索引都不採用，不會以可能已被取代的金鑰放行安裝。
+   同一發佈者的多個鏡像逐一套用（每個發佈者一把鎖）。
+   只選一個 repository 時，先發布它的結果；其他已設定 repository 的發佈者文件隨後在背景同步（不佔用 browse 操作鎖，
+   失敗只記錄，同步期間被移除的 repository 會略過）。文件一存下就重新評估 runtime，並以獨立的工作重建畫面，
+   同步被取消也不會留下已撤回的來源。發佈者確認提示與錯誤只更新本次刷新的 repository。
+7. **重新綁定提示。** 以裸 install key 安裝的套件被移除、改由發佈者範圍的同名套件取代時，遷移畫面提示並預選替代來源。
+   判斷依已安裝的套件（含尚未授權者）：原來源必須已不存在，且恰有一個非開發者的發佈者範圍來源與它相符——v2 作品比對
+   已發佈的套件 ID 與精確來源 ID；舊版漫畫作品只記錄數字，比對來源的舊版數字 ID（`legacyLongId`，否則為數字來源 ID），
+   不比對套件。只比對 ID，不代表發佈者相同；畫面顯示的是發佈者識別碼後綴，
+   不是金鑰指紋。使用者仍須逐部搜尋、選擇並確認。
+
+測試改名：`SandboxOfficialParityTest` → `SandboxCorpusParityTest`、`OfficialShinsouCorpusAdmissionTest` → `ShinsouCorpusAdmissionTest`。

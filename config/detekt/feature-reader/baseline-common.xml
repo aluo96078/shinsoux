@@ -12,7 +12,7 @@
     <ID>CyclomaticComplexMethod:EpubRenderer.kt:private fun scanHtmlHead: HtmlHeadScan</ID>
     <ID>CyclomaticComplexMethod:EpubRenderer.kt:private fun scanHtmlTag: HtmlMarkupTag?</ID>
     <ID>CyclomaticComplexMethod:LocalArchive.kt:private fun compareNaturalPaths: Int</ID>
-    <ID>CyclomaticComplexMethod:LocalContentManager.kt:LocalContentManager$private suspend fun extractArchivePages: List&lt;LocalPagePayload&gt;</ID>
+    <ID>CyclomaticComplexMethod:LocalArchivePages.kt:internal suspend fun extractArchivePages: List&lt;LocalPagePayload&gt;</ID>
     <ID>DoubleMutabilityForCollection:EpubBrowserView.kt:EpubBrowserDocumentState$private var committedRequestsByDocument: MutableMap&lt;Int, EpubRenderRequest&gt; = linkedMapOf(initialRequest.documentIndex to initialRequest)</ID>
     <ID>DoubleMutabilityForCollection:EpubBrowserView.kt:EpubBrowserDocumentState$private var pendingRequestsByDocument: MutableMap&lt;Int, EpubRenderRequest&gt;? = null</ID>
     <ID>InstanceOfCheckForException:LocalContentManager.kt:LocalContentManager$error is LocalContentImportException</ID>
@@ -52,14 +52,12 @@
     <ID>ReturnCount:LocalContentManager.kt:LocalContentManager$override suspend fun loadReaderChapter: ReaderChapter</ID>
     <ID>ReturnCount:LocalContentManifest.kt:LocalContentManifests$private fun isStructurallyValid: Boolean</ID>
     <ID>ReturnCount:LocalContentManifest.kt:LocalContentManifests$suspend fun readValid: LocalContentManifest?</ID>
-    <ID>ReturnCount:LocalTypedContentController.kt:LocalTypedContentController$fun extensionSourceKey: dev.shinsou.kmp.domain.model.SourceKey?</ID>
-    <ID>ReturnCount:LocalTypedContentController.kt:LocalTypedContentController.TypedLocalChapterReference.Companion$fun parse: TypedLocalChapterReference?</ID>
     <ID>ReturnCount:ReaderNavigation.kt:fun Chapter.isCandidate: Boolean</ID>
     <ID>ReturnCount:ReaderNavigation.kt:public fun readerTapAction: ReaderTapAction</ID>
     <ID>ReturnCount:ReaderPositionMapping.kt:public fun readerPositionUpdateDecision: ReaderPositionUpdateDecision</ID>
     <ID>ThrowsCount:EpubSemanticDocument.kt:private suspend fun ContentBlobStore.readSemanticBodyCancellable: ByteArray</ID>
     <ID>ThrowsCount:LocalContentManager.kt:LocalContentManager$override suspend fun loadReaderChapter: ReaderChapter</ID>
-    <ID>ThrowsCount:LocalContentManager.kt:LocalContentManager$private suspend fun extractArchivePages: List&lt;LocalPagePayload&gt;</ID>
+    <ID>ThrowsCount:LocalArchivePages.kt:internal suspend fun extractArchivePages: List&lt;LocalPagePayload&gt;</ID>
     <ID>ThrowsCount:LocalContentManager.kt:LocalContentManager$private suspend fun persist: LocalImportResult</ID>
     <ID>ThrowsCount:LocalTypedContentController.kt:LocalTypedContentController$fun load: TypedReaderContentSession?</ID>
     <ID>ThrowsCount:LocalTypedContentController.kt:LocalTypedContentController$private fun Publication.toLocalTypedImport: LocalTypedImport</ID>

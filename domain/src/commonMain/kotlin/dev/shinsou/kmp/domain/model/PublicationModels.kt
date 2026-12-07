@@ -1,6 +1,9 @@
 package dev.shinsou.kmp.domain.model
 
+import dev.shinsou.kmp.domain.content.distinctBlobBytes
 import dev.shinsou.kmp.domain.content.ContentManifest
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -262,6 +265,7 @@ public enum class AcquisitionAvailability {
  * One independently addressable acquisition.  The source binding is optional because local TXT
  * and EPUB imports are first-class origins, not fake extension sources.
  */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class Acquisition(
     val id: String,
@@ -273,6 +277,22 @@ public data class Acquisition(
     val acquiredAtEpochMillis: Long? = null,
     /** Body-free compatibility metadata for an additive legacy Manga projection. */
     val legacyCompatibilityFacet: LegacyMangaCompatibilityFacetV1? = null,
+    /**
+     * Canonical JSON of the chapter-split plan a local TXT or EPUB import was cut by (docs/architecture/0009),
+     * or null for every other acquisition. Opaque to the domain: the importer owns its schema (a text
+     * plan for [AcquisitionOrigin.LocalText], an EPUB plan for [AcquisitionOrigin.LocalEpub]).
+     * Never written when null, so rows of acquisitions without a plan stay exactly as they were.
+     */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val splitPlanJson: String? = null,
+    /**
+     * What the file an image publication was made from was, when its page names alone do not say (docs/reports/0013 section 9.E): the digest of
+     * the archive's raw entry names and the page checksums, which does not depend on the code page the names were read in. Only written for an
+     * archive whose names were not UTF-8, or hold a replacement character; null for every other acquisition (and for what an earlier version
+     * imported), and then never written.
+     */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val sourceEvidence: String? = null,
 ) {
     init {
         requirePortableUuid(id, "Acquisition id")
@@ -294,6 +314,8 @@ public data class Acquisition(
         }
         rightsGrantRef?.validate()
         legacyCompatibilityFacet?.validate()
+        splitPlanJson?.let { requirePrintable(it, "Acquisition split plan", allowNewlines = true, allowBlank = false) }
+        sourceEvidence?.let { requirePrintable(it, "Acquisition source evidence", allowNewlines = false, allowBlank = false) }
         require(units.map(PublicationUnit::key).distinct().size == units.size) {
             "An acquisition cannot contain duplicate unit keys"
         }
@@ -330,6 +352,8 @@ public data class Acquisition(
         }
         rightsGrantRef?.validate()
         legacyCompatibilityFacet?.validate()
+        splitPlanJson?.let { requirePrintable(it, "Acquisition split plan", allowNewlines = true, allowBlank = false) }
+        sourceEvidence?.let { requirePrintable(it, "Acquisition source evidence", allowNewlines = false, allowBlank = false) }
         require(units.map(PublicationUnit::key).distinct().size == units.size) {
             "An acquisition cannot contain duplicate unit keys"
         }
@@ -541,3 +565,7 @@ private fun requireSafeUri(value: String, label: String) {
 private fun canonicalRemoteId(value: String): String = value
 
 private val URI_PATTERN = Regex("(?i)https?://[^\\s\\u0000-\\u001f\\u007f]+")
+
+/** The bytes of every stored manifest of this publication's units, each blob once ([distinctBlobBytes]). */
+public fun Publication.distinctBlobBytes(): Long =
+    units.flatMap { it.manifestRevisions }.distinctBlobBytes()

@@ -27,7 +27,6 @@ import dev.shinsou.kmp.plugin.storage.InMemoryPluginKeyValueStore
 import dev.shinsou.kmp.plugin.storage.InMemoryPluginPackageStore
 import dev.shinsou.kmp.plugin.storage.KeyValuePluginStorage
 import dev.shinsou.kmp.plugin.storage.KeyValuePluginTrustStore
-import dev.shinsou.kmp.plugin.trust.OFFICIAL_SHINSOU_REPOSITORY_BASE_URL
 import dev.shinsou.kmp.plugin.trust.PluginVerifier
 import dev.shinsou.kmp.plugin.trust.RepositoryTrustPolicies
 
@@ -107,7 +106,7 @@ class ExtensionRepositoryV2AdmissionTest {
 
     @Test
     fun v2IndexKeepsAllShinsouPackagesWhenSourcePolicyFieldsAreOmitted() = runTest {
-        // This mirrors the maintained shinsou_plugin index: installable Shinsou sources omit
+        // This mirrors a real-world index: installable Shinsou sources omit
         // the newer V2 content/origin declarations. Omission is a compatibility input, not a
         // reason to drop the complete Shinsou half while parsing a mixed repository.
         val body = buildString {
@@ -157,7 +156,7 @@ class ExtensionRepositoryV2AdmissionTest {
     }
 
     @Test
-    fun officialMixedV2IndexKeepsInstallableShinsouAndShuYuePartitions() = runTest {
+    fun mixedV2IndexKeepsInstallableShinsouAndShuYuePartitions() = runTest {
         // Keep this fixture in-tree instead of reading the sibling repository at test time. It
         // mirrors the maintained mixed index's important shape: 14 executable Shinsou packages,
         // two Shinsou reference packages, and four reviewed ShuYue packages (one compatibility
@@ -179,15 +178,15 @@ class ExtensionRepositoryV2AdmissionTest {
             }
             shinsouIds.forEachIndexed { index, id ->
                 separator()
-                append(officialShinsouPackageJson(id, 10_000L + index))
+                append(shinsouPackageJson(id, 10_000L + index))
             }
             referenceIds.forEachIndexed { index, id ->
                 separator()
-                append(officialReferencePackageJson(id, index))
+                append(referencePackageJson(id, index))
             }
             shuyueIds.forEachIndexed { index, id ->
                 separator()
-                append(officialShuYuePackageJson(id, index, compatibilityOnly = id == "zh.wenku8"))
+                append(shuYuePackageJson(id, index, compatibilityOnly = id == "zh.wenku8"))
             }
             append("]}")
         }
@@ -295,14 +294,20 @@ class ExtensionRepositoryV2AdmissionTest {
     }
 
     @Test
-    fun officialShinsouSidecarMayOmitRuntimeAndInheritsTheIndexRuntime() = runTest {
+    fun aSidecarThatOmitsRuntimeIsRejectedForAnyRepositoryUrl() = runTest {
         val sidecar = sidecarJson().replace("\"runtime\":\"$RUNTIME\",", "")
-        val http = HttpClient(MockEngine { respond(sidecar, HttpStatusCode.OK) })
+        val requested = mutableListOf<String>()
+        val http = HttpClient(MockEngine { request ->
+            requested += request.url.toString()
+            respond(sidecar, HttpStatusCode.OK)
+        })
         try {
-            developerClient(http).verifyPluginV2Sidecar(
-                OFFICIAL_SHINSOU_REPOSITORY_BASE_URL,
-                entry(),
-            )
+            // The URL that used to be special-cased gets no exemption: the sidecar is rejected like any other.
+            val failure = assertFailsWith<ExtensionRepositoryException.InvalidDocument> {
+                developerClient(http).verifyPluginV2Sidecar(FORMER_COMMUNITY_URL, entry())
+            }
+            assertTrue(requested.any { it.startsWith("$FORMER_COMMUNITY_URL/$SIDECAR_PATH") }, "sidecar was not requested: $requested")
+            assertTrue(failure.cause?.message.orEmpty().contains("Missing 'runtime'"), "cause: ${failure.cause}")
         } finally {
             http.close()
         }
@@ -634,7 +639,7 @@ class ExtensionRepositoryV2AdmissionTest {
         runtimePermissions = RUNTIME_PERMISSIONS,
     )
 
-    private fun officialShinsouPackageJson(id: String, sourceId: Long): String = """
+    private fun shinsouPackageJson(id: String, sourceId: Long): String = """
         {"contract":"shinsou","id":"$id","name":"$id","version":"1.0.0","versionCode":1,
          "lang":"zh","nsfw":false,"runtime":"legacy-shinsou-adapter-v2",
          "scriptUrl":"plugins/$id.js","contentKinds":["IMAGE_SEQUENCE"],
@@ -645,7 +650,7 @@ class ExtensionRepositoryV2AdmissionTest {
          "requestedHostPermissions":[],"installable":true}
     """.trimIndent()
 
-    private fun officialReferencePackageJson(id: String, offset: Int): String = """
+    private fun referencePackageJson(id: String, offset: Int): String = """
         {"contract":"shinsou","id":"$id","name":"$id","version":"1.0.0","versionCode":1,
          "lang":"all","nsfw":false,"runtime":"legacy-shinsou-adapter-v2",
          "scriptUrl":"plugins/$id.js","contentType":"manga","contentKinds":["IMAGE_SEQUENCE"],
@@ -656,7 +661,7 @@ class ExtensionRepositoryV2AdmissionTest {
          "requestedHostPermissions":[],"installable":true,"referenceOnly":true}
     """.trimIndent()
 
-    private fun officialShuYuePackageJson(id: String, offset: Int, compatibilityOnly: Boolean): String = """
+    private fun shuYuePackageJson(id: String, offset: Int, compatibilityOnly: Boolean): String = """
         {"contract":"shuyue","id":"$id","name":"$id","version":"1.0.0","versionCode":1,
          "lang":"zh","nsfw":false,"runtime":"reviewed-shuyue-adapter-v2",
          "scriptUrl":"plugins/$id.js","contentType":"novel","contentKinds":["PLAIN_TEXT"],
@@ -764,6 +769,8 @@ class ExtensionRepositoryV2AdmissionTest {
 
     private companion object {
         const val REPOSITORY_URL = "https://repo.example"
+        // The former community repository URL, kept as test data so no URL-specific exemption can return.
+        const val FORMER_COMMUNITY_URL = "https://raw.githubusercontent.com/aluo96078/shinsou_plugin/refs/heads/master"
         val REPOSITORY = ExtensionRepository(REPOSITORY_URL, "V2 repository")
         const val SHINSOU_ID = "manga.v2"
         const val SHUYUE_ID = "novel.v2"

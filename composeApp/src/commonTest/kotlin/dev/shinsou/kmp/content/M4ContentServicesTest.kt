@@ -144,6 +144,56 @@ class M4ContentServicesTest {
     }
 
     @Test
+    fun ttsSkipsTheObjectCharactersOfARichTextAndKeepsEverySegmentsPlaceInTheText() {
+        val fixture = fixture(setOf(ContentOperation.TTS))
+        val speech = RightsEnforcedTextToSpeechService(fixture.gate, RecordingSpeechEngine {})
+        fun segmentsOf(text: String) = speech.segments(
+            SpeakableTextDocument(
+                scope = fixture.readingScope,
+                resourceId = "body",
+                blockId = "paragraph-1",
+                text = text,
+                access = fixture.access,
+            ),
+            maxSegmentChars = 64,
+        )
+        val text = "Before the picture.\n" + "\uFFFC".repeat(80) + "\nAfter the picture.\n"
+        val segments = segmentsOf(text)
+
+        assertTrue(segments.none { '\uFFFC' in it.text }, segments.map { it.text }.toString())
+        assertEquals(listOf("Before the picture.", "After the picture."), segments.map { it.text.trim() })
+        assertEquals(segments.indices.toList(), segments.map { it.segmentIndex })
+        // The place of a segment is its place in the canonical text, picture characters and all.
+        assertEquals(0, (segments.first().range.start as ReadingLocator.Text).offset)
+        assertEquals(64, (segments.last().range.start as ReadingLocator.Text).offset)
+        assertEquals(text.length, (segments.last().range.end as ReadingLocator.Text).offset)
+        // Segments of nothing but pictures have nothing to say.
+        assertTrue(segmentsOf("\uFFFC".repeat(200)).isEmpty())
+    }
+
+    @Test
+    fun searchSnippetsShowAPictureOfARichTextAsAMark() {
+        val fixture = fixture(setOf(ContentOperation.SEARCH_INDEX))
+        val index = DataContentTestAccess.inMemoryFullTextIndex(fixture.gate)
+        val text = "Before the \uFFFC target word and \uFFFC after."
+        index.upsert(
+            SearchableTextDocument(
+                documentId = "rich-chapter",
+                scope = fixture.readingScope,
+                resourceId = "body",
+                blockId = "paragraph-1",
+                text = text,
+                access = fixture.access,
+            ),
+        )
+
+        val hit = index.search("target").single()
+
+        assertEquals("Before the 〔圖〕 target word and 〔圖〕 after.", hit.snippet)
+        assertEquals(text.indexOf("target"), hit.locator.offset)
+    }
+
+    @Test
     fun searchAndTtsLocatorsRetainNonZeroCanonicalBlockOffsets() {
         val fixture = fixture(setOf(ContentOperation.SEARCH_INDEX, ContentOperation.TTS))
         val blockText = "Alpha 😀 target sentence."

@@ -21,8 +21,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.shinsou.kmp.contract.ImportedDocument
+import dev.shinsou.kmp.contract.LocalBatchImportLog
 import dev.shinsou.kmp.contract.LocalTextEncoding
 import dev.shinsou.kmp.contract.LocalTextEncodingQuestion
+import dev.shinsou.kmp.contract.LocalTextSplitChoice
+import dev.shinsou.kmp.contract.LocalTextSplitQuestion
+import dev.shinsou.kmp.contract.ZipNameEncoding
 import dev.shinsou.kmp.ui.i18n.LocalShinsouStrings
 import dev.shinsou.kmp.ui.i18n.StringKey
 import dev.shinsou.kmp.ui.i18n.text
@@ -65,6 +69,53 @@ internal object LocalImportActivity {
     var encodingQuestion: PendingTextEncodingQuestion? by mutableStateOf(null)
         private set
 
+    /** The question [LocalImportSplitDialog] shows; null when the import asks nothing. */
+    var splitQuestion: PendingTextSplitQuestion? by mutableStateOf(null)
+        private set
+
+    /** What the last batch import did, shown by [LocalImportSummaryDialog] until the user closes it; null when there is nothing to tell. */
+    var summary: LocalBatchImportLog? by mutableStateOf(null)
+        private set
+
+    fun showSummary(log: LocalBatchImportLog) {
+        summary = log
+    }
+
+    fun dismissSummary() {
+        summary = null
+    }
+
+    /**
+     * The code page the user asked, from the summary, to read the names inside a ZIP with: the screen that picks files takes it
+     * ([takeNameEncodingRetry]) and opens the picker again with it. Null when nobody asked.
+     */
+    var nameEncodingRetry: ZipNameEncoding? by mutableStateOf(null)
+        private set
+
+    fun retryWithNameEncoding(encoding: ZipNameEncoding) {
+        nameEncodingRetry = encoding
+        summary = null
+    }
+
+    /** What the import that is running (or ran last) was asked with: a retry from its summary keeps them. */
+    class ImportOptions(val syncContentBodies: Boolean, val chooseTextEncoding: Boolean)
+
+    var importOptions: ImportOptions = ImportOptions(syncContentBodies = false, chooseTextEncoding = false)
+        private set
+
+    fun rememberImportOptions(syncContentBodies: Boolean, chooseTextEncoding: Boolean) {
+        importOptions = ImportOptions(syncContentBodies, chooseTextEncoding)
+    }
+
+    /** Whether the picker of a re-read of the names was asked for and has not opened yet: it is not asked for twice. */
+    var nameEncodingRetryLaunching: Boolean by mutableStateOf(false)
+
+    /** The request, let go: the picker is opening for it now. */
+    fun takeNameEncodingRetry(): ZipNameEncoding? = nameEncodingRetry.also {
+        nameEncodingRetry = null
+        nameEncodingRetryLaunching = false
+    }
+
     suspend fun <T> track(block: suspend () -> T): T {
         running = true
         try {
@@ -84,6 +135,27 @@ internal object LocalImportActivity {
             if (encodingQuestion === pending) encodingQuestion = null
         }
     }
+
+    /** Shows [question] and waits for the user's split plan; null when they cancel the import. */
+    suspend fun chooseTextSplit(question: LocalTextSplitQuestion): LocalTextSplitChoice? {
+        val pending = PendingTextSplitQuestion(question)
+        splitQuestion = pending
+        try {
+            return pending.await()
+        } finally {
+            if (splitQuestion === pending) splitQuestion = null
+        }
+    }
+}
+
+internal class PendingTextSplitQuestion(val question: LocalTextSplitQuestion) {
+    private val answer = CompletableDeferred<LocalTextSplitChoice?>()
+
+    fun answer(choice: LocalTextSplitChoice?) {
+        answer.complete(choice)
+    }
+
+    suspend fun await(): LocalTextSplitChoice? = answer.await()
 }
 
 internal class PendingTextEncodingQuestion(val question: LocalTextEncodingQuestion) {

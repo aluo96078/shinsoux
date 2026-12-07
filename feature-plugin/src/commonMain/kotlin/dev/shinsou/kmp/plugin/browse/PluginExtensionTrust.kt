@@ -51,7 +51,6 @@ internal class PluginExtensionTrust(
                         PublisherTrustStatus.KEY_REPLACED -> PublisherTrustState.KEY_REPLACED
                     },
                     fingerprintVerified = record.verification != PublisherVerification.TOFU,
-                    official = record.verification == PublisherVerification.OFFICIAL_BUILT_IN,
                     blocked = PluginBlockEntry.Publisher(record.publisherId) in blocks,
                 )
             },

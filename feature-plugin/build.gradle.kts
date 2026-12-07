@@ -110,3 +110,11 @@ if (liveBrowserImage && System.getProperty("os.name").lowercase().contains("mac"
         )
     }
 }
+
+// The sandbox corpus-parity test finds the plugin checkout through shinsou.pluginRepo; forward the same
+// -PshinsouPluginRepository the resource packaging honors (otherwise it falls back to a sibling checkout).
+providers.gradleProperty("shinsouPluginRepository").filter { it.isNotBlank() }.orNull?.let { repository ->
+    tasks.named<Test>("desktopTest") {
+        systemProperty("shinsou.pluginRepo", project.file(repository).absolutePath)
+    }
+}

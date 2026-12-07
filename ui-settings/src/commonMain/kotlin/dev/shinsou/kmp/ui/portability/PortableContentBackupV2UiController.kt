@@ -6,10 +6,14 @@ import dev.shinsou.kmp.backup.BackupV2ArchiveSource
 import dev.shinsou.kmp.backup.ByteArrayBackupV2ArchiveSource
 import dev.shinsou.kmp.backup.BackupV2CreateResult
 import dev.shinsou.kmp.backup.BackupV2EntryKind
+import dev.shinsou.kmp.backup.BackupBookWithoutText
 import dev.shinsou.kmp.backup.BackupV2Inspection
+import dev.shinsou.kmp.backup.booksWithoutText
 import dev.shinsou.kmp.backup.BackupV2OmissionReason
 import dev.shinsou.kmp.backup.DEFAULT_MAX_ARCHIVE_BYTES
 import dev.shinsou.kmp.backup.PortableContentBackupV2Service
+import dev.shinsou.kmp.contract.LocalWorkKind
+import dev.shinsou.kmp.ui.work.LocalWorkTracker
 import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.ui.settings.BinaryDocumentExportSink
 import dev.shinsou.kmp.ui.settings.BinaryDocumentExportSource
@@ -47,7 +51,13 @@ public data class PortableContentBackupV2Summary(
     val omittedByReason: Map<BackupV2OmissionReason, Int>,
     val publicationCount: Int,
     val annotationCount: Int,
+    /**
+     * The books whose text is not in the archive (it did not fit, or could not be read; docs/architecture/0011 section 3.9), biggest first,
+     * so the screen can name them: restored from it they have their details but no text until their original file is imported again.
+     */
+    val booksWithoutText: List<BackupBookWithoutText> = emptyList(),
 )
+
 
 public data class PortableContentBackupV2UiState(
     val phase: PortableContentBackupV2UiPhase = PortableContentBackupV2UiPhase.IDLE,
@@ -56,6 +66,10 @@ public data class PortableContentBackupV2UiState(
     val restoreReview: PortableContentBackupV2Summary? = null,
     val lastExport: PortableContentBackupV2Summary? = null,
     val restoreResult: PortableContentBackupV2RestoreResult? = null,
+    /** The books the restored archive had no text for: they are in the library and open nothing until their original file is imported again. */
+    val restoredWithoutText: List<BackupBookWithoutText> = emptyList(),
+    /** The user cancelled the restore before its commit: nothing changed, and the archive can be restored again. */
+    val restoreCancelled: Boolean = false,
     val failure: PortabilityUiFailure? = null,
 ) {
     public val busy: Boolean
@@ -154,7 +168,10 @@ public class DefaultPortableContentBackupV2UiController(
         )
         try {
             // The action reads the content store: never on the UI thread (R3-4).
-            val created = withContext(workDispatcher) { action.create(includeContentBlobs) }
+            // A backup of a large library takes a while: it is a long work, with its card and its cancel button.
+            val created = LocalWorkTracker.shared.runUnlessBusy(LocalWorkKind.BACKUP, null) {
+                withContext(workDispatcher) { action.create(includeContentBlobs) }
+            }
             val (inspection, encodedSize) = withContext(workDispatcher) {
                 val verified = PortableContentBackupV2Service.inspect(created.archive)
                 verified to BackupV2BinaryCodec.encodedSizeOfInspectedArchive(created.archive)
@@ -211,6 +228,7 @@ public class DefaultPortableContentBackupV2UiController(
             phase = PortableContentBackupV2UiPhase.INSPECTING,
             restoreReview = null,
             restoreResult = null,
+            restoreCancelled = false,
             failure = null,
         )
         // Cancelled, the inspection leaves the state as it found it (see finally).
@@ -235,15 +253,20 @@ public class DefaultPortableContentBackupV2UiController(
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: BackupFormatException) {
+        } catch (rejected: BackupFormatException) {
             settled = true
-            // A rejected archive is a normal user-input outcome, not an app failure.
+            // A rejected archive is a normal user-input outcome, not an app failure. One of a format this version does not know (made
+            // by a newer app) is told apart: the way out is to update, not to look for another file.
             mutableState.value = before.copy(
                 phase = PortableContentBackupV2UiPhase.IDLE,
-                failure = PortabilityUiFailure(
-                    code = "backup_v2_invalid_archive",
-                    message = "The selected content archive failed format or checksum validation.",
-                ),
+                failure = if (rejected.isNewerFormat()) {
+                    PortabilityUiFailure(code = "backup_v2_newer_format", message = NEWER_FORMAT_MESSAGE)
+                } else {
+                    PortabilityUiFailure(
+                        code = "backup_v2_invalid_archive",
+                        message = "The selected content archive failed format or checksum validation.",
+                    )
+                },
             )
         } catch (logged: Throwable) {
             settled = true
@@ -274,8 +297,11 @@ public class DefaultPortableContentBackupV2UiController(
         }
         mutableState.value = before.copy(
             phase = PortableContentBackupV2UiPhase.RESTORING,
+            restoredWithoutText = emptyList(),
+            restoreCancelled = false,
             failure = null,
         )
+        val withoutText = inspection.booksWithoutText()
         // Only restore takes this lock, and only under operationMutex: it is always free here.
         check(restoreInFlight.tryLock()) { "A content restore is already running" }
         // A confirmed restore runs to the end even if the screen that asked for it goes away: once
@@ -283,18 +309,27 @@ public class DefaultPortableContentBackupV2UiController(
         // failure, is published inside, because returning to a cancelled caller throws.
         withContext(NonCancellable + workDispatcher) {
             try {
-                val result = action.restore(inspection, source)
+                // Until its one commit a restore can be cancelled, and then nothing of it is kept; at the commit (which reports it) its card
+                // loses the cancel button. The screen going away does not cancel it: only the user's button does.
+                val result = LocalWorkTracker.shared.runUnlessBusy(LocalWorkKind.RESTORE, null) {
+                    action.restore(inspection, source)
+                }
                 releasePendingArchive()
                 mutableState.value = mutableState.value.copy(
                     phase = PortableContentBackupV2UiPhase.COMPLETE,
                     restoreReview = null,
                     restoreResult = result,
+                    restoredWithoutText = withoutText,
                     failure = null,
                 )
+            } catch (@Suppress("SwallowedException") cancelled: CancellationException) {
+                // The user cancelled before the commit: the library is as it was, what the restore had staged is gone, the archive stays to try again.
+                mutableState.value = before.copy(phase = PortableContentBackupV2UiPhase.REVIEW, restoreCancelled = true, failure = null)
             } catch (logged: Throwable) {
-                // Nothing cancels this block (NonCancellable): every throwable is a failed restore.
+                // Nothing else cancels this block (NonCancellable): every other throwable is a failed restore.
                 Log.warnKindOnly("Backup", logged) { "Restoring the content backup failed" }
                 mutableState.value = before.copy(
+                    restoreCancelled = false,
                     failure = PortabilityUiFailure(
                         code = "backup_v2_restore_failed",
                         message = "The sync-aware content restore did not commit.",
@@ -323,6 +358,15 @@ public class DefaultPortableContentBackupV2UiController(
     }
 }
 
+/** The message (English, as every authored message: [dev.shinsou.kmp.ui.i18n.authoredMessage] translates it) of an archive of a newer format. */
+internal const val NEWER_FORMAT_MESSAGE: String = "This backup was made by a newer version of Shinsou X. Update the app, then try again."
+
+/** Whether the archive was rejected for a format version this version does not know, not for being damaged. */
+internal fun BackupFormatException.isNewerFormat(): Boolean {
+    val text = message.orEmpty()
+    return "version is unsupported" in text || (text.startsWith("Unsupported") && "version" in text)
+}
+
 private fun BackupV2Inspection.toUiSummary(archiveBytes: Long): PortableContentBackupV2Summary {
     val manifest = envelope.manifest
     return PortableContentBackupV2Summary(
@@ -339,5 +383,6 @@ private fun BackupV2Inspection.toUiSummary(archiveBytes: Long): PortableContentB
             .toMap(),
         publicationCount = portableState.publications.size,
         annotationCount = portableState.annotations.size,
+        booksWithoutText = booksWithoutText(),
     )
 }

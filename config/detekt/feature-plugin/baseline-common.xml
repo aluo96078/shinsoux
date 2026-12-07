@@ -60,6 +60,7 @@
     <ID>FunctionOnlyReturningConstant:ReviewedBrowserImageTransport.kt:internal fun reviewedBrowserImagePollScript: String</ID>
     <ID>LargeClass:ExtensionContentConsumerV2.kt:ExtensionContentConsumerV2</ID>
     <ID>LargeClass:ExtensionRepositoryClient.kt:ExtensionRepositoryClient</ID>
+    <ID>LargeClass:PluginBrowseCore.kt:PluginBrowseCore</ID>
     <ID>LargeClass:PluginSystemEventDispatcher.kt:PluginSystemEventGateway : ScopedPluginSystemEventSinkAutoCloseable</ID>
     <ID>LongMethod:PluginBrowseCore.kt:PluginBrowseCore$internal suspend fun rebuildSnapshot: Unit</ID>
     <ID>LongMethod:PluginInstaller.kt:PluginInstaller$suspend fun install: ScriptPluginRuntime</ID>
@@ -149,7 +150,6 @@
     <ID>ReturnCount:PluginSystemEventDispatcher.kt:PluginSystemEventGateway$override fun submit: PluginEventReceipt</ID>
     <ID>ReturnCount:PluginSystemEventDispatcher.kt:PluginSystemEventGateway$private fun cleanupSourceMutexLocked</ID>
     <ID>ReturnCount:PluginTrustCoordinator.kt:PluginTrustCoordinator$internal suspend fun continuedGrantFor: PluginGrantSelection?</ID>
-    <ID>ReturnCount:PluginTrustCoordinator.kt:PluginTrustCoordinator$private suspend fun StoredPlugin.legacyCommunityPublisher: String?</ID>
     <ID>ReturnCount:PluginVerifier.kt:PluginVerifier.Companion$public fun isLegacyTrustValid: Boolean</ID>
     <ID>ReturnCount:PluginWebChallengeCoordinator.kt:PluginWebChallengeCoordinator$@OptIn(ExtensionImplementationApi::class) /** * ADR-0002 §6.2: the browser-challenge origins of a third-party (sandboxed) package's source: * only the browser-session origins the source declared — which the permission page showed — and * only while the user's grant includes BROWSER_CHALLENGE. Pages may load subresources from that * source's declared request origins too. Null when it may not open a challenge. */ /** * The sign-in sites a source declared for its browser challenge: where the browser may go * besides the source itself, and what those pages may load. Empty unless the challenge * itself is granted for [sourceKey]. */ private suspend fun webChallengeLoginOrigins: Pair&lt;Set&lt;String&gt;, Set&lt;String&gt;&gt;</ID>
     <ID>ReturnCount:PluginWebChallengeCoordinator.kt:PluginWebChallengeCoordinator$private suspend fun genericWebChallengeOrigins: Pair&lt;Set&lt;String&gt;, Set&lt;String&gt;&gt;?</ID>

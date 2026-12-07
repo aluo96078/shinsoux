@@ -8,6 +8,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -26,7 +27,9 @@ import androidx.compose.material.icons.outlined.MoreHoriz
 import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -304,10 +307,33 @@ private fun ShinsouAppContent(
                 }
                 if (lockState.unlocked && lifecycle == AppLifecycleState.FOREGROUND) PluginLogoutDialog(app)
                 LocalImportEncodingDialog(shown = lockState.unlocked)
+                LocalImportSplitDialog(shown = lockState.unlocked)
+                LocalImportSummaryDialog(shown = lockState.unlocked)
+                LocalImportNameEncodingRetry(
+                    actions = app.actions,
+                    start = { encoding, onPickerStarting ->
+                        val options = LocalImportActivity.importOptions
+                        startLocalImport(
+                            options.syncContentBodies, options.chooseTextEncoding, encoding, app.actions, appServices, workDispatcher, app::openManga, onPickerStarting,
+                        )
+                    },
+                    unlocked = lockState.unlocked,
+                )
+                LocalWorkLayer(unlocked = lockState.unlocked, readerOpen = readerOpen, phone = phone, hosting = appServices.longWorkHosting)
                 if (!lockState.unlocked) AppLockOverlay(app, lockState)
             }
         }
     }
+}
+
+/** A long import or maintenance shows its card after a second, above the bottom bar; it is not drawn over the reader or the lock screen. */
+@Composable
+private fun BoxScope.LocalWorkLayer(unlocked: Boolean, readerOpen: Boolean, phone: Boolean, hosting: LongWorkHosting) {
+    if (!unlocked || readerOpen) return
+    LocalWorkOverlay(
+        hosting = hosting,
+        modifier = Modifier.align(Alignment.BottomCenter).padding(start = 12.dp, end = 12.dp, bottom = if (phone) 84.dp else 12.dp),
+    )
 }
 
 /** What the shell's state holders are made from, besides the snapshot. */
@@ -351,14 +377,27 @@ private fun rememberShinsouAppState(
     val app = remember(host.repository, host.appServices) {
         // Holders may report from their work dispatcher; the snackbar is shown on the UI thread.
         val uiContext = scope.coroutineContext[ContinuationInterceptor] ?: EmptyCoroutineContext
-        val messages = AppMessages({ currentStrings.value }) { message ->
+        val messages = AppMessages(
+            { currentStrings.value },
+            actionSink = { message, actionLabel, onAction ->
+                withContext(uiContext) {
+                    val result = host.snackbar.showSnackbar(message, actionLabel, duration = SnackbarDuration.Long)
+                    if (result == SnackbarResult.ActionPerformed) onAction()
+                }
+            },
+        ) { message ->
             withContext(uiContext) { host.snackbar.showSnackbar(message) }
         }
         ShinsouAppState(
             repository = host.repository,
             appServices = host.appServices,
             autoBackupService = host.autoBackupService,
-            environment = HolderEnvironment(scope, messages, workDispatcher),
+            environment = HolderEnvironment(
+                scope,
+                messages,
+                workDispatcher,
+                host.appServices.localLibraryMaintenance?.libraryWriteDispatcher ?: workDispatcher.limitedParallelism(1),
+            ),
             start = ShellStart(
                 section = snapshot.settings.general.defaultStartingScreen,
                 appLocked = securityFeatureEnabled(

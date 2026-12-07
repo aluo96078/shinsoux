@@ -1,6 +1,10 @@
 package dev.shinsou.kmp.content.acquisition
 
+import dev.shinsou.kmp.content.blob.BlobPublishReceipt
 import dev.shinsou.kmp.content.blob.ContentBlobStore
+import dev.shinsou.kmp.domain.content.BlobRef
+import dev.shinsou.kmp.domain.content.MAX_CONTENT_METADATA_JSON_CHARS
+import kotlinx.serialization.json.Json
 import dev.shinsou.kmp.domain.content.ContentManifest
 import dev.shinsou.kmp.domain.content.ContentRepresentation
 import dev.shinsou.kmp.domain.content.MAX_STORABLE_TEXT_BLOCKS
@@ -13,6 +17,10 @@ import dev.shinsou.kmp.domain.model.PublicationUnit
 import dev.shinsou.kmp.domain.model.UnitKey
 import dev.shinsou.kmp.crypto.Sha256
 import okio.Buffer
+import dev.shinsou.kmp.domain.content.RICH_LAYOUT_MEDIA_TYPE
+import dev.shinsou.kmp.domain.content.RichTextAttachment
+import dev.shinsou.kmp.domain.content.RichTextLayout
+import dev.shinsou.kmp.domain.content.RichTextLayoutCodec
 import okio.HashingSink
 import okio.blackholeSink
 
@@ -117,13 +125,13 @@ public object StrictTextDecoder {
 }
 
 public data class TextAcquisitionPolicy(
-    val maximumSourceBytes: Long = 64L * 1024 * 1024,
+    val maximumSourceBytes: Long = LEGACY_TEXT_LIMIT_BYTES,
     /**
      * A text with more paragraphs than this gets blocks of several paragraphs. The default is
      * what a stored manifest holds; the manifest's own limit of 100,000 is more than can be stored.
      */
     val maximumBlocks: Int = MAX_STORABLE_TEXT_BLOCKS,
-    val maximumChapters: Int = 10_000,
+    val maximumChapters: Int = MAX_TEXT_SPLIT_CHAPTERS,
 ) {
     init {
         require(maximumSourceBytes > 0 && maximumSourceBytes <= Int.MAX_VALUE) {
@@ -262,6 +270,15 @@ public data class TextAcquisitionMetadata(
     val sourceEncoding: SourceTextEncoding,
     val hadByteOrderMark: Boolean,
     val chapters: List<TextChapter>,
+    /** The plan a split import cut the text by ([TextAcquisitionService.acquireSplit]); null for one unit. */
+    val splitPlan: TextSplitPlan? = null,
+    /**
+     * Chapters of a rich import (docs/architecture/0010) whose layout was cut down to fit the store's limits: they keep their
+     * blocks and pictures and lose styles, links, anchors and tables. 0 for any other import.
+     */
+    val layoutDegradedChapters: Int = 0,
+    /** Chapters of a rich import that have no layout at all (it did not fit even cut down): they read as plain text. */
+    val layoutlessChapters: Int = 0,
 ) {
     init {
         require(canonicalText.isWellFormedUtf16()) { "Canonical text is malformed" }
@@ -281,7 +298,10 @@ public class TextAcquisitionService(
     private val authorizeOfflineStore: (byteCount: Long) -> Unit = {},
     private val cancellationCheckpoint: () -> Unit = {},
 ) {
-    public fun acquire(request: TextAcquisitionRequest): ContentAcquisitionResult<TextAcquisitionMetadata> {
+    public fun acquire(request: TextAcquisitionRequest): ContentAcquisitionResult<TextAcquisitionMetadata> =
+        acquire(request, rich = null)
+
+    internal fun acquire(request: TextAcquisitionRequest, rich: RichSplitInput?): ContentAcquisitionResult<TextAcquisitionMetadata> {
         cancellationCheckpoint()
         require(request.sourceBytes.size.toLong() <= policy.maximumSourceBytes) {
             "Text source exceeds the configured size limit"
@@ -298,8 +318,41 @@ public class TextAcquisitionService(
         require(chapters.size <= policy.maximumChapters) { "Text contains too many chapters" }
 
         // Parsing and all bounded-map validation happens before this first externally visible write.
-        authorizeOfflineStore(canonicalByteSize)
-        val published = publishCanonicalText(decoded.text, canonicalByteSize)
+        val target = request.target
+        val unitKey = UnitKey(target.publicationKey, identityDeriver.unitId(target, LocalContentFormat.PLAIN_TEXT))
+        val chapterLayout = rich?.let { RichLayoutSlicer(it.book, listOf(0), listOf(unitKey.value)).slice(0) }
+        val degradation = LayoutDegradation.of(rich, listOf(chapterLayout))
+        authorizeOfflineStore(canonicalByteSize + (if (rich != null && chapterLayout != null) rich.offlineBytes(listOf(chapterLayout)) else 0L))
+        val receipts = ArrayList<BlobPublishReceipt>()
+        var done = false
+        try {
+            val published = publishCanonicalText(decoded.text, canonicalByteSize)
+            receipts += published
+            val parts = if (rich != null && chapterLayout != null) {
+                publishRich(rich, chapterLayout, target, "", HashMap(), receipts)
+            } else {
+                null
+            }
+            val result = singleUnitResult(request, decoded, published, parts, chapters, blocks, receipts, unitKey, degradation)
+            done = true
+            return result
+        } finally {
+            if (!done) blobStore.releasePendingReceipts(receipts)
+        }
+    }
+
+    @Suppress("LongParameterList") // What the one unit is made of, given where [acquire] has it.
+    private fun singleUnitResult(
+        request: TextAcquisitionRequest,
+        decoded: DecodedText,
+        published: BlobPublishReceipt,
+        rich: RichParts?,
+        chapters: List<TextChapter>,
+        blocks: List<TextBlock>,
+        receipts: List<BlobPublishReceipt>,
+        unitKey: UnitKey,
+        degradation: LayoutDegradation,
+    ): ContentAcquisitionResult<TextAcquisitionMetadata> {
         val target = request.target
         val representation = ContentRepresentation.PlainText(
             representationId = identityDeriver.representationId(target, LocalContentFormat.PLAIN_TEXT),
@@ -310,26 +363,24 @@ public class TextAcquisitionService(
             canonicalUtf16Length = decoded.text.length,
             sourceEncoding = decoded.sourceEncoding.canonicalName,
             blocks = blocks,
+            rich = rich?.attachment,
         )
         val manifest = ContentManifest(
             manifestId = identityDeriver.manifestId(
                 target,
                 LocalContentFormat.PLAIN_TEXT,
                 Sha256.hex(
-                    (published.reference.plaintextDigest + "\u0000" + decoded.sourceEncoding.canonicalName)
+                    (published.reference.plaintextDigest + "\u0000" + decoded.sourceEncoding.canonicalName + rich?.identitySuffix.orEmpty())
                         .encodeToByteArray(),
                 ),
             ),
             schemaVersion = ContentManifest.CURRENT_SCHEMA_VERSION,
             contentRevision = target.contentRevision,
             representations = listOf(representation),
-            declaredSizeBytes = published.reference.byteSize,
+            declaredSizeBytes = declaredBytes(published.reference, rich),
         )
         val unit = PublicationUnit(
-            key = UnitKey(
-                target.publicationKey,
-                identityDeriver.unitId(target, LocalContentFormat.PLAIN_TEXT),
-            ),
+            key = unitKey,
             title = target.unitTitle,
             manifestRevisions = listOf(manifest),
         )
@@ -351,9 +402,372 @@ public class TextAcquisitionService(
                 sourceEncoding = decoded.sourceEncoding,
                 hadByteOrderMark = decoded.hadByteOrderMark,
                 chapters = chapters,
+                layoutDegradedChapters = degradation.degraded,
+                layoutlessChapters = degradation.layoutless,
             ),
-            publishedBlobs = listOf(published),
+            publishedBlobs = receipts,
         )
+    }
+
+    /**
+     * [acquire] for a text cut into the chapters of [plan]: one acquisition of one unit per chapter,
+     * each with its own manifest, PlainText representation and blob, the chapter text being the
+     * canonical text from the chapter's start to the next one's (heading line included) so that the
+     * chapter texts joined are the canonical text.
+     *
+     * Identities are chapter-seeded ([LocalAcquisitionIdentityDeriver.chapterSeed]): an unchanged
+     * chapter keeps its unit id however the other chapters are cut. A plan of two or more chapters
+     * needs `request.target.stableImportId` to be [TextSplitPlan.splitImportId] of the file's own id
+     * (the caller builds the target so, since the publication key derives from it). A plan of one
+     * chapter is not a split: it is [acquire], with the identities of an unsplit import.
+     *
+     * A unit's title is its chapter's title; for a chapter with a blank title (leading text, part)
+     * it is the chapter's 1-based number as a plain string, which the UI is to replace by a localized
+     * name when it shows the chapter. Nothing is written before the whole graph is built and valid,
+     * its metadata is known to fit the store (otherwise [TextSplitTooLargeException]) and the store
+     * of all bodies is authorized once for their total size.
+     */
+    public fun acquireSplit(
+        request: TextAcquisitionRequest,
+        plan: TextSplitPlan,
+    ): ContentAcquisitionResult<TextAcquisitionMetadata> = acquireSplit(request, plan, rich = null)
+
+    internal fun acquireSplit(
+        request: TextAcquisitionRequest,
+        plan: TextSplitPlan,
+        rich: RichSplitInput?,
+    ): ContentAcquisitionResult<TextAcquisitionMetadata> {
+        cancellationCheckpoint()
+        require(request.sourceBytes.size.toLong() <= policy.maximumSourceBytes) {
+            "Text source exceeds the configured size limit"
+        }
+        val decoded = decodeSourceText(request)
+        val text = decoded.text
+        val totalBytes = text.utf8ByteSize(0, text.length, cancellationCheckpoint)
+        require(totalBytes <= policy.maximumSourceBytes) { "Canonical UTF-8 text exceeds the configured size limit" }
+        plan.validateAgainst(text, policy.maximumChapters, cancellationCheckpoint)
+        val target = request.target
+        if (plan.chapters.size == 1) return acquire(request.copy(decoded = decoded), rich)
+        require(target.stableImportId == plan.splitImportId(TextSplitPlan.baseImportId(target.stableImportId))) {
+            "A split target needs the import id of its plan"
+        }
+
+        val drafts = buildChapterDrafts(target, text, plan)
+        // Everything the stored graph holds is known before the first blob is written.
+        val placeholder = placeholderBlobRef()
+        val outlineUnits = drafts.map { draft ->
+            assembleUnit(
+                target,
+                draft,
+                decoded.sourceEncoding,
+                placeholder.copy(plaintextDigest = draft.digest, byteSize = draft.byteSize),
+            ).copy(manifestRevisions = emptyList())
+        }
+        requireGraphFitsTheStore(target, plan, outlineUnits, drafts)
+        val layouts = rich?.let { input ->
+            val slicer = RichLayoutSlicer(
+                input.book,
+                drafts.map { it.start },
+                drafts.map { identityDeriver.unitId(target, LocalContentFormat.PLAIN_TEXT, it.seed) },
+            )
+            drafts.indices.map { slicer.slice(it) }
+        }
+        authorizeOfflineStore(totalBytes + (if (rich != null && layouts != null) rich.offlineBytes(layouts) else 0L))
+        val degradation = LayoutDegradation.of(rich, layouts.orEmpty())
+
+        val receipts = ArrayList<BlobPublishReceipt>(drafts.size)
+        var done = false
+        try {
+            val textReceipts = drafts.map { draft -> publishCanonicalText(text, draft.start, draft.end, draft.byteSize).also { receipts += it } }
+            val imageReceipts = HashMap<Int, BlobPublishReceipt>()
+            val parts = drafts.indices.map { index ->
+                val chapter = layouts?.get(index)
+                if (rich != null && chapter != null) publishRich(rich, chapter, target, drafts[index].seed, imageReceipts, receipts) else null
+            }
+            val units = drafts.mapIndexed { index, draft ->
+                assembleUnit(target, draft, decoded.sourceEncoding, textReceipts[index].reference, parts[index])
+            }
+            val result = ContentAcquisitionResult(
+                publicationDraft = splitPublication(target, plan, units),
+                metadata = TextAcquisitionMetadata(
+                    canonicalText = text,
+                    sourceEncoding = decoded.sourceEncoding,
+                    hadByteOrderMark = decoded.hadByteOrderMark,
+                    chapters = drafts.map { draft ->
+                        TextChapter(
+                            chapterId = identityDeriver.chapterId(target, draft.seed),
+                            title = plan.chapters[draft.index].title,
+                            startUtf16 = draft.start,
+                            endUtf16 = draft.end,
+                            blockIds = draft.blocks.map(TextBlock::blockId),
+                        )
+                    },
+                    splitPlan = plan,
+                    layoutDegradedChapters = degradation.degraded,
+                    layoutlessChapters = degradation.layoutless,
+                ),
+                publishedBlobs = receipts,
+            )
+            done = true
+            return result
+        } finally {
+            // A failure partway (cancellation too, which goes on) gives up what was published.
+            if (!done) blobStore.releasePendingReceipts(receipts)
+        }
+    }
+
+    /**
+     * [acquireSplit] for a text too large to hold, read through [text] (a [PagedText]) (docs/architecture/0011 pass 4): the chapters of
+     * [plan] are measured, checked and authorized before anything is written, then published one at a time under
+     * identities derived from the import, so an import that was interrupted and is made again reuses the blobs the
+     * first published. [progress] hears how many chapters are published. The text is never held whole, nor are the
+     * blocks of more than one chapter.
+     */
+    @Suppress("LongParameterList") // What one publication of a large text is made of.
+    public fun acquireLargeSplit(
+        target: LocalAcquisitionTarget,
+        text: CharSequence,
+        encoding: SourceTextEncoding,
+        hadByteOrderMark: Boolean,
+        plan: TextSplitPlan,
+        progress: (chaptersDone: Int, chapterCount: Int) -> Unit = { _, _ -> },
+        reused: (reusedChapters: Int) -> Unit = {},
+    ): ContentAcquisitionResult<LargeTextAcquisitionMetadata> = acquireLargeSplit(target, text, encoding, hadByteOrderMark, plan, progress, rich = null, reused = reused)
+
+    /** [acquireLargeSplit] with the layout of a rich book too large to hold cut to the chapters ([LargeRichInput]). */
+    @Suppress("LongParameterList") // What one publication of a large text is made of.
+    internal fun acquireLargeSplit(
+        target: LocalAcquisitionTarget,
+        text: CharSequence,
+        encoding: SourceTextEncoding,
+        hadByteOrderMark: Boolean,
+        plan: TextSplitPlan,
+        progress: (chaptersDone: Int, chapterCount: Int) -> Unit,
+        rich: LargeRichInput?,
+        reused: (reusedChapters: Int) -> Unit = {},
+    ): ContentAcquisitionResult<LargeTextAcquisitionMetadata> =
+        LargeTextPublisher(blobStore, identityDeriver, authorizeOfflineStore, cancellationCheckpoint, progress, reused)
+            .acquire(target, text, encoding, hadByteOrderMark, plan, rich)
+
+    /** Where a chapter lies in the text and what its bytes are. */
+    private class ChapterSpan(val start: Int, val end: Int, val digest: String, val byteSize: Long)
+
+    private class ChapterDraft(
+        val index: Int,
+        val seed: String,
+        val span: ChapterSpan,
+        val title: String,
+        val blocks: List<TextBlock>,
+    ) {
+        val start: Int get() = span.start
+        val end: Int get() = span.end
+        val digest: String get() = span.digest
+        val byteSize: Long get() = span.byteSize
+    }
+
+    private fun buildChapterDrafts(target: LocalAcquisitionTarget, text: String, plan: TextSplitPlan): List<ChapterDraft> {
+        val occurrences = HashMap<String, Int>()
+        return plan.chapters.mapIndexed { index, chapter ->
+            cancellationCheckpoint()
+            val start = chapter.startUtf16
+            val end = plan.chapters.getOrNull(index + 1)?.startUtf16 ?: text.length
+            val digest = text.sha256Hex(start, end, cancellationCheckpoint)
+            val occurrence = occurrences[digest] ?: 0
+            occurrences[digest] = occurrence + 1
+            val seed = identityDeriver.chapterSeed(digest, occurrence)
+            ChapterDraft(
+                index = index,
+                seed = seed,
+                span = ChapterSpan(start, end, digest, text.utf8ByteSize(start, end, cancellationCheckpoint)),
+                title = chapter.title.ifBlank { (index + 1).toString() },
+                blocks = buildChapterBlocks(target, seed, text.substring(start, end)),
+            )
+        }
+    }
+
+    /** [buildBlocks] for one chapter: block offsets and ids are the chapter's own, whatever its place in the text. */
+    private fun buildChapterBlocks(target: LocalAcquisitionTarget, seed: String, chapterText: String): List<TextBlock> {
+        val paragraphs = paragraphRanges(chapterText, cancellationCheckpoint).ifEmpty { listOf(TextRange(0, 0)) }
+        val ranges = if (paragraphs.size <= policy.maximumBlocks) {
+            paragraphs
+        } else {
+            mergedBlockRanges(paragraphs, chapterHeadings(chapterText).map(ChapterHeading::start), policy.maximumBlocks)
+        }
+        require(ranges.size <= policy.maximumBlocks) { "Text contains too many locator blocks" }
+        val occurrences = HashMap<String, Int>()
+        return ranges.map { range ->
+            cancellationCheckpoint()
+            val digest = chapterText.sha256Hex(range.start, range.end, cancellationCheckpoint)
+            val occurrence = occurrences[digest] ?: 0
+            occurrences[digest] = occurrence + 1
+            TextBlock(
+                blockId = identityDeriver.blockId(target, seed, digest, occurrence),
+                startUtf16 = range.start,
+                endUtf16 = range.end,
+            )
+        }
+    }
+
+    private fun assembleUnit(
+        target: LocalAcquisitionTarget,
+        draft: ChapterDraft,
+        encoding: SourceTextEncoding,
+        blob: BlobRef,
+        rich: RichParts? = null,
+    ): PublicationUnit {
+        val representation = ContentRepresentation.PlainText(
+            representationId = identityDeriver.representationId(target, LocalContentFormat.PLAIN_TEXT, draft.seed),
+            resource = ResourceRef(
+                id = identityDeriver.resourceId(
+                    target,
+                    LocalContentFormat.PLAIN_TEXT,
+                    identityDeriver.chapterLogicalPath(draft.seed),
+                ),
+                blob = blob,
+            ),
+            canonicalUtf16Length = draft.end - draft.start,
+            sourceEncoding = encoding.canonicalName,
+            blocks = draft.blocks,
+            rich = rich?.attachment,
+        )
+        val manifest = ContentManifest(
+            manifestId = identityDeriver.manifestId(
+                target,
+                LocalContentFormat.PLAIN_TEXT,
+                Sha256.hex((blob.plaintextDigest + "\u0000" + encoding.canonicalName + rich?.identitySuffix.orEmpty()).encodeToByteArray()),
+                draft.seed,
+            ),
+            schemaVersion = ContentManifest.CURRENT_SCHEMA_VERSION,
+            contentRevision = target.contentRevision,
+            representations = listOf(representation),
+            declaredSizeBytes = declaredBytes(blob, rich),
+        )
+        return PublicationUnit(
+            key = UnitKey(target.publicationKey, identityDeriver.unitId(target, LocalContentFormat.PLAIN_TEXT, draft.seed)),
+            title = draft.title,
+            manifestRevisions = listOf(manifest),
+            ordinal = draft.index,
+        )
+    }
+
+
+    /** The text blob and what the rich attachment adds, each distinct blob once: what a manifest declares. */
+    private fun declaredBytes(text: BlobRef, rich: RichParts?): Long {
+        if (rich == null) return text.byteSize
+        return (listOf(text, rich.attachment.layout.blob) + rich.attachment.images.map { it.blob }).distinctBy(BlobRef::blobId).sumOf { it.byteSize }
+    }
+
+    /** Publishes the layout of a chapter and claims the blobs of its pictures (shared with the EPUB version of the book). */
+    @Suppress("LongParameterList") // The blobs of one chapter and the lists the others share.
+    private fun publishRich(
+        input: RichSplitInput,
+        chapter: ChapterLayout,
+        target: LocalAcquisitionTarget,
+        seed: String,
+        imageReceipts: MutableMap<Int, BlobPublishReceipt>,
+        receipts: MutableList<BlobPublishReceipt>,
+    ): RichParts {
+        val bytes = RichTextLayoutCodec.encode(chapter.layout, chapter.bookImageIndexes.size)
+        val stage = blobStore.beginStage(bytes.size.toLong(), RICH_LAYOUT_MEDIA_TYPE)
+        val receipt = try {
+            stage.append(bytes)
+            blobStore.publish(stage.seal())
+        } catch (failure: Throwable) {
+            stage.abort()
+            throw failure
+        }
+        receipts += receipt
+        val images = chapter.bookImageIndexes.map { global ->
+            imageReceipts.getOrPut(global) { input.publishImage(global).also { receipts += it } }
+            input.images[global]
+        }
+        val layoutRef = ResourceRef(
+            id = identityDeriver.resourceId(target, LocalContentFormat.PLAIN_TEXT, "layout/" + Sha256.hex(seed.encodeToByteArray()) + ".json"),
+            blob = receipt.reference,
+        )
+        val attachment = RichTextAttachment(
+            layoutSchemaVersion = RichTextLayout.RICH_LAYOUT_SCHEMA_VERSION,
+            layout = layoutRef,
+            images = images,
+            writingMode = input.book.writingMode,
+        )
+        return RichParts(attachment, "\u0000" + receipt.reference.plaintextDigest)
+    }
+
+    private fun splitPublication(target: LocalAcquisitionTarget, plan: TextSplitPlan, units: List<PublicationUnit>): Publication =
+        Publication(
+            key = target.publicationKey,
+            title = target.publicationTitle,
+            acquisitions = listOf(
+                Acquisition(
+                    id = identityDeriver.acquisitionId(target, LocalContentFormat.PLAIN_TEXT),
+                    origin = AcquisitionOrigin.LocalText,
+                    units = units,
+                    contentRevision = target.contentRevision,
+                    acquiredAtEpochMillis = target.acquiredAtEpochMillis,
+                    splitPlanJson = plan.canonicalJson(),
+                ),
+            ),
+        )
+
+    /**
+     * Throws [TextSplitTooLargeException] when what the store keeps for this split cannot fit its
+     * per-row limit: the publication outline (all units, with the plan), and the manifest of each unit.
+     * The outline is encoded exactly; a manifest is bounded by its block count (a block takes at most
+     * [MAX_BLOCK_JSON_CHARS] characters), which the policy's block limit keeps within the store's.
+     */
+    private fun requireGraphFitsTheStore(
+        target: LocalAcquisitionTarget,
+        plan: TextSplitPlan,
+        outlineUnits: List<PublicationUnit>,
+        drafts: List<ChapterDraft>,
+    ) {
+        val estimate = estimatedStoredChars(target, plan, outlineUnits, drafts)
+        if (estimate > MAX_CONTENT_METADATA_JSON_CHARS) {
+            throw TextSplitTooLargeException(estimate, MAX_CONTENT_METADATA_JSON_CHARS)
+        }
+    }
+
+    /** The largest row the split stores, in characters: a manifest, or the outline with all its units. */
+    private fun estimatedStoredChars(
+        target: LocalAcquisitionTarget,
+        plan: TextSplitPlan,
+        outlineUnits: List<PublicationUnit>,
+        drafts: List<ChapterDraft>,
+    ): Long {
+        val largestManifest = drafts.maxOf { draft ->
+            MANIFEST_JSON_OVERHEAD_CHARS + draft.blocks.size.toLong() * MAX_BLOCK_JSON_CHARS
+        }
+        // A rough bound first, so a pathological plan does not ask the encoder for a huge string.
+        val rough = plan.estimatedOutlineJsonChars()
+        cancellationCheckpoint()
+        val outlineChars = if (rough > MAX_CONTENT_METADATA_JSON_CHARS.toLong() * 2) {
+            rough
+        } else {
+            SPLIT_PERSISTENCE_JSON
+                .encodeToString(Publication.serializer(), splitPublication(target, plan, outlineUnits)).length.toLong()
+        }
+        return maxOf(largestManifest, outlineChars)
+    }
+
+    private fun placeholderBlobRef(): BlobRef = BlobRef(
+        blobId = PLACEHOLDER_BLOB_ID,
+        schemaVersion = BlobRef.CURRENT_SCHEMA_VERSION,
+        digestAlgorithm = BlobRef.SHA_256,
+        plaintextDigest = "0".repeat(64),
+        byteSize = 0,
+        mediaType = TEXT_MEDIA_TYPE,
+    )
+
+    private fun publishCanonicalText(text: String, start: Int, end: Int, byteSize: Long): BlobPublishReceipt {
+        val stage = blobStore.beginStage(byteSize, TEXT_MEDIA_TYPE)
+        return try {
+            text.forEachUtf8Chunk(start, end, cancellationCheckpoint, stage::append)
+            blobStore.publish(stage.seal())
+        } catch (failure: Throwable) {
+            stage.abort()
+            throw failure
+        }
     }
 
     /**
@@ -468,6 +882,39 @@ public class TextAcquisitionService(
     }
 }
 
+/**
+ * What a rich acquisition adds to a text one: the [book] whose layout is cut to the chapters, the resources of its
+ * pictures ([images], as the EPUB version of the same file names them, so the blobs are shared) and how to claim the
+ * blob of the picture at an index ([publishImage]).
+ */
+internal class RichSplitInput(
+    val book: RichBook,
+    val images: List<ResourceRef>,
+    val publishImage: (Int) -> BlobPublishReceipt,
+) {
+    /** The bytes the layouts and the distinct pictures of [chapters] add to what the store holds. */
+    fun offlineBytes(chapters: List<ChapterLayout?>): Long {
+        val layouts = chapters.filterNotNull().sumOf { RichTextLayoutCodec.encodedSize(it.layout).toLong() }
+        val pictures = chapters.filterNotNull().flatMap { it.bookImageIndexes }.distinct().sumOf { images[it].blob.byteSize }
+        return layouts + pictures
+    }
+}
+
+/** How many chapters of a rich import lost part of their layout to the store's limits ([TextAcquisitionMetadata]). */
+internal class LayoutDegradation(val degraded: Int, val layoutless: Int) {
+    companion object {
+        fun of(rich: RichSplitInput?, chapters: List<ChapterLayout?>): LayoutDegradation =
+            if (rich == null) {
+                LayoutDegradation(0, 0)
+            } else {
+                LayoutDegradation(chapters.count { it?.degraded == true }, chapters.count { it == null })
+            }
+    }
+}
+
+/** The attachment of a chapter, and what is added to the identity of its manifest so another layout is another manifest. */
+internal class RichParts(val attachment: RichTextAttachment, val identitySuffix: String)
+
 /** True unless this block lies wholly before [start], so no chapter from [start] on can reach it. */
 private fun TextBlock.mayOverlapFrom(start: Int): Boolean =
     if (startUtf16 == endUtf16) startUtf16 >= start else endUtf16 > start
@@ -481,7 +928,7 @@ private fun TextBlock.overlaps(start: Int, end: Int): Boolean =
  * of the most common Han characters is the likelier one; misread text is made of rare characters.
  * Only a clear lead is trusted: a short text can favour the wrong reading, so it is left to the user.
  */
-private object LegacyChineseTextDecoder {
+internal object LegacyChineseTextDecoder {
     fun decode(bytes: ByteArray, cancellationCheckpoint: () -> Unit): TextDecodingOutcome.Legacy? =
         outcomeOf(legacyReadings(bytes, cancellationCheckpoint))
 
@@ -550,7 +997,7 @@ private object LegacyChineseTextDecoder {
      * controls or modifier letters, which a legacy text read as UTF-8 scatters and real text
      * rarely has. Punctuation and symbols belong to no script.
      */
-    private fun String.mixesUnrelatedScripts(): Boolean {
+    internal fun String.mixesUnrelatedScripts(): Boolean {
         val scripts = mutableSetOf<UnicodeScriptGroup>()
         val sampleEnd = minOf(length, LEGACY_SCORE_SAMPLE_CHARS)
         for (index in 0 until sampleEnd) {
@@ -610,7 +1057,7 @@ private object LegacyChineseTextDecoder {
             }
     }
 
-    private fun String.commonHanScore(): Int {
+    internal fun String.commonHanScore(): Int {
         var score = 0
         val sampleEnd = minOf(length, LEGACY_SCORE_SAMPLE_CHARS)
         for (index in 0 until sampleEnd) {
@@ -620,7 +1067,7 @@ private object LegacyChineseTextDecoder {
     }
 
     /** At least [MOSTLY_COMMON_PERCENT] of the sampled Han characters are common ones ([score]). */
-    private fun String.isMostlyCommonHan(score: Int): Boolean {
+    internal fun String.isMostlyCommonHan(score: Int): Boolean {
         val sampleEnd = minOf(length, LEGACY_SCORE_SAMPLE_CHARS)
         var han = 0
         for (index in 0 until sampleEnd) {
@@ -641,15 +1088,15 @@ private object LegacyChineseTextDecoder {
      * GB18030 first: on a tie (a short text with none of the common characters) the far more
      * common encoding of downloaded novels wins.
      */
-    private val LEGACY_CHINESE_ENCODINGS = listOf(SourceTextEncoding.GB18030, SourceTextEncoding.BIG5)
-    private const val LEGACY_SCORE_SAMPLE_CHARS: Int = 256 * 1024
+    internal val LEGACY_CHINESE_ENCODINGS = listOf(SourceTextEncoding.GB18030, SourceTextEncoding.BIG5)
+    internal const val LEGACY_SCORE_SAMPLE_CHARS: Int = 256 * 1024
 
     /**
      * A reading is trusted without asking only with this many common characters and this many
      * times the other reading's. A real novel's right reading has thousands, its misreading few.
      */
-    private const val MIN_CONFIDENT_SCORE: Int = 64
-    private const val CONFIDENT_SCORE_RATIO: Int = 3
+    internal const val MIN_CONFIDENT_SCORE: Int = 64
+    internal const val CONFIDENT_SCORE_RATIO: Int = 3
 
     /** Real Chinese text is about half common characters; a misread, a few percent. */
     private const val MOSTLY_COMMON_PERCENT: Int = 30
@@ -694,28 +1141,48 @@ private fun previewStartOf(texts: List<String>): Int {
 
 /** [this] text from [start] on one line, for the user to tell two readings apart. */
 private fun String.previewOf(start: Int = 0): String {
-    val preview = StringBuilder()
-    if (start > 0) preview.append('…')
-    var pendingSpace = false
+    val preview = ReadingPreviewBuilder(start > 0)
     for (index in start until length) {
-        val char = this[index]
-        // Never end on half of a surrogate pair.
-        if (preview.length >= LEGACY_PREVIEW_CHARS - if (char.isHighSurrogate()) 1 else 0) break
-        if (char.isWhitespace()) {
-            pendingSpace = preview.isNotEmpty()
-        } else {
-            if (pendingSpace) preview.append(' ')
-            pendingSpace = false
-            preview.append(char)
-        }
+        if (preview.append(this[index])) break
     }
-    return preview.toString()
+    return preview.result()
 }
 
-private const val LEGACY_PREVIEW_CHARS: Int = 120
+/**
+ * [previewOf] a character at a time, for a text that is never held whole: feed it the characters
+ * from where the preview starts. [append] returns true once nothing more can change the preview.
+ */
+internal class ReadingPreviewBuilder(startsAfterLead: Boolean) {
+    private val preview = StringBuilder()
+    private var pendingSpace = false
+    private var finished = false
+
+    init {
+        if (startsAfterLead) preview.append('…')
+    }
+
+    fun append(char: Char): Boolean {
+        // Never end on half of a surrogate pair.
+        if (preview.length >= LEGACY_PREVIEW_CHARS - if (char.isHighSurrogate()) 1 else 0) finished = true
+        if (!finished) {
+            if (char.isWhitespace()) {
+                pendingSpace = preview.isNotEmpty()
+            } else {
+                if (pendingSpace) preview.append(' ')
+                pendingSpace = false
+                preview.append(char)
+            }
+        }
+        return finished || preview.length >= LEGACY_PREVIEW_CHARS
+    }
+
+    fun result(): String = preview.toString()
+}
+
+internal const val LEGACY_PREVIEW_CHARS: Int = 120
 
 /** How much of the shared text a preview keeps before the first difference, for context. */
-private const val LEGACY_PREVIEW_LEAD_CHARS: Int = 16
+internal const val LEGACY_PREVIEW_LEAD_CHARS: Int = 16
 
 /**
  * Decodes [bytes] in a legacy (non-Unicode) [encoding] with the platform's converter. Returns null
@@ -723,15 +1190,22 @@ private const val LEGACY_PREVIEW_LEAD_CHARS: Int = 16
  */
 internal expect fun platformDecodeLegacyText(bytes: ByteArray, encoding: SourceTextEncoding): String?
 
-private fun ByteArray.hasUnicodeByteOrderMark(): Boolean =
+internal fun ByteArray.hasUnicodeByteOrderMark(): Boolean =
     hasPrefix(UTF_8_BOM) || hasPrefix(UTF_16_LE_BOM) || hasPrefix(UTF_16_BE_BOM) ||
         hasPrefix(UTF_32_BE_BOM)
 
-private data class TextRange(val start: Int, val end: Int)
+internal data class TextRange(val start: Int, val end: Int)
 private data class TextLine(val start: Int, val end: Int)
 private data class ChapterHeading(val start: Int, val title: String)
 
-/** The lines of [text] recognized as chapter headings, in order. */
+/**
+ * The lines of [text] recognized as chapter headings, in order.
+ *
+ * Frozen: [mergedBlockRanges] cuts blocks at these headings, so block ids (persisted identity)
+ * and the reader's section pagination ([textChapterHeadingStarts]) depend on exactly this
+ * behaviour, false positives included. Do not improve it. The outline shown to the user is
+ * [detectTextOutline].
+ */
 private fun chapterHeadings(text: String, cancellationCheckpoint: () -> Unit): List<ChapterHeading> =
     textLines(text, cancellationCheckpoint).mapNotNull { line ->
         cancellationCheckpoint()
@@ -752,7 +1226,7 @@ private fun chapterHeadings(text: String, cancellationCheckpoint: () -> Unit): L
 public fun textChapterHeadingStarts(text: String, cancellationCheckpoint: () -> Unit = {}): List<Int> =
     chapterHeadings(text, cancellationCheckpoint).map(ChapterHeading::start)
 
-private fun paragraphRanges(
+internal fun paragraphRanges(
     text: String,
     cancellationCheckpoint: () -> Unit,
 ): List<TextRange> {
@@ -788,7 +1262,7 @@ private fun paragraphRanges(
  * the smallest that fits, give or take one within a chapter and less in a chapter shorter than
  * that. The result depends on the text alone.
  */
-private fun mergedBlockRanges(
+internal fun mergedBlockRanges(
     paragraphs: List<TextRange>,
     chapterStarts: List<Int>,
     maximumBlocks: Int,
@@ -834,7 +1308,7 @@ private fun chapterSectionSizes(paragraphs: List<TextRange>, chapterStarts: List
 }
 
 /** The fewest paragraphs per block that fit [sections] into [maximumBlocks] blocks; there are no more sections than that. */
-private fun smallestParagraphsPerBlock(sections: List<Int>, maximumBlocks: Int): Int {
+internal fun smallestParagraphsPerBlock(sections: List<Int>, maximumBlocks: Int): Int {
     fun fits(paragraphsPerBlock: Int): Boolean =
         sections.sumOf { blockCountOf(it, paragraphsPerBlock).toLong() } <= maximumBlocks
     var tooFew = 1
@@ -846,7 +1320,7 @@ private fun smallestParagraphsPerBlock(sections: List<Int>, maximumBlocks: Int):
     return enough
 }
 
-private fun blockCountOf(paragraphs: Int, paragraphsPerBlock: Int): Int =
+internal fun blockCountOf(paragraphs: Int, paragraphsPerBlock: Int): Int =
     (paragraphs + paragraphsPerBlock - 1) / paragraphsPerBlock
 
 private fun textLines(
@@ -881,12 +1355,63 @@ private fun ByteArray.decodeUtf8Strict(
     offset: Int,
     cancellationCheckpoint: () -> Unit,
 ): String {
-    val output = StringBuilder(size - offset)
+    // Sized to the text it makes, not to the bytes it is made of: CJK text is a third of its bytes in characters, and a builder of the byte
+    // count that turns to UTF-16 at its first CJK character holds 2 bytes for each byte of the file (100 MB for a 24 MiB file, beside the file).
+    val output = StringBuilder(utf16LengthOfUtf8(offset, cancellationCheckpoint))
+    decodeUtf8StrictInto(output, offset, size, cancellationCheckpoint)
+    return output.toString()
+}
+
+/**
+ * How many UTF-16 characters `this[offset, size)` makes when it is read as UTF-8, by its leading bytes: a hint for the size of the builder that
+ * reads it (the strict pass that follows is what finds a sequence that is not valid, so a count of bytes that are not UTF-8 is only a count).
+ */
+private fun ByteArray.utf16LengthOfUtf8(offset: Int, cancellationCheckpoint: () -> Unit): Int {
+    var count = 0L
+    var index = offset
+    while (index < size) {
+        if ((index - offset) % TEXT_CANCELLATION_CHECKPOINT_BYTES == 0) cancellationCheckpoint()
+        val value = this[index].toInt() and 0xff
+        count += when {
+            value < 0x80 -> 1
+            value < 0xc0 -> 0
+            value < 0xf0 -> 1
+            else -> 2
+        }
+        index++
+    }
+    return minOf(count, Int.MAX_VALUE.toLong()).toInt()
+}
+
+/** Strict UTF-8 of `this[offset, end)` appended to [output]; the whole range is complete sequences or it throws. */
+internal fun ByteArray.decodeUtf8StrictInto(
+    output: StringBuilder,
+    offset: Int,
+    end: Int,
+    cancellationCheckpoint: () -> Unit,
+) {
     var cursor = offset
     var nextCheckpoint = offset
+    while (cursor < end) {
+        if (cursor >= nextCheckpoint) {
+            cancellationCheckpoint()
+            nextCheckpoint = cursor + TEXT_CANCELLATION_CHECKPOINT_BYTES
+        }
+        val first = this[cursor].toInt() and 0xff
+        if (first <= 0x7f) {
+            output.append(first.toChar())
+            cursor++
+        } else {
+            cursor += decodeUtf8Sequence(output, first, cursor, end)
+        }
+    }
+    cancellationCheckpoint()
+}
 
+/** Decodes the multi-byte sequence led by [first] at [cursor], appends its character and returns its length. */
+private fun ByteArray.decodeUtf8Sequence(output: StringBuilder, first: Int, cursor: Int, end: Int): Int {
     fun raw(at: Int): Int {
-        require(at < size) { "UTF-8 text is truncated" }
+        require(at < end) { "UTF-8 text is truncated" }
         return this[at].toInt() and 0xff
     }
 
@@ -896,61 +1421,40 @@ private fun ByteArray.decodeUtf8Strict(
         return value and 0x3f
     }
 
-    fun appendCodePoint(value: Int) {
-        if (value <= 0xffff) {
-            output.append(value.toChar())
-        } else {
-            val supplementary = value - 0x10000
-            output.append((0xd800 + (supplementary ushr 10)).toChar())
-            output.append((0xdc00 + (supplementary and 0x3ff)).toChar())
+    val codePoint: Int
+    val length: Int
+    when {
+        first in 0xc2..0xdf -> {
+            codePoint = ((first and 0x1f) shl 6) or continuation(cursor + 1)
+            length = 2
         }
+        first in 0xe0..0xef -> {
+            val secondRaw = raw(cursor + 1)
+            require(secondRaw in 0x80..0xbf) { "UTF-8 text has an invalid continuation byte" }
+            require(first != 0xe0 || secondRaw >= 0xa0) { "UTF-8 text has an overlong sequence" }
+            require(first != 0xed || secondRaw <= 0x9f) { "UTF-8 text encodes a surrogate" }
+            codePoint = ((first and 0x0f) shl 12) or ((secondRaw and 0x3f) shl 6) or continuation(cursor + 2)
+            length = 3
+        }
+        first in 0xf0..0xf4 -> {
+            val secondRaw = raw(cursor + 1)
+            require(secondRaw in 0x80..0xbf) { "UTF-8 text has an invalid continuation byte" }
+            require(first != 0xf0 || secondRaw >= 0x90) { "UTF-8 text has an overlong sequence" }
+            require(first != 0xf4 || secondRaw <= 0x8f) { "UTF-8 text exceeds Unicode" }
+            codePoint = ((first and 0x07) shl 18) or ((secondRaw and 0x3f) shl 12) or
+                (continuation(cursor + 2) shl 6) or continuation(cursor + 3)
+            length = 4
+        }
+        else -> throw IllegalArgumentException("UTF-8 text has an invalid leading byte")
     }
-
-    while (cursor < size) {
-        if (cursor >= nextCheckpoint) {
-            cancellationCheckpoint()
-            nextCheckpoint = cursor + TEXT_CANCELLATION_CHECKPOINT_BYTES
-        }
-        val first = raw(cursor)
-        when {
-            first <= 0x7f -> {
-                output.append(first.toChar())
-                cursor++
-            }
-            first in 0xc2..0xdf -> {
-                appendCodePoint(((first and 0x1f) shl 6) or continuation(cursor + 1))
-                cursor += 2
-            }
-            first in 0xe0..0xef -> {
-                val secondRaw = raw(cursor + 1)
-                require(secondRaw in 0x80..0xbf) { "UTF-8 text has an invalid continuation byte" }
-                require(first != 0xe0 || secondRaw >= 0xa0) { "UTF-8 text has an overlong sequence" }
-                require(first != 0xed || secondRaw <= 0x9f) { "UTF-8 text encodes a surrogate" }
-                appendCodePoint(
-                    ((first and 0x0f) shl 12) or
-                        ((secondRaw and 0x3f) shl 6) or
-                        continuation(cursor + 2),
-                )
-                cursor += 3
-            }
-            first in 0xf0..0xf4 -> {
-                val secondRaw = raw(cursor + 1)
-                require(secondRaw in 0x80..0xbf) { "UTF-8 text has an invalid continuation byte" }
-                require(first != 0xf0 || secondRaw >= 0x90) { "UTF-8 text has an overlong sequence" }
-                require(first != 0xf4 || secondRaw <= 0x8f) { "UTF-8 text exceeds Unicode" }
-                appendCodePoint(
-                    ((first and 0x07) shl 18) or
-                        ((secondRaw and 0x3f) shl 12) or
-                        (continuation(cursor + 2) shl 6) or
-                        continuation(cursor + 3),
-                )
-                cursor += 4
-            }
-            else -> throw IllegalArgumentException("UTF-8 text has an invalid leading byte")
-        }
+    if (codePoint <= 0xffff) {
+        output.append(codePoint.toChar())
+    } else {
+        val supplementary = codePoint - 0x10000
+        output.append((0xd800 + (supplementary ushr 10)).toChar())
+        output.append((0xdc00 + (supplementary and 0x3ff)).toChar())
     }
-    cancellationCheckpoint()
-    return output.toString()
+    return length
 }
 
 private fun ByteArray.decodeUtf16Strict(
@@ -958,11 +1462,23 @@ private fun ByteArray.decodeUtf16Strict(
     littleEndian: Boolean,
     cancellationCheckpoint: () -> Unit,
 ): String {
-    require((size - offset) % 2 == 0) { "UTF-16 text has an incomplete code unit" }
     val output = StringBuilder((size - offset) / 2)
+    decodeUtf16StrictInto(output, offset, size, littleEndian, cancellationCheckpoint)
+    return output.toString()
+}
+
+/** The UTF-16 code units of `this[offset, end)` appended to [output]; surrogates are not paired here. */
+internal fun ByteArray.decodeUtf16StrictInto(
+    output: StringBuilder,
+    offset: Int,
+    end: Int,
+    littleEndian: Boolean,
+    cancellationCheckpoint: () -> Unit,
+) {
+    require((end - offset) % 2 == 0) { "UTF-16 text has an incomplete code unit" }
     var cursor = offset
     var nextCheckpoint = offset
-    while (cursor < size) {
+    while (cursor < end) {
         if (cursor >= nextCheckpoint) {
             cancellationCheckpoint()
             nextCheckpoint = cursor + TEXT_CANCELLATION_CHECKPOINT_BYTES
@@ -974,7 +1490,6 @@ private fun ByteArray.decodeUtf16Strict(
         cursor += 2
     }
     cancellationCheckpoint()
-    return output.toString()
 }
 
 private fun String.requireValidTextCharacters(cancellationCheckpoint: () -> Unit) {
@@ -1013,7 +1528,17 @@ private fun String.isWellFormedUtf16(): Boolean {
 }
 
 private fun String.normalizeLineEndings(cancellationCheckpoint: () -> Unit): String {
-    val output = StringBuilder(length)
+    // A text with no carriage return is its own normal form: not copied (a large text would hold itself twice, and a copy more through the builder).
+    val first = indexOf('\r')
+    if (first < 0) return this
+    // The builder is made the size of its text: a CRLF is one character of it.
+    var pairs = 0
+    var scan = first
+    while (scan >= 0) {
+        if (scan + 1 < length && this[scan + 1] == '\n') pairs++
+        scan = indexOf('\r', scan + 1)
+    }
+    val output = StringBuilder(length - pairs)
     var index = 0
     while (index < length) {
         if (index % TEXT_CANCELLATION_CHECKPOINT_CHARS == 0) cancellationCheckpoint()
@@ -1030,10 +1555,12 @@ private fun String.normalizeLineEndings(cancellationCheckpoint: () -> Unit): Str
     return output.toString()
 }
 
-private fun String.utf8ByteSize(cancellationCheckpoint: () -> Unit): Long {
+private fun String.utf8ByteSize(cancellationCheckpoint: () -> Unit): Long = utf8ByteSize(0, length, cancellationCheckpoint)
+
+internal fun String.utf8ByteSize(start: Int, end: Int, cancellationCheckpoint: () -> Unit): Long {
     var total = 0L
-    var index = 0
-    while (index < length) {
+    var index = start
+    while (index < end) {
         if (index % TEXT_CANCELLATION_CHECKPOINT_CHARS == 0) cancellationCheckpoint()
         val value = this[index]
         when {
@@ -1058,7 +1585,7 @@ private fun String.forEachUtf8Chunk(
     forEachUtf8Chunk(0, length, cancellationCheckpoint, consume)
 }
 
-private fun String.forEachUtf8Chunk(
+internal fun String.forEachUtf8Chunk(
     start: Int,
     end: Int,
     cancellationCheckpoint: () -> Unit,
@@ -1078,7 +1605,7 @@ private fun String.forEachUtf8Chunk(
     cancellationCheckpoint()
 }
 
-private fun String.sha256Hex(
+internal fun String.sha256Hex(
     start: Int,
     end: Int,
     cancellationCheckpoint: () -> Unit,
@@ -1096,7 +1623,7 @@ private fun String.sha256Hex(
     }
 }
 
-private fun String.isRangeBlank(
+internal fun String.isRangeBlank(
     start: Int,
     end: Int,
     cancellationCheckpoint: () -> Unit,
@@ -1112,24 +1639,34 @@ private fun String.isRangeBlank(
     return true
 }
 
-private fun ByteArray.hasPrefix(prefix: ByteArray): Boolean =
+internal fun ByteArray.hasPrefix(prefix: ByteArray): Boolean =
     size >= prefix.size && prefix.indices.all { index -> this[index] == prefix[index] }
 
-private val UTF_8_BOM = byteArrayOf(0xef.toByte(), 0xbb.toByte(), 0xbf.toByte())
-private val UTF_16_LE_BOM = byteArrayOf(0xff.toByte(), 0xfe.toByte())
-private val UTF_16_BE_BOM = byteArrayOf(0xfe.toByte(), 0xff.toByte())
-private val UTF_32_LE_BOM = byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0x00, 0x00)
-private val UTF_32_BE_BOM = byteArrayOf(0x00, 0x00, 0xfe.toByte(), 0xff.toByte())
+internal val UTF_8_BOM = byteArrayOf(0xef.toByte(), 0xbb.toByte(), 0xbf.toByte())
+internal val UTF_16_LE_BOM = byteArrayOf(0xff.toByte(), 0xfe.toByte())
+internal val UTF_16_BE_BOM = byteArrayOf(0xfe.toByte(), 0xff.toByte())
+internal val UTF_32_LE_BOM = byteArrayOf(0xff.toByte(), 0xfe.toByte(), 0x00, 0x00)
+internal val UTF_32_BE_BOM = byteArrayOf(0x00, 0x00, 0xfe.toByte(), 0xff.toByte())
 private val MARKDOWN_HEADING = Regex("^#{1,6}\\s+(.+?)\\s*#*$")
 private val LATIN_CHAPTER = Regex("^(?:chapter|part|book)\\s+[0-9ivxlcdm]+(?:[\\s:.-]+.*)?$", RegexOption.IGNORE_CASE)
 private val CJK_CHAPTER = Regex("^第.{1,32}[章回卷节節篇部](?:[\\s:：.-]*.*)?$")
 private const val MAX_CHAPTER_HEADING_LENGTH: Int = 160
-private const val TEXT_MEDIA_TYPE: String = "text/plain"
+internal const val TEXT_MEDIA_TYPE: String = "text/plain"
 private const val TEXT_CANCELLATION_CHECKPOINT_BYTES: Int = 64 * 1024
 private const val TEXT_CANCELLATION_CHECKPOINT_CHARS: Int = 32 * 1024
 private const val TEXT_CANCELLATION_CHECKPOINT_BLOCKS: Int = 1024
 private const val TEXT_UTF8_CHUNK_CHARS: Int = 16 * 1024
 private const val TEXT_LOGICAL_PATH: String = "body.txt"
+
+/** A block's JSON in a stored manifest takes at most 99 characters (see MAX_STORABLE_TEXT_BLOCKS). */
+internal const val MAX_BLOCK_JSON_CHARS: Int = 100
+internal const val MANIFEST_JSON_OVERHEAD_CHARS: Long = 4096
+private const val PLACEHOLDER_BLOB_ID: String = "00000000-0000-4000-8000-000000000001"
+internal val SPLIT_PERSISTENCE_JSON = Json {
+    encodeDefaults = true
+    explicitNulls = true
+    ignoreUnknownKeys = false
+}
 
 // The Unicode blocks a misread legacy Chinese text is told apart by ([LegacyChineseTextDecoder]).
 /** U+0000-U+007F: ASCII, shared by every reading. */

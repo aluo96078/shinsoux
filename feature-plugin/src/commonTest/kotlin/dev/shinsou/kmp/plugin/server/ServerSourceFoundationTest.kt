@@ -57,10 +57,10 @@ class ServerSourceIdentityTest {
         assertTrue(ServerSourceIdentity.isHostReserved("host.server.komga.$ID"))
         assertTrue(ServerSourceIdentity.isHostReserved("HOST.anything"))
         assertFalse(ServerSourceIdentity.isHostReserved("hosted.example"))
-        assertFailsWith<IllegalArgumentException> { PluginInstallKeys.installKey("host.server.opds.$ID", "sha256:publisher", false) }
-        assertFailsWith<IllegalArgumentException> { PluginInstallKeys.installKey("host.fake", null, true) }
+        assertFailsWith<IllegalArgumentException> { PluginInstallKeys.installKey("host.server.opds.$ID", "sha256:publisher") }
+        assertFailsWith<IllegalArgumentException> { PluginInstallKeys.installKey("host.fake", null) }
         assertFailsWith<IllegalArgumentException> { PluginInstallKeys.developerInstallKey("host.fake") }
-        assertEquals("hosted.example", PluginInstallKeys.installKey("hosted.example", null, false))
+        assertEquals("hosted.example", PluginInstallKeys.installKey("hosted.example", null))
     }
 
     @Test

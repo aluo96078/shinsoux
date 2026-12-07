@@ -27,6 +27,10 @@ public class SchemaTooNewException(
  * their changes.
  * [rebuildWhenNewer]: derived data (a search index) in any other format, newer or older, is
  * dropped with [drop] and created again instead of being refused or upgraded; it has no [steps].
+ * [readsUpTo]: formats above [version] this version also opens, as they are, because they differ
+ * only in what some rows may hold and this version writes them itself when it stores such a row
+ * (docs/architecture/0011 section 6.2): a database is marked with one only once it needs it, so an
+ * older app is refused only then.
  */
 @Suppress("LongParameterList") // A declaration: every parameter but the first three has a default.
 public class SchemaComponent internal constructor(
@@ -38,6 +42,7 @@ public class SchemaComponent internal constructor(
     internal val versionStore: SchemaVersionStore,
     internal val rebuildWhenNewer: Boolean = false,
     public val drop: (SqlDriver) -> Unit = {},
+    public val readsUpTo: Long = version,
 ) {
     /**
      * A component of another module records its version in the shared table (R5-1: where the
@@ -57,6 +62,7 @@ public class SchemaComponent internal constructor(
         require(version >= 1) { "Schema $name needs a version of 1 or more" }
         require(steps.keys.all { it in 2..version }) { "Schema $name has a step outside 2..$version" }
         require(!rebuildWhenNewer || steps.isEmpty()) { "Schema $name is rebuilt, not upgraded: it takes no steps" }
+        require(readsUpTo >= version && (!rebuildWhenNewer || readsUpTo == version)) { "Schema $name reads an invalid range" }
     }
 }
 
@@ -147,7 +153,9 @@ public object SchemaMigrator {
                     if (recorded == null) component.create(driver)
                     if (recorded != component.version) component.versionStore.write(driver, component.version)
                 }
-                else -> throw SchemaTooNewException(component.name, stored, component.version)
+                // A format this version marked itself when a row needed it: its tables are this version's, and it stays marked.
+                stored <= component.readsUpTo -> component.create(driver)
+                else -> throw SchemaTooNewException(component.name, stored, component.readsUpTo)
             }
         }
     }
@@ -157,7 +165,7 @@ public object SchemaMigrator {
         components.firstNotNullOfOrNull { component ->
             if (component.rebuildWhenNewer) return@firstNotNullOfOrNull null
             val stored = component.versionStore.readWithoutCreating(driver) ?: return@firstNotNullOfOrNull null
-            if (stored > component.version) SchemaTooNewException(component.name, stored, component.version) else null
+            if (stored > component.readsUpTo) SchemaTooNewException(component.name, stored, component.readsUpTo) else null
         }
 
     /**

@@ -13,8 +13,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
@@ -22,6 +24,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -62,6 +65,9 @@ import dev.shinsou.kmp.reader.ReaderTapAction
 import dev.shinsou.kmp.domain.model.ReadingLocator
 import dev.shinsou.kmp.reader.readerLogicalPageIndex
 import dev.shinsou.kmp.reader.readerPhysicalPageIndex
+import dev.shinsou.kmp.ui.i18n.LocalShinsouStrings
+import dev.shinsou.kmp.ui.i18n.StringKey
+import dev.shinsou.kmp.ui.i18n.text
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -160,6 +166,9 @@ internal fun novelTapAction(
     }
 }
 
+/** What is shown for a picture's object character where the picture itself is not (docs/architecture/0010 section 3.4). */
+private const val NOVEL_OBJECT_DISPLAY: String = "〔圖〕"
+
 internal data class NovelDisplayText(
     val value: String,
     /** For each display boundary, the matching UTF-16 offset in the source segment. */
@@ -214,6 +223,12 @@ internal fun sanitizeNovelDisplayText(source: String): NovelDisplayText {
                 }
             }
         }
+        if (source[cursor] == NOVEL_OBJECT_CHARACTER) {
+            // The place of a picture the text is shown without (a translation of a rich text): marked, so it is not a blank glyph.
+            append(NOVEL_OBJECT_DISPLAY, cursor)
+            cursor++
+            continue
+        }
         if (source[cursor] == '&') {
             val close = source.indexOf(';', startIndex = cursor + 1)
             if (close in (cursor + 2)..(cursor + 12)) {
@@ -225,7 +240,8 @@ internal fun sanitizeNovelDisplayText(source: String): NovelDisplayText {
                 }
             }
         }
-        append(source[cursor].toString(), cursor)
+        // A vertical presentation form some converters write is shown as the horizontal mark in horizontal text.
+        append((VerticalPunctuation.horizontalForm(source[cursor].code)?.toChar() ?: source[cursor]).toString(), cursor)
         cursor++
     }
     offsets += source.length
@@ -273,6 +289,30 @@ internal sealed interface NovelVisualPage {
     data class Image(
         val url: String,
         val alt: String,
+        override val sourceStartUtf16: Int,
+        override val sourceEndUtf16: Int,
+    ) : NovelVisualPage
+
+    /**
+     * A page of a text with a layout (docs/architecture/0010 section 3.6): styled text, pictures and rules from the top
+     * down. [fullPage]: the page is one picture, a plate or a cover. The pages of a section cover it, each ending
+     * where the next one starts.
+     */
+    data class Rich(
+        val items: List<RichPageItem>,
+        val fullPage: Boolean,
+        override val sourceStartUtf16: Int,
+        override val sourceEndUtf16: Int,
+    ) : NovelVisualPage
+
+    /**
+     * A page of vertical text (docs/architecture/0010 section 3.12.4): its [columns], from the right, in a page [widthPx] by
+     * [heightPx]; the glyphs in them are placed, so drawing a page is reading it.
+     */
+    data class Vertical(
+        val columns: List<VerticalColumn>,
+        val widthPx: Int,
+        val heightPx: Int,
         override val sourceStartUtf16: Int,
         override val sourceEndUtf16: Int,
     ) : NovelVisualPage
@@ -330,6 +370,14 @@ internal fun NovelReaderSurface(
     pageRequestSerial: Long,
     /** [requestedPageIndex] is the slider taken to its end, not a page turn onto the last page. */
     requestedDocumentEnd: Boolean = false,
+    /**
+     * A jump to a text position (the table of contents), in [canonicalText]; acted on whenever
+     * [offsetRequestSerial] differs from the value it had when this surface was made. It goes the
+     * way the slider's seek does, without recreating the surface: a page already measured is
+     * scrolled to, and one of a section not measured yet has its section measured on arrival.
+     */
+    requestedOffsetUtf16: Int? = null,
+    offsetRequestSerial: Long = 0L,
     /** [initialLocator] is a saved position ([dev.shinsou.kmp.domain.content.UnifiedReaderContent.initialLocatorSaved]). */
     initialLocatorSaved: Boolean = false,
     navigationAction: ReaderTapAction? = null,
@@ -341,22 +389,31 @@ internal fun NovelReaderSurface(
     modifier: Modifier = Modifier,
     remoteAssetScope: ReaderRemoteImageFetcher? = null,
     /**
+     * How [canonicalText] is drawn (docs/architecture/0010): headings, emphasis, pictures. Null for a text with no layout.
+     * A translation is shown as plain text, so it is not used while [display] is.
+     */
+    rich: RichNovelContent? = null,
+    /** The book the text belongs to is set vertically (its layout says so); the reader's "follow the book" setting follows it. */
+    bookVertical: Boolean = false,
+    /**
+     * A link of the text was tapped: [unitId] (null: this chapter) and [offset] in it. A note reference is shown in a popup,
+     * which offers the same jump to the note.
+     */
+    onRichLink: (unitId: String?, offset: Int) -> Unit = { _, _ -> },
+    /**
      * Shows this text (a translation) instead of [canonicalText]. Positions reported to the
      * callbacks and taken from [initialLocator] stay positions in [canonicalText].
      */
     display: dev.shinsou.kmp.translation.TranslationDisplayText? = null,
 ) {
     val shownText = display?.text ?: canonicalText
+    var note by remember(canonicalText) { mutableStateOf<RichNote?>(null) }
     val textMeasurer = rememberTextMeasurer(cacheSize = 32)
     val density = LocalDensity.current
-    val textStyle = MaterialTheme.typography.bodyLarge.copy(
-        fontSize = settings.novelFontSizeSp.coerceIn(12f, 36f).sp,
-        lineHeight = (
-            settings.novelFontSizeSp * settings.novelLineHeightMultiplier.coerceIn(1.15f, 2.4f)
-        ).sp,
-        letterSpacing = 0.12.sp,
-        color = NOVEL_READER_TEXT,
-    )
+    // A translation is shown horizontally (docs/architecture/0010 section 3.12.1); the text it is of is set the way the reader says.
+    val writing = rememberNovelWriting(settings, bookVertical, translating = display != null)
+    val vertical = writing.vertical
+    val textStyle = novelTextStyle(settings)
     // Offsets below are offsets in the text on screen.
     val currentSourcePosition = remember(shownText, initialLocator) {
         val sourceOffset = novelResumeOffset(
@@ -371,10 +428,7 @@ internal fun NovelReaderSurface(
 
     BoxWithConstraints(modifier.fillMaxSize().background(NOVEL_READER_BACKGROUND)) {
         val horizontalGutter = 28.dp
-        val columnWidth = minOf(
-            (maxWidth - horizontalGutter * 2).coerceAtLeast(1.dp),
-            settings.novelMaxWidthDp.coerceIn(480f, 1000f).dp,
-        )
+        val columnWidth = novelColumnWidth((maxWidth - horizontalGutter * 2).coerceAtLeast(1.dp), settings, vertical)
         val pageTextHeight = (maxHeight - 88.dp).coerceAtLeast(1.dp)
         val widthPixels = with(density) { columnWidth.roundToPx() }.coerceAtLeast(1)
         val heightPixels = with(density) { pageTextHeight.roundToPx() }.coerceAtLeast(1)
@@ -382,9 +436,19 @@ internal fun NovelReaderSurface(
             NovelPageGeometry(textMeasurer, textStyle, widthPixels, heightPixels)
         }
         val interaction = remember { NovelReaderInteraction() }
+        val offsetRequest = rememberNovelRequestMerge(pageRequestSerial, offsetRequestSerial)
+            .shownOffset(requestedOffsetUtf16, display)
+        val activeRich = rich.takeIf { display == null }
+        val richPaging = rememberRichPaging(activeRich, geometry, density)
+        val verticalPaging = rememberVerticalPaging(vertical, textMeasurer, textStyle, settings.novelLineHeightMultiplier, widthPixels, heightPixels, density)
         // A long text has nothing to show for the moment its sections are being found.
-        val shown = rememberNovelShownPages(shownText, geometry, currentSourcePosition, interaction)
-            ?: return@BoxWithConstraints
+        val shown = rememberNovelShownPages(shownText, geometry, currentSourcePosition, interaction, richPaging, verticalPaging)
+        if (shown == null) {
+            // A jump asked for before the first pages exist is where the reader opens: the layout
+            // begins at the section of the position it finds here.
+            offsetRequest?.let { currentSourcePosition.offsetUtf16 = it }
+            return@BoxWithConstraints
+        }
         val pages = shown.pages
         val locatorPage = novelPageIndexForOffset(pages, currentSourcePosition.offsetUtf16)
         // Consume a saved visual page only for this first pagination. Reflows recreate the keyed
@@ -414,33 +478,178 @@ internal fun NovelReaderSurface(
             }
         }
 
-        NovelReaderPages(
-            shown = shown,
-            shownText = shownText,
-            navigation = navigation,
-            display = display,
-            settings = settings,
-            textStyle = textStyle,
-            columnWidth = columnWidth,
-            widthPixels = widthPixels,
-            heightPixels = heightPixels,
-            initialPage = initialPage,
-            initialPageOffsetFraction = initialPageOffsetFraction,
-            currentSourcePosition = currentSourcePosition,
-            requestedPageIndex = requestedPageIndex,
-            pageRequestSerial = pageRequestSerial,
-            requestedDocumentEnd = requestedDocumentEnd,
-            navigationAction = navigationAction,
-            navigationRequestKey = navigationRequestKey,
-            remoteAssetScope = remoteAssetScope,
-            onScrollingChanged = { interaction.scrolling = it },
-            onPageChanged = onPageChanged,
-            onLocatorChanged = onLocatorChanged,
-            onNavigationBoundary = onNavigationBoundary,
-            onTapAction = onTapAction,
+        val linkHandler = rememberRichLinkHandler(activeRich, canonicalText, navigation.scope.unitId.value, onRichLink) { note = it }
+        ReaderSurfaceProviders(activeRich, linkHandler, textStyle) {
+            NovelReaderPages(
+                shown = shown,
+                shownText = shownText,
+                navigation = navigation,
+                display = display,
+                settings = writing.settings,
+                vertical = vertical,
+                textStyle = textStyle,
+                columnWidth = columnWidth,
+                widthPixels = widthPixels,
+                heightPixels = heightPixels,
+                initialPage = initialPage,
+                initialPageOffsetFraction = initialPageOffsetFraction,
+                currentSourcePosition = currentSourcePosition,
+                requestedPageIndex = requestedPageIndex,
+                // One counter for both kinds of request: the pagers act on a request when it changes.
+                pageRequestSerial = pageRequestSerial + offsetRequestSerial,
+                requestedDocumentEnd = requestedDocumentEnd,
+                offsetRequest = offsetRequest,
+                navigationAction = navigationAction,
+                navigationRequestKey = navigationRequestKey,
+                remoteAssetScope = remoteAssetScope,
+                onScrollingChanged = { interaction.scrolling = it },
+                onPageChanged = onPageChanged,
+                onLocatorChanged = onLocatorChanged,
+                onNavigationBoundary = onNavigationBoundary,
+                onTapAction = onTapAction,
+            )
+        }
+        note?.let { shownNote ->
+            RichNoteDialog(shownNote, onGo = { note = null; onRichLink(null, shownNote.offset) }, onDismiss = { note = null })
+        }
+    }
+}
+
+/** A note a tap on a note reference opened: its [text], and where it is in the chapter. */
+internal class RichNote(val text: String, val offset: Int)
+
+/**
+ * What a tap on a link of the text does: a note of this chapter is shown in a popup, any other link leaves the surface to the
+ * shell ([onRichLink]), which jumps within the chapter or opens another. Null for a text with no layout, which has no links.
+ */
+@Composable
+private fun rememberRichLinkHandler(
+    rich: RichNovelContent?,
+    canonicalText: String,
+    unitId: String,
+    onRichLink: (unitId: String?, offset: Int) -> Unit,
+    onNote: (RichNote) -> Unit,
+): ((RichLinkTarget) -> Unit)? {
+    val latestOnRichLink by rememberUpdatedState(onRichLink)
+    val latestOnNote by rememberUpdatedState(onNote)
+    return remember(rich, canonicalText, unitId) {
+        rich?.let { content ->
+            { target: RichLinkTarget ->
+                val here = target.unitId == null || target.unitId == unitId
+                val note = if (target.note && here) richNoteText(canonicalText, content.index, target.offset) else ""
+                when {
+                    note.isNotEmpty() -> latestOnNote(RichNote(note, target.offset))
+                    here -> latestOnRichLink(null, target.offset)
+                    else -> latestOnRichLink(target.unitId, target.offset)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RichNoteDialog(note: RichNote, onGo: () -> Unit, onDismiss: () -> Unit) {
+    val strings = LocalShinsouStrings.current
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(strings.text(StringKey.READER_RICH_NOTE_TITLE)) },
+        text = { Text(note.text) },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = onGo) { Text(strings.text(StringKey.READER_RICH_NOTE_GO)) }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) { Text(strings.text(StringKey.CLOSE)) }
+        },
+    )
+}
+
+/** The style the reader's text is set in: the size, line height and colour of the reader's settings. */
+@Composable
+private fun novelTextStyle(settings: ReaderSettings): TextStyle = MaterialTheme.typography.bodyLarge.copy(
+    fontSize = settings.novelFontSizeSp.coerceIn(12f, 36f).sp,
+    lineHeight = (settings.novelFontSizeSp * settings.novelLineHeightMultiplier.coerceIn(1.15f, 2.4f)).sp,
+    letterSpacing = 0.12.sp,
+    color = NOVEL_READER_TEXT,
+)
+
+/** How a text is set: vertically or not, and the settings its pages are laid out and turned by (vertical pages turn from right to left). */
+private class NovelWriting(val vertical: Boolean, val settings: ReaderSettings)
+
+@Composable
+private fun rememberNovelWriting(settings: ReaderSettings, bookVertical: Boolean, translating: Boolean): NovelWriting =
+    remember(settings, bookVertical, translating) {
+        val vertical = !translating && novelVerticalActive(settings.novelWritingMode, bookVertical)
+        // The reading mode setting itself is not changed: it comes back when the text is set horizontally again.
+        NovelWriting(vertical, if (vertical) settings.copy(readingMode = effectiveNovelReadingMode(settings.readingMode, vertical = true)) else settings)
+    }
+
+/** The width a page of text is laid out in: the room there is, and for horizontal text no more than the reading width. */
+private fun novelColumnWidth(available: Dp, settings: ReaderSettings, vertical: Boolean): Dp =
+    // The width of vertical text is the number of columns of a page, which the reading width does not limit.
+    if (vertical) available else minOf(available, settings.novelMaxWidthDp.coerceIn(480f, 1000f).dp)
+
+/** What lays a text with a layout out in pages: its index, the pixels it is laid out in, and what tells its layout from another. */
+internal class RichPaging(val index: RichLayoutIndex, val geometry: RichPageGeometry, val variant: Any)
+
+/** What lays a text out in vertical pages: the measures of the engine. */
+internal class VerticalPaging(val metrics: VerticalMetrics)
+
+@Composable
+private fun rememberVerticalPaging(
+    vertical: Boolean,
+    measurer: androidx.compose.ui.text.TextMeasurer,
+    textStyle: TextStyle,
+    lineHeightMultiplier: Float,
+    widthPixels: Int,
+    heightPixels: Int,
+    density: androidx.compose.ui.unit.Density,
+): VerticalPaging? = remember(vertical, measurer, textStyle, lineHeightMultiplier, widthPixels, heightPixels, density) {
+    if (!vertical) {
+        null
+    } else {
+        VerticalPaging(
+            verticalMetricsOf(
+                measurer = measurer,
+                textStyle = textStyle,
+                emPx = with(density) { textStyle.fontSize.toPx() },
+                lineHeightMultiplier = lineHeightMultiplier.coerceIn(1.15f, 2.4f),
+                widthPx = widthPixels,
+                heightPx = heightPixels,
+                density = density,
+            ),
         )
     }
 }
+
+@Composable
+private fun rememberRichPaging(rich: RichNovelContent?, geometry: NovelPageGeometry, density: androidx.compose.ui.unit.Density): RichPaging? =
+    remember(rich, geometry, density) {
+        rich?.let { RichPaging(it.index, RichPageGeometry(geometry, density), it.layout.textSha256) }
+    }
+
+/**
+ * Which kind of request, a page's or a text position's, was made last. The two counters of the
+ * shell are independent, and the pagers see one request stream.
+ */
+private class NovelRequestMerge(var pageSerial: Long, var offsetSerial: Long, var offsetIsLatest: Boolean = false)
+
+@Composable
+private fun rememberNovelRequestMerge(pageSerial: Long, offsetSerial: Long): NovelRequestMerge {
+    val merge = remember { NovelRequestMerge(pageSerial, offsetSerial) }
+    if (pageSerial != merge.pageSerial) {
+        merge.pageSerial = pageSerial
+        merge.offsetIsLatest = false
+    }
+    if (offsetSerial != merge.offsetSerial) {
+        merge.offsetSerial = offsetSerial
+        merge.offsetIsLatest = true
+    }
+    return merge
+}
+
+/** The jump to a text position asked for last, as a position of the text on screen; null when a page was asked for since. */
+private fun NovelRequestMerge.shownOffset(requested: Int?, display: dev.shinsou.kmp.translation.TranslationDisplayText?): Int? =
+    requested?.takeIf { offsetIsLatest }?.let { display?.toDisplay(it) ?: it }
 
 /** The pages on screen and, for a long text, the layout still measuring them. */
 private class NovelShownPages(
@@ -539,12 +748,21 @@ private fun rememberNovelShownPages(
     geometry: NovelPageGeometry,
     position: NovelSourcePosition,
     interaction: NovelReaderInteraction,
+    rich: RichPaging? = null,
+    vertical: VerticalPaging? = null,
 ): NovelShownPages? {
     if (shownText.length <= NOVEL_SECTIONED_TEXT_THRESHOLD) {
-        val pages = remember(shownText, geometry) { paginateNovelContent(shownText, geometry) }
+        val pages = remember(shownText, geometry, rich, vertical) {
+            when {
+                vertical != null && rich != null -> paginateVerticalRich(shownText, rich.index, rich.geometry, vertical.metrics)
+                vertical != null -> paginateVerticalPlain(shownText, vertical.metrics)
+                rich != null -> paginateRichNovelContent(shownText, rich.index, rich.geometry)
+                else -> paginateNovelContent(shownText, geometry)
+            }
+        }
         return NovelShownPages(pages, pagination = null)
     }
-    val pagination = rememberNovelSectionedPagination(shownText, geometry, position, interaction)
+    val pagination = rememberNovelSectionedPagination(shownText, geometry, position, interaction, rich, vertical)
     return pagination?.let { NovelShownPages(it.pages, it) }
 }
 
@@ -554,6 +772,8 @@ private fun rememberNovelSectionedPagination(
     geometry: NovelPageGeometry,
     position: NovelSourcePosition,
     interaction: NovelReaderInteraction,
+    rich: RichPaging?,
+    vertical: VerticalPaging?,
     workDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ): NovelSectionedPagination? {
     // Finding the chapters reads the whole text: off the main thread, which only measures.
@@ -570,12 +790,21 @@ private fun rememberNovelSectionedPagination(
         }
     }
     // A new geometry is a new layout, begun at the section the reader is in.
-    val pagination = remember(sections, geometry) {
+    val pagination = remember(sections, geometry, rich, vertical) {
         sections?.let { found ->
             NovelSectionedPagination(
                 text = shownText,
                 sectionStarts = found.starts,
-                layout = { sectionText, sourceOffset -> MeasuredNovelPageSteps(sectionText, sourceOffset, geometry, quickBreaks = true) },
+                layout = when {
+                    vertical != null && rich != null -> NovelSectionLayout { sectionText, sourceOffset ->
+                        VerticalRichPageSteps(shownText, rich.index, sourceOffset, sourceOffset + sectionText.length, rich.geometry, vertical.metrics)
+                    }
+                    vertical != null -> NovelSectionLayout { sectionText, sourceOffset -> VerticalPlainPageSteps(sectionText, sourceOffset, vertical.metrics) }
+                    rich != null -> NovelSectionLayout { sectionText, sourceOffset ->
+                        RichNovelPageSteps(shownText, rich.index, sourceOffset, sourceOffset + sectionText.length, rich.geometry)
+                    }
+                    else -> NovelSectionLayout { sectionText, sourceOffset -> MeasuredNovelPageSteps(sectionText, sourceOffset, geometry, quickBreaks = true) }
+                },
                 focusOffsetUtf16 = position.offsetUtf16,
                 rememberedCounts = NovelPageCountMemory.countsFor(
                     key = NovelPageCountKey(
@@ -585,6 +814,7 @@ private fun rememberNovelSectionedPagination(
                         // sp become pixels by these: another font scale or display is another layout.
                         density = density.density to density.fontScale,
                         layoutDirection = layoutDirection,
+                        variant = if (vertical != null) "vertical:${rich?.variant}" else rich?.variant,
                     ),
                     sections = found.starts.size,
                 ),
@@ -609,6 +839,8 @@ private data class NovelPageCountKey(
     /** The density and font scale sp are resolved with. */
     val density: Pair<Float, Float>,
     val layoutDirection: LayoutDirection,
+    /** What tells the layout of a rich text from the plain text's (and from another layout of the same text); null for plain text. */
+    val variant: Any? = null,
 )
 
 /** Time per frame given to measuring the rest of a long text while its reader is idle. */
@@ -656,6 +888,8 @@ private fun requestedNovelPage(
     currentSourcePosition: NovelSourcePosition,
     /** The page asked for in the numbering shown, which can tell a section's pages apart where the list cannot. */
     requestedShownIndex: Int?,
+    /** The text position (of the text on screen) the request is for, when it is a jump to one. */
+    requestedOffset: Int? = null,
 ): Int? {
     val pagination = shown.pagination ?: return requestedPageIndex
     // A request older than this layout has been acted on already.
@@ -666,7 +900,12 @@ private fun requestedNovelPage(
     // more pages than placeholders, and the one asked for is found among them in proportion.
     val within = requestedShownIndex?.let { shown.numbering?.positionInSection(it) }
     LaunchedEffect(pagination, pageRequestSerial) {
-        if (pending != null) {
+        if (pending != null && requestedOffset != null) {
+            // A jump to a position in a section not measured yet: measure it and publish, and the
+            // readers are recreated at the position itself, not at its page's proportional guess.
+            currentSourcePosition.offsetUtf16 =
+                novelOffsetJumpLanding(pagination, pending, requestedOffset, currentSourcePosition.offsetUtf16)
+        } else if (pending != null) {
             currentSourcePosition.offsetUtf16 = pagination.arrive(
                 page = pending,
                 fromOffsetUtf16 = currentSourcePosition.offsetUtf16,
@@ -680,6 +919,23 @@ private fun requestedNovelPage(
     return if (pending != null) null else requestedPageIndex
 }
 
+/**
+ * Where a jump to [requestedOffset], which lies in the unmeasured section of [pending], lands. The
+ * section is measured and published ([NovelSectionedPagination.reveal]), but the offset it returns
+ * is an estimate of an arrival page (a backward arrival is the section's last page), so it is used
+ * only when the section holds nothing to show and was passed over; otherwise the reader lands on
+ * the requested offset itself, which is on one of the section's measured pages.
+ */
+internal fun novelOffsetJumpLanding(
+    pagination: NovelSectionedPagination,
+    pending: NovelVisualPage.Pending,
+    requestedOffset: Int,
+    fromOffsetUtf16: Int,
+): Int {
+    val revealed = pagination.reveal(pending, backward = pending.sourceStartUtf16 < fromOffsetUtf16)
+    return if (pagination.hasMeasuredPagesAt(requestedOffset)) requestedOffset else revealed
+}
+
 /** The pages of one paginated text, read continuously or paged; rebuilt whenever the text or its layout changes. */
 @Composable
 private fun NovelReaderPages(
@@ -688,6 +944,7 @@ private fun NovelReaderPages(
     navigation: PlainTextNavigation,
     display: dev.shinsou.kmp.translation.TranslationDisplayText?,
     settings: ReaderSettings,
+    vertical: Boolean,
     textStyle: TextStyle,
     columnWidth: Dp,
     widthPixels: Int,
@@ -698,6 +955,7 @@ private fun NovelReaderPages(
     requestedPageIndex: Int?,
     pageRequestSerial: Long,
     requestedDocumentEnd: Boolean,
+    offsetRequest: Int?,
     navigationAction: ReaderTapAction?,
     navigationRequestKey: Long,
     remoteAssetScope: ReaderRemoteImageFetcher?,
@@ -712,11 +970,16 @@ private fun NovelReaderPages(
     val reports = rememberNumberedPageReports(shown, onPageChanged, onLocatorChanged)
     val pagerRequestedPageIndex = requestedNovelPage(
         shown,
-        shown.listIndexOfRequest(requestedPageIndex, requestedDocumentEnd, reports.currentListIndex()),
+        if (offsetRequest != null) {
+            novelPageIndexForOffset(pages, offsetRequest)
+        } else {
+            shown.listIndexOfRequest(requestedPageIndex, requestedDocumentEnd, reports.currentListIndex())
+        },
         pageRequestSerial,
-        requestedDocumentEnd,
+        requestedDocumentEnd && offsetRequest == null,
         currentSourcePosition,
-        requestedPageIndex,
+        requestedPageIndex.takeIf { offsetRequest == null },
+        offsetRequest,
     )
     key(
         navigation.scope,
@@ -726,6 +989,7 @@ private fun NovelReaderPages(
         settings.novelFontSizeSp,
         settings.novelLineHeightMultiplier,
         settings.readingMode,
+        vertical,
         pages.size,
         // A long text's pages are replaced as they are measured: each list is another document too.
         shown.generation,
@@ -744,6 +1008,7 @@ private fun NovelReaderPages(
                 navigationRequestKey = navigationRequestKey,
                 animatePageTransitions = settings.animatePageTransitions,
                 readingMode = settings.readingMode,
+                vertical = vertical,
                 columnWidth = columnWidth,
                 textStyle = textStyle,
                 remoteAssetScope = remoteAssetScope,
@@ -898,6 +1163,7 @@ private fun ContinuousNovelReader(
     navigationRequestKey: Long,
     animatePageTransitions: Boolean,
     readingMode: ReadingMode,
+    vertical: Boolean,
     columnWidth: Dp,
     textStyle: TextStyle,
     remoteAssetScope: ReaderRemoteImageFetcher?,
@@ -1056,6 +1322,33 @@ private fun ContinuousNovelReader(
             viewports.flush(latestOnViewportChanged)
         }
     }
+    if (vertical) {
+        // Vertical text scrolls sideways, the first page at the right: a band of columns that goes on to the left.
+        LazyRow(
+            state = listState,
+            reverseLayout = true,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(vertical = 44.dp)
+                .novelTapZones(ReadingMode.PAGER_RTL, onTapAction),
+            contentPadding = PaddingValues(horizontal = 28.dp),
+        ) {
+            itemsIndexed(pages, key = { index, page -> "${page.sourceStartUtf16}:$index:${novelPageKind(page)}" }) { _, page ->
+                NovelPage(
+                    page = page,
+                    columnWidth = columnWidth,
+                    textStyle = textStyle,
+                    remoteAssetScope = remoteAssetScope,
+                    modifier = if (page is NovelVisualPage.Pending) {
+                        Modifier.fillParentMaxWidth().fillParentMaxHeight()
+                    } else {
+                        Modifier.fillParentMaxHeight().width(columnWidth)
+                    },
+                )
+            }
+        }
+        return
+    }
     LazyColumn(
         state = listState,
         modifier = Modifier
@@ -1063,17 +1356,7 @@ private fun ContinuousNovelReader(
             .novelTapZones(readingMode, onTapAction),
         contentPadding = PaddingValues(vertical = 44.dp),
     ) {
-        itemsIndexed(
-            pages,
-            key = { index, page ->
-                val kind = when (page) {
-                    is NovelVisualPage.Text -> "text"
-                    is NovelVisualPage.Image -> "image"
-                    is NovelVisualPage.Pending -> "pending"
-                }
-                "${page.sourceStartUtf16}:$index:$kind"
-            },
-        ) { _, page ->
+        itemsIndexed(pages, key = { index, page -> "${page.sourceStartUtf16}:$index:${novelPageKind(page)}" }) { _, page ->
             NovelPage(
                 page = page,
                 columnWidth = columnWidth,
@@ -1088,6 +1371,14 @@ private fun ContinuousNovelReader(
             )
         }
     }
+}
+
+private fun novelPageKind(page: NovelVisualPage): String = when (page) {
+    is NovelVisualPage.Text -> "text"
+    is NovelVisualPage.Image -> "image"
+    is NovelVisualPage.Rich -> "rich"
+    is NovelVisualPage.Vertical -> "vertical"
+    is NovelVisualPage.Pending -> "pending"
 }
 
 @Composable
@@ -1440,6 +1731,8 @@ private fun NovelPage(
                     .heightIn(min = 120.dp, max = 680.dp)
                     .padding(vertical = 12.dp),
             )
+            is NovelVisualPage.Rich -> RichNovelPage(page, columnWidth)
+            is NovelVisualPage.Vertical -> VerticalNovelPage(page, textStyle)
             // Blank until its section is measured, which arriving here has just asked for.
             is NovelVisualPage.Pending -> Unit
         }

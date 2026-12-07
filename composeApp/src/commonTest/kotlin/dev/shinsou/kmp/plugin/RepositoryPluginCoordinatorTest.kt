@@ -239,7 +239,7 @@ class RepositoryPluginCoordinatorTest {
         val chaptersBefore = repository.currentSnapshot.chapters
         source.refuseMigrationList = true
         assertFailsWith<IllegalArgumentException> {
-            coordinator.migrate(mangaId, BrowseManga(source.id, "/other", "Other"))
+            coordinator.migrate(mangaId, BrowseManga(source.id, "/other", "Other")) { commit -> commit() }
         }
         assertEquals(chaptersBefore, repository.currentSnapshot.chapters)
 

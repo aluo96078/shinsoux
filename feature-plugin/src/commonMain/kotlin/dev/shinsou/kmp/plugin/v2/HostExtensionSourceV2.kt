@@ -3,11 +3,26 @@ package dev.shinsou.kmp.plugin.v2
 
 // R4-4 (docs/architecture/0006): moved out of ExtensionV2Contracts.kt without changing it.
 
+/** A source adapter whose wrapper is rebuilt per lookup but which fronts one stable runtime object. */
+internal interface RuntimeIdentifiedExtensionSourceV2 {
+    val runtimeIdentity: Any
+}
+
 @OptIn(ExtensionImplementationApi::class)
 public class HostExtensionSourceV2 internal constructor(
     public val descriptor: SourceDescriptorV2,
     private val implementation: ExtensionSourceV2,
 ) {
+    /**
+     * The live runtime object behind this wrapper. A wrapper is rebuilt on every lookup, so two
+     * lookups are the same runtime only when this identity is the same object; a package update
+     * or a reload of its runtime changes it.
+     */
+    private val runtimeIdentity: Any
+        get() = (implementation as? RuntimeIdentifiedExtensionSourceV2)?.runtimeIdentity ?: implementation
+
+    internal fun sameRuntimeAs(other: HostExtensionSourceV2): Boolean = runtimeIdentity === other.runtimeIdentity
+
     public suspend fun <T> withUserInteractionContext(block: suspend () -> T): T =
         (implementation as? UserInteractionScopedExtensionSourceV2)?.withUserInteractionContext(block) ?: block()
     public fun setHostUiAvailable(available: Boolean) {

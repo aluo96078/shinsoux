@@ -34,6 +34,8 @@ import dev.shinsou.kmp.plugin.contracts.BrowseCallbacks
 import dev.shinsou.kmp.contract.ContentCallbacks
 import dev.shinsou.kmp.contract.ImportedDocument
 import dev.shinsou.kmp.contract.ImportedDocumentLimits
+import dev.shinsou.kmp.contract.PickedDocument
+import dev.shinsou.kmp.contract.readOrThrow
 import dev.shinsou.kmp.ui.settings.PlatformSecurityCapabilities
 import dev.shinsou.kmp.ui.reader.ReaderVolumeKeyEvent
 import dev.shinsou.kmp.ui.reader.ReaderVolumeKeyEventSink
@@ -62,7 +64,7 @@ internal interface AndroidDocumentLauncher {
     suspend fun export(name: String, contents: ByteArray): Boolean
     suspend fun export(name: String, source: BinaryDocumentExportSource): Boolean
     suspend fun import(extensions: Set<String>, limits: ImportedDocumentLimits): ImportedDocument?
-    suspend fun pickMany(extensions: Set<String>, limits: ImportedDocumentLimits): List<ImportedDocument>
+    suspend fun pickMany(extensions: Set<String>, limits: ImportedDocumentLimits): List<PickedDocument>
 }
 
 internal class AndroidAppServices(
@@ -77,6 +79,7 @@ internal class AndroidAppServices(
     override val browse: BrowseCallbacks = BrowseCallbacks.None,
     override val content: ContentCallbacks = ContentCallbacks.None,
     override val contentFeatures: ContentFeatures? = null,
+    override val localLibraryMaintenance: dev.shinsou.kmp.contract.LocalLibraryMaintenance? = null,
     override val mangaTranslation: dev.shinsou.kmp.manga.MangaTranslation? = null,
     override val appUpdates: dev.shinsou.kmp.update.AppUpdateChecker? = null,
     override val tracking: TrackingCoordinator? = null,
@@ -200,7 +203,12 @@ internal class AndroidAppServices(
     override suspend fun pickLocalFiles(
         acceptedExtensions: Set<String>,
         limits: ImportedDocumentLimits,
-    ): List<ImportedDocument> = documentLauncher.pickMany(acceptedExtensions, limits)
+    ): List<ImportedDocument> = pickLocalFileResults(acceptedExtensions, limits).readOrThrow()
+
+    override suspend fun pickLocalFileResults(
+        acceptedExtensions: Set<String>,
+        limits: ImportedDocumentLimits,
+    ): List<PickedDocument> = documentLauncher.pickMany(acceptedExtensions, limits)
 
     override fun setKeepScreenOn(enabled: Boolean) {
         if (enabled) activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -292,6 +300,9 @@ internal class AndroidAppServices(
             .recoverCatching { activity.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
             .onFailure { Log.warn("Platform", it) { "Opening the battery optimisation settings failed" } }
     }
+
+    /** A long import goes on in a foreground service when the user leaves ([AndroidLocalWorkService]). */
+    override val longWorkHosting: dev.shinsou.kmp.ui.LongWorkHosting = dev.shinsou.kmp.ui.LongWorkHosting.CONTINUES_IN_BACKGROUND
 
     override fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

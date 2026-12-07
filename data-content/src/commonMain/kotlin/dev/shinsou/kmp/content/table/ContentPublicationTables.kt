@@ -1,8 +1,12 @@
 package dev.shinsou.kmp.content.table
 
+import dev.shinsou.kmp.content.PublicationUnitRead
 import dev.shinsou.kmp.content.schema.TABLE_ACQUISITIONS
 import dev.shinsou.kmp.content.schema.TABLE_ACQUISITION_RIGHTS
+import dev.shinsou.kmp.content.acquisition.splitPlanJsonCarriesTitleHint
+import dev.shinsou.kmp.content.schema.SOURCE_EVIDENCE_FORMAT_SQL
 import dev.shinsou.kmp.content.schema.TABLE_PUBLICATIONS
+import dev.shinsou.kmp.content.schema.TABLE_SOURCE_EVIDENCE
 import dev.shinsou.kmp.content.schema.TABLE_UNITS
 import dev.shinsou.kmp.content.schema.TABLE_WORK_LINKS
 import dev.shinsou.kmp.content.transaction.ContentPublicationMutation
@@ -13,6 +17,7 @@ import dev.shinsou.kmp.domain.model.Publication
 import dev.shinsou.kmp.domain.model.PublicationKey
 import dev.shinsou.kmp.domain.model.PublicationUnit
 import dev.shinsou.kmp.domain.model.RightsGrantRef
+import dev.shinsou.kmp.domain.model.UnitKey
 import dev.shinsou.kmp.domain.model.WorkLink
 
 /** Publication graph rows: publications, acquisitions, acquisition rights, units and work links. */
@@ -120,6 +125,40 @@ internal class ContentPublicationTables(sql: ContentSqlOps) : ContentSqlOps by s
         )
     }
 
+    /**
+     * One unit and the body-free outline of its publication, from the publication's outline row and
+     * the unit's own row only. The unit row must be the outline's unit plus its manifests.
+     */
+    fun findUnit(unitKey: UnitKey): PublicationUnitRead? {
+        val key = unitKey.publicationKey
+        val outline = queryRows(TABLE_PUBLICATIONS, "publication_json WHERE publication_id = ?", key.value)
+            .singleOrNull()
+            ?.let { row -> decodeJson(Publication.serializer(), row.string("publication_json")).withoutManifestRevisions() }
+            ?.also { check(it.key == key) { "Publication key/body mismatch" } }
+        val acquisition = outline?.acquisitions?.firstOrNull { owner -> owner.units.any { it.key == unitKey } }
+        val unit = acquisition?.let { readUnit(unitKey, it) }
+        return if (outline == null || acquisition == null || unit == null) null else PublicationUnitRead(outline, acquisition, unit)
+    }
+
+    /** The row of [unitKey], checked against the outline's unit of [acquisition]. */
+    fun readUnit(unitKey: UnitKey, acquisition: Acquisition): PublicationUnit? {
+        val unitRow = queryRows(
+            TABLE_UNITS,
+            "unit_id, publication_id, acquisition_id, unit_json WHERE unit_id = ? AND publication_id = ?",
+            unitKey.value,
+            unitKey.publicationKey.value,
+        ).singleOrNull()
+        return unitRow?.let { row ->
+            check(row.string("acquisition_id") == acquisition.id) { "Unit acquisition scope mismatch" }
+            decodeJson(PublicationUnit.serializer(), row.string("unit_json")).also { unit ->
+                check(unit.key == unitKey) { "Unit key/body mismatch" }
+                check(unit.copy(manifestRevisions = emptyList()) == acquisition.units.first { it.key == unitKey }) {
+                    "Unit acquisition scope mismatch"
+                }
+            }
+        }
+    }
+
     fun loadAllPublications(): List<Publication> =
         queryRows(TABLE_PUBLICATIONS, "publication_id ORDER BY publication_id")
             .map { row -> requireNotNull(findPublication(PublicationKey(row.string("publication_id")))) }
@@ -137,6 +176,32 @@ internal class ContentPublicationTables(sql: ContentSqlOps) : ContentSqlOps by s
                 writeAcquisition(publication, acquisition, durableAcquisitions[acquisition.id])
             }
             if (durable == null) writeWorkLinks(publication)
+            writeSourceEvidence(publication, durable)
+        }
+    }
+
+    /** The keys of the publications whose acquisitions carry [evidence], in key order (the lookup of [TABLE_SOURCE_EVIDENCE]: no publication is decoded). */
+    fun publicationKeysBySourceEvidence(evidence: String): List<PublicationKey> =
+        queryRows(TABLE_SOURCE_EVIDENCE, "publication_id WHERE evidence = ? ORDER BY publication_id", evidence)
+            .map { row -> PublicationKey(row.string("publication_id")) }
+
+    /**
+     * Keeps the lookup of source evidence as [publication]'s acquisitions have it. The first publication that carries any marks the database with the
+     * format that reads it, in the transaction of its write ([dev.shinsou.kmp.content.schema.ContentTransactionSchema.SOURCE_EVIDENCE_VERSION]).
+     */
+    private fun writeSourceEvidence(publication: Publication, durable: Publication?) {
+        // A plan with a title hint is a field an older app cannot read: the database is marked as source evidence marks it.
+        if (publication.acquisitions.any { splitPlanJsonCarriesTitleHint(it.splitPlanJson) }) execute(SOURCE_EVIDENCE_FORMAT_SQL, 0)
+        val evidence = publication.acquisitions.mapNotNull(Acquisition::sourceEvidence).distinct().sorted()
+        if (evidence == durable?.acquisitions?.mapNotNull(Acquisition::sourceEvidence)?.distinct()?.sorted().orEmpty()) return
+        execute("DELETE FROM $TABLE_SOURCE_EVIDENCE WHERE publication_id = ?", 1) { bindString(0, publication.key.value) }
+        if (evidence.isEmpty()) return
+        execute(SOURCE_EVIDENCE_FORMAT_SQL, 0)
+        evidence.forEach { value ->
+            execute("INSERT INTO $TABLE_SOURCE_EVIDENCE(evidence, publication_id) VALUES (?, ?)", 2) {
+                bindString(0, value)
+                bindString(1, publication.key.value)
+            }
         }
     }
 

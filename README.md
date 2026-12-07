@@ -103,11 +103,11 @@ Local source 支援 `txt`、`jpg`、`jpeg`、`png`、`webp`、`gif`、`avif`、`
 
 ## 擴充套件與網路
 
-所有擴充套件（Shinsou X 沒有官方套件，每個套件都是第三方套件）一律在 [`sandbox-core`](sandbox-core/README.md) 的 QuickJS 沙箱中執行，每個套件各自隔離：Android 為每個套件一個 isolated process，macOS 為 `sandbox_init` deny-all 的 helper，Windows 為 Low Privilege AppContainer＋Job object 的 helper，iOS 為 WAMR WebAssembly 直譯器。沙箱沒有網路、檔案與子程序權限，只能經 SandboxProtocol v1 的 bridge 向 Host 請求；套件的身分在進入沙箱前須逐 byte 比對 SHA-256，權限則取「套件宣告 ∩ 沙箱上限 ∩ 使用者授權」。架構與取捨見 [ADR-0002](docs/architecture/0002-sandboxed-third-party-plugin-runtime.md)。Plugin 的 Browse/API request plane 與 Reader／Download 的 host content plane 已分離：後者只接受 manifest 宣告的 exact `contentOrigins`、`GET`／`HEAD` 與安全 headers，不帶 Cookie、Authorization、proxy API key 或其他認證／代理秘密；Host 取得 bytes 後交給 Coil 或相應內容 consumer。Cookie、Referer、User-Agent 與 proxy route 不會沿用到 content plane。每個來源仍可為 API request plane 將 Cloudflare Worker Proxy 設為「跟隨全域」、「強制啟用」或「強制關閉」。
+所有擴充套件（每個套件都是第三方套件）一律在 [`sandbox-core`](sandbox-core/README.md) 的 QuickJS 沙箱中執行，每個套件各自隔離：Android 為每個套件一個 isolated process，macOS 為 `sandbox_init` deny-all 的 helper，Windows 為 Low Privilege AppContainer＋Job object 的 helper，iOS 為 WAMR WebAssembly 直譯器。沙箱沒有網路、檔案與子程序權限，只能經 SandboxProtocol v1 的 bridge 向 Host 請求；套件的身分在進入沙箱前須逐 byte 比對 SHA-256，權限則取「套件宣告 ∩ 沙箱上限 ∩ 使用者授權」。架構與取捨見 [ADR-0002](docs/architecture/0002-sandboxed-third-party-plugin-runtime.md)。Plugin 的 Browse/API request plane 與 Reader／Download 的 host content plane 已分離：後者只接受 manifest 宣告的 exact `contentOrigins`、`GET`／`HEAD` 與安全 headers，不帶 Cookie、Authorization、proxy API key 或其他認證／代理秘密；Host 取得 bytes 後交給 Coil 或相應內容 consumer。Cookie、Referer、User-Agent 與 proxy route 不會沿用到 content plane。每個來源仍可為 API request plane 將 Cloudflare Worker Proxy 設為「跟隨全域」、「強制啟用」或「強制關閉」。
 
 完整的 repository 格式、package／SourceKey、安裝與撤銷生命週期、發佈者信任與撤回、四層權限、平台 Web challenge 與資料邊界，統一整理於[插件系統總覽](docs/PLUGIN_SYSTEM.md)。以下只列出容易影響使用與測試的 production 邊界：
 
-- Desktop deterministic compatibility test 會載入相鄰 `shinsou_plugin` 儲存庫中的腳本並在 Rhino 與沙箱中各執行一次比對；這不會連正式來源網站。Rhino／JavaScriptCore 只保留於測試比對，正式 App 不再以 in-process 引擎執行擴充套件。
+- Desktop deterministic compatibility test 會載入相鄰套件庫 fixture（以 `-PshinsouPluginRepository` 指定）中的腳本並在 Rhino 與沙箱中各執行一次比對；這不會連正式來源網站。Rhino／JavaScriptCore 只保留於測試比對，正式 App 不再以 in-process 引擎執行擴充套件。
 - 沙箱支援 Promise／async 與 `bridge.net.fetch`；fetch 佇列有界，超出 in-flight 與排隊上限的請求會被拒絕而不是無限緩衝。
 - V2 schema 可描述 `IMAGE_SEQUENCE`、`PLAIN_TEXT`、`EPUB_SPINE`，一個套件可以同時包含漫畫（`getPageList`）與小說（`getChapterText`，最多 4 MiB）來源。`example.dual` 是 `referenceOnly: true`、`installable: false` 的契約範例，可安裝的漫畫與小說來源目前採分包發布。
 - `AppSnapshot.extensionRepositories` 是可攜的 repository source of truth。升級時只會一次性遷移舊 KV 清單；之後 add／remove／default 與備份還原結果都會精確鏡像回 KV，不會再把 stale KV 無條件 union 回 snapshot。
@@ -117,7 +117,7 @@ Local source 支援 `txt`、`jpg`、`jpeg`、`png`、`webp`、`gif`、`avif`、`
 - Plugin HTTP redirect 由共用層逐 hop 處理：限制 hop 數、拒絕 HTTPS 降級、跨 origin 丟棄 credentials／自訂秘密 header，並依新目標重新選 cookie。`Set-Cookie` 支援 `Max-Age`／`Expires`、精確 path 刪除與保守 suffix 防護；這套 suffix 規則不是完整 Public Suffix List。
 - Android 只有在裝置的 System WebView 同時支援 dedicated non-default profile 與 complete browsing-data deletion 時，才會在 App 內完成 Cloudflare／Web challenge；否則只開外部瀏覽器，絕不退回共用預設 profile。專用 profile 在每次 challenge 前後都完整清除 Cookie、cache 與 JavaScript storage，因此開啟與關閉可能稍有延遲。iOS 以 non-persistent WKWebView 完成 challenge 後擷取並驗證 cookie。macOS Desktop 會開啟獨立原生、non-persistent WKWebView 視窗，擷取該隔離 session 的 cookie 與真實 User-Agent；若 challenge request 明確屬於某來源且該來源已保存帳密，Host 只會在同源頁面、同源 form action 下填入並提交，帳密經 helper stdin 傳送而不放入 command line。Windows Desktop 只開外部瀏覽器，無法讀取或自動匯入 Safari／Chrome／Edge 的既有 cookie；可改用 `cookies.txt`／JSON 匯入或手動輸入。
 - DNS over HTTPS 設定目前只會保存，不會改變 runtime DNS。專案刻意不採「直接連 IP 再覆寫 Host」的作法，因其無法安全保留 HTTPS SNI／憑證語義。
-- Production repository 必須使用 pinned Ed25519 signed envelope；Host 會檢查 sequence replay／equivocation、payload SHA-256 與 size。信任由使用者以發佈者的完整指紋授予，App 不內建任何「官方」金鑰；未簽章的 repository 僅能在開發者模式使用。發佈者須自行保管金鑰、產生 envelope，並規劃 key rotation／撤銷與跨平台驗證。
+- Production repository 必須使用 pinned Ed25519 signed envelope；Host 會檢查 sequence replay／equivocation、payload SHA-256 與 size。信任由使用者以發佈者的完整指紋授予，App 不內建任何發佈者金鑰；未簽章的 repository 僅能在開發者模式使用。發佈者須自行保管金鑰、產生 envelope，並規劃 key rotation／撤銷與跨平台驗證。
 - JVM（Android／Desktop）對 plugin DNS 解析結果做 socket-level pinning，並沿用 OkHttp shared connection pool；iOS production generic plugin network／repository transport 在無法安全 pinning 時 fail closed。`BROWSER_CHALLENGE` 只有在 exact artifact 的 runtime permission 獲准，且請求 origin 命中 `browserSessionOrigins` 時才可使用。
 - Plugin runtime、repository 與 content body 都受有界 resource limits（index／script／sidecar、package/source 數、redirect、response bytes、logs、頁面／資源／文字大小）；超限或不符 exact artifact／SourceKey／permission approval 會拒絕或 fail closed。沙箱為每個套件提供獨立的記憶體、時間與 bridge 呼叫上限；未經審核或未受信任發行者的 repository JavaScript 維持 inert，審核套件的 provenance 仍綁定最終 evaluated bytes 與 exact source。
 - Package store V2 以 script SHA-256 content-addressing 與 atomic metadata commit 保存套件；write/readback 會驗證 SHA-256、strict UTF-8 與 metadata。Host bounds 為 script 8 MiB、metadata 512 KiB、256 packages、每包 256 sources、128 KiB index、1,024 discovered files；corrupt V2 不會 fallback 到 V1 split keys。Response headers 另限 128 fields、256B name、16KiB value、64KiB aggregate、64 `Set-Cookie`、32 cookie attributes，且 `Location` 必須唯一並限 4KiB。
@@ -246,7 +246,7 @@ Windows Desktop 安裝包必須在 Windows x64 主機執行（不能由 macOS �
 - [插件系統事件接口架構](docs/PLUGIN_SYSTEM_EVENT_ARCHITECTURE.md)：production V1 handler、exact-artifact grant、安全邊界與尚未接通的保留能力
 - [開放式同步服務計畫（ADR-0003）](docs/architecture/0003-open-sync-service-plan.md)：同步模型、作品身分、API 與 App 接入方式
 - [shinsou_sync_service](https://github.com/aluo96078/shinsou_sync_service)：可自行架設的同步伺服器（Go＋PostgreSQL，含網頁前台與管理後台）
-- [shinsou_plugin](https://github.com/aluo96078/shinsou_plugin)：Shinsou X JavaScript 擴充套件儲存庫
+- [shinsou_plugin_example](https://github.com/aluo96078/shinsou_plugin_example)：套件庫教學範例（MangaDex 與 `example.*` 參考套件、簽章流程與建立套件的 skill）
 - [ShuYue](https://github.com/aluo96078/shuyue)：原小說閱讀器專案
 - [Shinsou（停止開發）](https://github.com/aluo96078/shinsou)：舊 Swift／SwiftUI 版本的歷史封存
 

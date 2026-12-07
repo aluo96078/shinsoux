@@ -12,11 +12,10 @@ import dev.shinsou.kmp.plugin.server.ServerSourceIdentity
  * package store, runtimes, grants, trust tokens, sandboxes, and the `packageId` of its
  * [dev.shinsou.kmp.domain.model.SourceKey]s — so persisted formats do not change:
  *
- * - a package without a publisher key, or installed from the original community repository URL,
- *   keeps its bare `packageId` (existing library rows, progress and downloads stay bound);
- * - any other package becomes `packageId~<first 16 hex digits of the publisher key's digest>`.
+ * - a package without a publisher key keeps its bare `packageId`;
+ * - any package with a publisher key becomes `packageId~<first 16 hex digits of the publisher key's digest>`.
  *
- * The rule depends only on the package id, the publisher key and the repository URL, so every
+ * The rule depends only on the package id, and the publisher key, so every
  * device derives the same key and synced library rows stay bound to the same package.
  */
 internal object PluginInstallKeys {
@@ -26,10 +25,10 @@ internal object PluginInstallKeys {
     /** The longest published package id that still fits an install key (artifact ids are capped at 128). */
     const val MAX_PUBLISHED_PACKAGE_ID_LENGTH: Int = 128 - 1 - PUBLISHER_HEX_DIGITS
 
-    fun installKey(packageId: String, publisherId: String?, fromLegacyCommunityRepository: Boolean): String {
+    fun installKey(packageId: String, publisherId: String?): String {
         require(SEPARATOR !in packageId) { "Plugin package ids cannot contain '$SEPARATOR'" }
         requireNotHostReserved(packageId)
-        if (publisherId == null || fromLegacyCommunityRepository) return packageId
+        if (publisherId == null) return packageId
         require(packageId.length <= MAX_PUBLISHED_PACKAGE_ID_LENGTH) { "Plugin package id is too long" }
         return "$packageId$SEPARATOR${publisherDigits(publisherId)}"
     }

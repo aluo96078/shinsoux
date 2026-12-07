@@ -590,8 +590,6 @@ private fun ExtensionDialogs(extensions: ExtensionManagementState) {
                 extensions.changePackageSecurity { confirmPublisherFingerprint(id, fingerprint) }
             },
             onUnblock = { key -> extensions.changePackageSecurity { unblockPackageEntry(key) } },
-            onDeveloperMode = { on -> extensions.changePackageSecurity { setPluginDeveloperMode(on) } },
-            onDeveloperHosts = { hosts -> extensions.changePackageSecurity { setPluginDeveloperHosts(hosts) } },
             onDismiss = extensions::dismissPackageSecurity,
         )
     }

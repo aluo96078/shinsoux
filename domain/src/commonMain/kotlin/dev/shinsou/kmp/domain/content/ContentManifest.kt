@@ -1,5 +1,7 @@
 package dev.shinsou.kmp.domain.content
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -244,6 +246,7 @@ public enum class EpubPackageNavigationKind {
 }
 
 /** A navigation target retains both publisher spelling and the resolved package identity. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class EpubPackageNavigationPoint(
     val label: String,
@@ -251,10 +254,17 @@ public data class EpubPackageNavigationPoint(
     val resolvedHref: String? = null,
     val resourceId: String? = null,
     val fragment: String? = null,
+    /**
+     * Nesting depth below the top level of the navigation document (1 and more for a nested point);
+     * null for a top-level point, so a flat navigation document stores exactly what it always did.
+     */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val level: Int? = null,
 ) {
     init { validate() }
 
     public fun validate(): Unit {
+        require(level == null || level in 1..MAX_NAVIGATION_LEVEL) { "EPUB navigation level is out of range" }
         requireBoundedPrintable(label, "EPUB navigation label", allowBlank = true)
         requireBoundedPrintable(declaredHref, "EPUB declared navigation href")
         resolvedHref?.let { requireSafeRelativeHref(it, "EPUB resolved navigation href") }
@@ -476,7 +486,7 @@ public data class EpubPackage(
             navigation.sumOf { it.points.size.toLong() } + cssDependencies.size.toLong() +
             cssDependencies.sumOf { it.references.size.toLong() } + renditions.size.toLong() +
             (encryption?.descriptors?.size?.toLong() ?: 0L)
-        require(auxiliaryNodeCount <= MAX_EPUB_AUXILIARY_GRAPH_ENTRIES.toLong()) {
+        require(auxiliaryNodeCount <= MAX_EPUB_PACKAGE_AUXILIARY_ENTRIES.toLong()) {
             "EPUB package auxiliary graph is too large"
         }
         encryption?.validate()
@@ -565,6 +575,7 @@ public sealed interface ContentRepresentation {
         }
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("plain_text")
     public data class PlainText(
@@ -574,6 +585,12 @@ public sealed interface ContentRepresentation {
         val canonicalUtf16Length: Int,
         val sourceEncoding: String? = null,
         val blocks: List<TextBlock> = emptyList(),
+        /**
+         * How the text is drawn, for a rich text (docs/architecture/0010 section 3.4); null for plain text,
+         * which leaves it out of the stored JSON, so every manifest written before rich text is unchanged.
+         */
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        val rich: RichTextAttachment? = null,
     ) : ContentRepresentation {
         override val kind: ContentKind get() = ContentKind.PLAIN_TEXT
 
@@ -602,7 +619,12 @@ public sealed interface ContentRepresentation {
             require(blocks.zipWithNext().all { (a, b) -> a.endUtf16 <= b.startUtf16 }) {
                 "Plain text blocks must be ordered and non-overlapping"
             }
+            rich?.validate()
         }
+
+        /** The resources of the rich attachment: its layout, then its images; none for plain text. */
+        public val richResources: List<ResourceRef>
+            get() = rich?.let { listOf(it.layout) + it.images }.orEmpty()
     }
 
     @Serializable
@@ -650,6 +672,52 @@ public sealed interface ContentRepresentation {
     }
 }
 
+/**
+ * The stored stand-in of an [ContentRepresentation.EpubSpine] too large to be kept in a database row with the others of its book
+ * (docs/architecture/0011 section 6.2): its whole representation is the canonical JSON in the blob [metadata]
+ * ([ExternalEpubSpineMetadata]), and the row keeps only what has to be known without reading it: the archive, every blob the spine
+ * names (so that the blob graph of the manifest is complete: its attachment protects, backs up and deletes exactly the same blobs) and
+ * the counts. A reader resolves it ([ExternalEpubSpineMetadata.decode]) to the spine it stands for, one unit at a time.
+ */
+@Serializable
+@SerialName("epub_spine_external")
+public data class ExternalEpubSpine(
+    override val representationId: String,
+    /** The EPUB archive, as the spine's package graph names it. */
+    val archive: BlobRef,
+    /** The blob that holds the spine ([ExternalEpubSpineMetadata.MEDIA_TYPE]). */
+    val metadata: BlobRef,
+    /** The blob of every resource of the spine's package graph, once each, in the graph's order (the archive is not one of them). */
+    val resources: List<BlobRef>,
+    val documentCount: Int,
+    val resourceCount: Int,
+    /** The format of [metadata]'s bytes ([ExternalEpubSpineMetadata.FORMAT_VERSION]). */
+    val metadataFormat: Int = ExternalEpubSpineMetadata.FORMAT_VERSION,
+) : ContentRepresentation {
+    override val kind: ContentKind get() = ContentKind.EPUB_SPINE
+
+    init { validate() }
+
+    public fun validate(): Unit {
+        requireCanonicalUuid(representationId, "Representation id", allowNil = false)
+        archive.validate()
+        require(archive.mediaType.equals(EPUB_ARCHIVE_MEDIA_TYPE, ignoreCase = true)) {
+            "EPUB archive must use application/epub+zip"
+        }
+        metadata.validate()
+        require(metadata.mediaType == ExternalEpubSpineMetadata.MEDIA_TYPE) { "External EPUB metadata has the wrong media type" }
+        require(metadataFormat == ExternalEpubSpineMetadata.FORMAT_VERSION) {
+            "Unsupported external EPUB metadata format $metadataFormat"
+        }
+        require(documentCount in 1..MAX_RESOURCES && resourceCount in 1..MAX_RESOURCES) { "External EPUB counts are out of range" }
+        require(resources.size <= MAX_RESOURCES) { "External EPUB spine has too many resources" }
+        val ids = HashSet<String>(resources.size + 2)
+        require(ids.add(archive.blobId) && ids.add(metadata.blobId) && resources.all { ids.add(it.blobId) }) {
+            "External EPUB blob ids must be unique"
+        }
+    }
+}
+
 /** Immutable unit content metadata; all body content is resolved through ContentBlobStore. */
 @Serializable
 public data class ContentManifest(
@@ -662,6 +730,14 @@ public data class ContentManifest(
 ) {
     init { validate() }
 
+    /**
+     * Whether [deepImmutableSnapshot] made this very object (every collection in it is one it owns). Not part of the value: a copy of it
+     * is not marked, and a marked one is not copied again, which is what keeps the memory of a commit of thousands of chapters to one
+     * graph and not to one for each place that wants a private one.
+     */
+    @kotlinx.serialization.Transient
+    internal var deepSnapshotMarker: Boolean = false
+
     public val version: Int get() = schemaVersion
     public val kinds: Set<ContentKind>
         get() = immutableSetOf(representations.map(ContentRepresentation::kind))
@@ -672,19 +748,38 @@ public data class ContentManifest(
     public val epubSpines: List<ContentRepresentation.EpubSpine>
         get() = immutableListOf(representations.filterIsInstance<ContentRepresentation.EpubSpine>())
 
+    /** Whether a representation of this manifest is kept in a blob of its own ([ExternalEpubSpine]) and has to be read to be used. */
+    public val hasExternalMetadata: Boolean
+        get() = representations.any { it is ExternalEpubSpine }
+
+    @kotlinx.serialization.Transient
+    private var referencedBlobsOfSnapshot: List<BlobRef>? = null
+
+    /** Every blob the manifest names, once each. Kept after the first read by a snapshot (the store asks for it again and again). */
     public val referencedBlobs: List<BlobRef>
-        get() = immutableListOf(buildList {
+        get() = referencedBlobsOfSnapshot ?: computeReferencedBlobs().also { blobs ->
+            if (deepSnapshotMarker) referencedBlobsOfSnapshot = blobs
+        }
+
+    private fun computeReferencedBlobs(): List<BlobRef> =
+        immutableListOf(buildList {
             resources.mapTo(this) { it.blob }
             representations.forEach { representation ->
                 when (representation) {
                     is ContentRepresentation.ImageSequence -> representation.pages.mapTo(this) { it.resource.blob }
                     is ContentRepresentation.PlainText -> {
                         add(representation.resource.blob)
+                        representation.richResources.mapTo(this) { it.blob }
                     }
                     is ContentRepresentation.EpubSpine -> {
                         val graph = representation.packageGraph
                         add(graph.archive)
                         graph.resources.mapTo(this) { it.resource.blob }
+                    }
+                    is ExternalEpubSpine -> {
+                        add(representation.archive)
+                        addAll(representation.resources)
+                        add(representation.metadata)
                     }
                 }
             }
@@ -714,8 +809,9 @@ public data class ContentManifest(
         val nestedResourceCount = representations.fold(resources.size.toLong()) { total, representation ->
             val additional = when (representation) {
                 is ContentRepresentation.ImageSequence -> representation.pages.size.toLong()
-                is ContentRepresentation.PlainText -> 1L
+                is ContentRepresentation.PlainText -> 1L + representation.richResources.size
                 is ContentRepresentation.EpubSpine -> representation.packageGraph.resources.size.toLong()
+                is ExternalEpubSpine -> representation.resourceCount.toLong()
             }
             require(additional <= Long.MAX_VALUE - total) { "Content manifest resource count overflow" }
             total + additional
@@ -729,12 +825,18 @@ public data class ContentManifest(
             representations.forEach { representation ->
                 when (representation) {
                     is ContentRepresentation.ImageSequence -> representation.pages.mapTo(this) { it.resourceId }
-                    is ContentRepresentation.PlainText -> add(representation.resource.id)
+                    is ContentRepresentation.PlainText -> {
+                        add(representation.resource.id)
+                        representation.richResources.mapTo(this) { it.id }
+                    }
                     is ContentRepresentation.EpubSpine -> representation.packageGraph.resources.mapTo(this) { it.id }
+                    // Its resource ids are in its metadata blob, which checks them when it is read.
+                    is ExternalEpubSpine -> Unit
                 }
             }
         }
-        check(nestedResourceIds.size.toLong() == nestedResourceCount)
+        val externalResourceCount = representations.sumOf { (it as? ExternalEpubSpine)?.resourceCount?.toLong() ?: 0L }
+        check(nestedResourceIds.size.toLong() == nestedResourceCount - externalResourceCount)
         require(nestedResourceIds.distinct().size == nestedResourceIds.size) {
             "Resource ids must resolve uniquely across all representations"
         }
@@ -842,16 +944,28 @@ internal fun <K, V> immutableMapOf(values: Map<K, V>): Map<K, V> = ImmutableSnap
  * on JVM it may still expose a mutable Java collection through a cast, while on Native it can
  * retain the caller's mutable backing object.  This snapshot owns all list/map/set storage.
  */
-public fun ContentManifest.deepImmutableSnapshot(): ContentManifest = ContentManifest(
-    manifestId = manifestId,
-    schemaVersion = schemaVersion,
-    contentRevision = contentRevision,
-    representations = immutableListOf(representations.map(ContentRepresentation::deepImmutableSnapshot)),
-    resources = immutableListOf(resources.map(ResourceRef::deepImmutableSnapshot)),
-    declaredSizeBytes = declaredSizeBytes,
-)
+public fun ContentManifest.deepImmutableSnapshot(): ContentManifest = if (deepSnapshotMarker) {
+    this
+} else {
+    ContentManifest(
+        manifestId = manifestId,
+        schemaVersion = schemaVersion,
+        contentRevision = contentRevision,
+        representations = immutableListOf(representations.map(ContentRepresentation::deepImmutableSnapshot)),
+        resources = immutableListOf(resources.map(ResourceRef::deepImmutableSnapshot)),
+        declaredSizeBytes = declaredSizeBytes,
+    ).also { it.deepSnapshotMarker = true }
+}
+
+/** Whether [this] is already a snapshot [deepImmutableSnapshot] made, so that making another one of it would only copy it. */
+public fun ContentManifest.isDeepImmutableSnapshot(): Boolean = deepSnapshotMarker
 
 private fun ResourceRef.deepImmutableSnapshot(): ResourceRef = copy(blob = blob.copy())
+
+private fun RichTextAttachment.deepImmutableSnapshot(): RichTextAttachment = copy(
+    layout = layout.deepImmutableSnapshot(),
+    images = immutableListOf(images.map(ResourceRef::deepImmutableSnapshot)),
+)
 
 private fun ImageTransform.deepImmutableSnapshot(): ImageTransform =
     copy(parameters = immutableMapOf(parameters))
@@ -916,10 +1030,16 @@ private fun ContentRepresentation.deepImmutableSnapshot(): ContentRepresentation
     is ContentRepresentation.PlainText -> copy(
         resource = resource.deepImmutableSnapshot(),
         blocks = immutableListOf(blocks.map(TextBlock::deepImmutableSnapshot)),
+        rich = rich?.deepImmutableSnapshot(),
     )
     is ContentRepresentation.EpubSpine -> copy(
         packageGraph = packageGraph.deepImmutableSnapshot(),
         documents = immutableListOf(documents.map(EpubSpineDocument::deepImmutableSnapshot)),
+    )
+    is ExternalEpubSpine -> copy(
+        archive = archive.copy(),
+        metadata = metadata.copy(),
+        resources = immutableListOf(resources.map(BlobRef::copy)),
     )
 }
 
@@ -927,11 +1047,19 @@ private const val MAX_IDENTIFIER_LENGTH: Int = 512
 private const val MAX_ATTRIBUTE_VALUE_LENGTH: Int = 4096
 private const val MAX_ATTRIBUTES: Int = 128
 private const val MAX_RESOURCES: Int = 100_000
+private const val MAX_NAVIGATION_LEVEL: Int = 64
 private const val MAX_RESOURCES_TOTAL: Int = 100_000
 private const val MAX_REPRESENTATIONS: Int = 32
 private const val MAX_TRANSFORMS: Int = 16
 private const val MAX_RENDITIONS: Int = 64
 public const val MAX_EPUB_AUXILIARY_GRAPH_ENTRIES: Int = 100_000
+
+/**
+ * The most manifest declarations, navigation points, stylesheet references, renditions and encryption entries one package graph may have
+ * together: a book of 100,000 entries declares about as many and has a navigation besides (docs/architecture/0011 section 6.2). A stored
+ * row is far below it (a row holds 4,000,000 characters); what reaches it is the graph of a whole book while it is imported.
+ */
+public const val MAX_EPUB_PACKAGE_AUXILIARY_ENTRIES: Int = 300_000
 public const val MAX_CONTENT_METADATA_JSON_CHARS: Int = 4_000_000
 
 /**
@@ -1003,6 +1131,7 @@ private fun ContentRepresentation.validate(): Unit = when (this) {
     is ContentRepresentation.ImageSequence -> validate()
     is ContentRepresentation.PlainText -> validate()
     is ContentRepresentation.EpubSpine -> validate()
+    is ExternalEpubSpine -> validate()
 }
 
 private fun percentDecodeForValidation(value: String): String {
@@ -1022,6 +1151,16 @@ private fun percentDecodeForValidation(value: String): String {
     }
     return output.toString()
 }
+
+/**
+ * The bytes the blobs of these manifests take, each blob (by id) once. A manifest declares the size of
+ * the blobs it references, so the units of an EPUB cut into chapters, each of which references the
+ * whole archive, each declare it: adding their [ContentManifest.declaredSizeBytes] counts the archive
+ * once per chapter. Whatever is counted per publication, acquisition or unit (a quota, a storage
+ * figure, an offline-store request) takes the figure from here.
+ */
+public fun Iterable<ContentManifest>.distinctBlobBytes(): Long =
+    checkedBlobSizeSum(flatMap { it.referencedBlobs }.distinctBy(BlobRef::blobId))
 
 private fun checkedBlobSizeSum(references: List<BlobRef>): Long {
     var total = 0L

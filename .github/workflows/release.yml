@@ -103,6 +103,8 @@ jobs:
     uses: ./.github/workflows/checks.yml
     with:
       ref: ${{ needs.metadata.outputs.source_commit }}
+    secrets:
+      SHINSOU_PLUGIN_READ_TOKEN: ${{ secrets.SHINSOU_PLUGIN_READ_TOKEN }}
 
   android:
     # R5-3 (docs/architecture/0006): the release variant, shrunk by R8 and signed with the fixed

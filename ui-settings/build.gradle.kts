@@ -40,5 +40,12 @@ kotlin {
             implementation(libs.kotlin.test)
             implementation(libs.kotlinx.coroutines.test)
         }
+        val desktopTest by getting {
+            dependencies {
+                implementation(compose.desktop.currentOs)
+                // Compose UI tests of the settings groups (the extension developer mode).
+                implementation(compose.desktop.uiTestJUnit4)
+            }
+        }
     }
 }

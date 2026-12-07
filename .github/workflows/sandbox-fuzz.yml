@@ -49,11 +49,31 @@ jobs:
           path: shinsoux
           persist-credentials: false
 
-      - name: Check out official plugins
+      # Fork pull requests get no secrets: they check out the public example corpus (same layout,
+      # unsigned sources in src/) instead of the private one.
+      - name: Detect the plugin corpus token
+        id: corpus
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SHINSOU_PLUGIN_READ_TOKEN }}
+        run: if [ -n "$TOKEN" ]; then echo "private=true" >> "$GITHUB_OUTPUT"; else echo "private=false" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Check out the plugin corpus (private repository)
+        if: steps.corpus.outputs.private == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: aluo96078/shinsou_plugin
+          token: ${{ secrets.SHINSOU_PLUGIN_READ_TOKEN }}
           ref: 0bbc4d7f2f571010ea2acec17de0ea90be144399
+          path: shinsou_plugin
+          persist-credentials: false
+
+      - name: Check out the plugin corpus (public example, no token)
+        if: steps.corpus.outputs.private != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: aluo96078/shinsou_plugin_example
+          ref: ecad0b226cdd02a417d1dc68c8123c2db4025545
           path: shinsou_plugin
           persist-credentials: false
 
@@ -87,7 +107,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
 
-      - name: Kotlin host ↔ C sandbox (interop and official-plugin parity)
+      - name: Kotlin host ↔ C sandbox (interop and plugin-corpus parity)
         working-directory: shinsoux
         run: >
           ./gradlew :feature-plugin:desktopTest --rerun
@@ -98,9 +118,31 @@ jobs:
       - name: Fail if any native or parity test was skipped
         working-directory: shinsoux/feature-plugin/build/test-results/desktopTest
         run: |
-          # Only the S0 recordings are local-only (real site content); every other skip is a failure.
-          if grep -h "SKIPPED: " TEST-dev.shinsou.kmp.plugin.sandbox.*.xml; then echo "::error::sandbox tests skipped"; exit 1; fi
+          # Only the S0 recordings are local-only ("SKIPPED (local only)" never matches below) and the
+          # packaged-helper locator tests do not apply on Linux (the helper ships on macOS and Windows only,
+          # SandboxHelperLocatorTest). Any other skip (no helper, no corpus) is a failure.
+          if grep -h "SKIPPED: " TEST-dev.shinsou.kmp.plugin.sandbox.*.xml | grep -v "the packaged helper ships on macOS and Windows only"; then echo "::error::sandbox tests skipped"; exit 1; fi
           grep -h "parity \|parity: \|interop: " TEST-dev.shinsou.kmp.plugin.sandbox.*.xml
+          # The corpus parity report must be there, with both cases run (not skipped, failed or in error),
+          # and must have compared at least one source with no mismatch.
+          python3 - <<'PY'
+          import re, sys
+          import xml.etree.ElementTree as ET
+          path = "TEST-dev.shinsou.kmp.plugin.sandbox.SandboxCorpusParityTest.xml"
+          try:
+              suite = ET.parse(path).getroot()
+          except (OSError, ET.ParseError) as error:
+              sys.exit(f"::error::{path}: {error}")
+          for name in ("everyCorpusSourceMatchesRhinoOnAStubNetwork", "syntheticScenariosMatchRhino"):
+              cases = [c for c in suite.iter("testcase") if re.fullmatch(re.escape(name) + r"(\[.*\])?", c.get("name", ""))]
+              if len(cases) != 1:
+                  sys.exit(f"::error::{name} ran {len(cases)} times")
+              if any(cases[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
+                  sys.exit(f"::error::{name} was skipped or failed")
+          out = "".join(e.text or "" for e in suite.iter("system-out"))
+          if not re.search(r"parity: [1-9][0-9]* sources compared, 0 mismatches", out):
+              sys.exit("::error::corpus parity compared no source")
+          PY
 
   fuzz-native:
     name: libFuzzer ${{ matrix.target }} shard ${{ matrix.shard }}

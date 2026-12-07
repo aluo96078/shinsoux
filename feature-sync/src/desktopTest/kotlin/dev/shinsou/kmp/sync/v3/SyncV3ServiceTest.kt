@@ -303,6 +303,7 @@ class SyncV3ServiceTest {
             // activity moved the tombstone floor past B's cursor.
             a.addTitle("book-extra", "Extra", listOf("u1"))
             assertTrue(a.sync())
+            server.deleteRecord("alice", SyncKinds.LIBRARY, workHash("book-6"), "${System.currentTimeMillis()}:0:other")
             server.purgeRecord("alice", SyncKinds.LIBRARY, workHash("book-6"))
             server.raiseFloor("alice")
             // B edits book-7 offline after that.
@@ -428,10 +429,10 @@ class SyncV3ServiceTest {
             assertTrue(b.sync())
             assertTrue(b.repository.currentSnapshot.categories.any { it.name == "Old" })
 
-            // Local ids are reused: the new category takes the deleted one's id before any sync.
+            // Ids are never given out twice: the new category does not take the deleted one's id.
             a.repository.deleteCategory(old.id)
             val new = a.repository.createCategory("New")
-            assertEquals(old.id, new.id)
+            assertTrue(old.id != new.id)
             assertTrue(a.sync())
             assertTrue(a.sync())
 

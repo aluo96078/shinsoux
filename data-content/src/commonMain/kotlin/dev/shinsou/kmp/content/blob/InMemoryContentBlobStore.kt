@@ -42,9 +42,8 @@ public class InMemoryContentBlobStore(
 
     init {
         require(maximumBlobSizeBytes > 0) { "Maximum blob size must be positive" }
-        require(maximumBlobSizeBytes <= Int.MAX_VALUE.toLong()) {
-            "In-memory maximum blob size must fit a ByteArray"
-        }
+        // A limit beyond a ByteArray is for file-backed stores (docs/architecture/0011 stage S5); a stage held in memory
+        // is limited to what fits one ([memoryStageLimit]).
     }
 
     internal constructor(
@@ -79,7 +78,7 @@ public class InMemoryContentBlobStore(
         val stage = durability
             ?.beginStage(expectedSizeBytes, mediaType, maximumBlobSizeBytes)
             ?.let(::DurableStage)
-            ?: MemoryStage(expectedSizeBytes, mediaType)
+            ?: MemoryStage(expectedSizeBytes, mediaType).also { expectedSizeBytes?.let(::checkMemorySize) }
         stage.also(liveStages::add)
     }
 
@@ -381,10 +380,30 @@ public class InMemoryContentBlobStore(
         reader.also(activeReaders::add)
     }
 
+    override fun openRandomAccess(reference: BlobRef): RandomAccessBlobReadLease? = withStateLock {
+        reference.validate()
+        val stored = blobs[reference.blobId] ?: return null
+        if (stored.reference != reference) {
+            throw ContentBlobStoreException.CorruptBlob(reference.blobId)
+        }
+        if (stored.lifecycleState == BlobLifecycleState.DISCOVERED_ORPHAN) {
+            throw ContentBlobStoreException.InvalidStage("A discovered orphan cannot acquire a read lease")
+        }
+        val handle = stored.bytes?.let { payload ->
+            if (!isIntact(stored, payload)) throw ContentBlobStoreException.CorruptBlob(reference.blobId)
+            ByteArrayRandomHandle(payload.copyOf())
+        } ?: durability?.openRandomRead(stored.toDurableBlob(includePayload = false))
+            ?: throw ContentBlobStoreException.CorruptBlob(reference.blobId)
+        RandomReader(stored.reference, stored.incarnation, handle).also(activeReaders::add)
+    }
+
     public val count: Int get() = withStateLock { blobs.size }
 
     /** Number of unconsumed local receipts; useful for recovery diagnostics and tests. */
     public val pendingReceiptCount: Int get() = withStateLock { published.size }
+
+    /** How many stages are open, unsealed or sealed and not yet published (a test checks an interrupted import left none). */
+    internal val liveStageCount: Int get() = withStateLock { liveStages.size }
 
     /** Snapshot of the private receipt ledger; scalar copies are intentionally not usable. */
     public fun pendingReceipts(): List<BlobPublishReceipt> = withStateLock { published.values.map { it.receipt } }
@@ -769,6 +788,13 @@ public class InMemoryContentBlobStore(
         return now - publishedAt
     }
 
+    /** What a body held in memory (a stage without a file, a body in a SQLite column) can be: a ByteArray's size. */
+    private val memoryStageLimit: Long get() = minOf(maximumBlobSizeBytes, Int.MAX_VALUE.toLong())
+
+    private fun checkMemorySize(size: Long) {
+        if (size < 0 || size > memoryStageLimit) throw ContentBlobStoreException.SizeLimitExceeded(size, memoryStageLimit)
+    }
+
     private fun checkSize(size: Long) {
         if (size < 0 || size > maximumBlobSizeBytes) {
             throw ContentBlobStoreException.SizeLimitExceeded(size, maximumBlobSizeBytes)
@@ -979,6 +1005,7 @@ public class InMemoryContentBlobStore(
                 throw ContentBlobStoreException.SizeLimitExceeded(Long.MAX_VALUE, maximumBlobSizeBytes)
             }
             checkSize(nextSize)
+            checkMemorySize(nextSize)
             if (expectedSizeBytes != null && nextSize > expectedSizeBytes) {
                 throw ContentBlobStoreException.SizeMismatch(expectedSizeBytes, nextSize)
             }
@@ -1128,6 +1155,50 @@ public class InMemoryContentBlobStore(
             if (closed) throw ContentBlobStoreException.InvalidStage("Reader is closed")
             require(maxBytes > 0) { "Read chunk size must be positive" }
             handle.readChunk(maxBytes)
+        }
+
+        override fun pin(): BlobReadLease = withStateLock { this }
+
+        override fun close(): Unit = withStateLock {
+            if (!closed) {
+                closed = true
+                handle.close()
+                activeReaders.remove(this)
+            }
+        }
+
+        override fun forceCloseLocked() {
+            requireLockHeld()
+            if (!closed) {
+                closed = true
+                handle.close()
+            }
+        }
+    }
+
+    private inner class RandomReader(
+        override val reference: BlobRef,
+        override val incarnation: Long,
+        private val handle: DurableContentBlobRandomHandle,
+    ) : StateReader, RandomAccessBlobReadLease {
+        private var closed = false
+        private var position = 0L
+        override val closedLocked: Boolean get() = closed
+        override val isPinned: Boolean get() = withStateLock { !closed }
+        override val isClosed: Boolean get() = withStateLock { closed }
+        override val byteSize: Long get() = handle.byteSize
+
+        override fun readAt(offset: Long, byteCount: Int): ByteArray = withStateLock {
+            if (closed) throw ContentBlobStoreException.InvalidStage("Reader is closed")
+            handle.readAt(offset, byteCount)
+        }
+
+        override fun readChunk(maxBytes: Int): ByteArray? = withStateLock {
+            if (closed) throw ContentBlobStoreException.InvalidStage("Reader is closed")
+            require(maxBytes > 0) { "Read chunk size must be positive" }
+            if (position >= handle.byteSize) return@withStateLock null
+            val count = minOf(maxBytes.toLong(), handle.byteSize - position).toInt()
+            handle.readAt(position, count).also { position += count }
         }
 
         override fun pin(): BlobReadLease = withStateLock { this }

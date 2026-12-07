@@ -5,6 +5,7 @@ import dev.shinsou.kmp.plugin.contracts.BrowseExtension
 import dev.shinsou.kmp.plugin.contracts.BrowseManga
 import dev.shinsou.kmp.plugin.contracts.BrowseRepository
 import dev.shinsou.kmp.plugin.contracts.MigrationCandidate
+import dev.shinsou.kmp.plugin.contracts.SuggestedMigrationTarget
 import dev.shinsou.kmp.plugin.contracts.BrowseSource
 
 private val titleParentheticalPattern = Regex("\\([^)]*\\)")
@@ -58,6 +59,40 @@ internal fun eligibleMigrationSources(
     .distinctBy(BrowseSource::identityKey)
     .sortedWith(compareBy<BrowseSource> { it.name.lowercase() }.thenBy(BrowseSource::identityKey))
     .toList()
+
+/** The offered source [item] came from, or null when the card no longer offers it. */
+internal fun offeredMigrationSource(item: BrowseManga, targets: List<BrowseSource>): BrowseSource? =
+    targets.firstOrNull { source ->
+        if (item.sourceKey != null) source.sourceKey == item.sourceKey
+        else source.sourceKey == null && source.id == item.sourceId
+    }
+
+/** The user's own pick in a migration card's source menu; [identityKey] null means all sources. */
+internal data class ManualTargetChoice(val identityKey: String?)
+
+/**
+ * The target source a migration card shows as selected: the user's own pick wins and stays put when
+ * the suggestion changes; otherwise the suggestion, only while it is among [eligibleKeys].
+ */
+internal fun effectiveTargetKey(
+    manual: ManualTargetChoice?,
+    suggested: SuggestedMigrationTarget?,
+    eligibleKeys: Set<String>,
+): String? = if (manual != null) manual.identityKey else suggested?.sourceIdentityKey?.takeIf(eligibleKeys::contains)
+
+/**
+ * True when the user picked one source that the card can no longer offer (disabled, removed, or of
+ * the other kind now): the card must say so instead of quietly searching every source.
+ */
+internal fun manualTargetUnavailable(manual: ManualTargetChoice?, eligibleKeys: Set<String>): Boolean =
+    manual?.identityKey != null && manual.identityKey !in eligibleKeys
+
+/** Titles whose rebind suggestion is really one of the targets the card can offer. */
+internal fun rebindableTitleCount(migrations: List<MigrationCandidate>, sources: List<BrowseSource>): Int =
+    migrations.count { candidate ->
+        val suggested = candidate.suggestedTarget ?: return@count false
+        eligibleMigrationSources(sources, candidate).any { it.identityKey == suggested.sourceIdentityKey }
+    }
 
 /** An unknown ([PluginContentType.BOTH]) side never rules a source out. */
 internal fun migrationContentTypesMatch(source: PluginContentType, title: PluginContentType): Boolean =

@@ -139,6 +139,8 @@ private fun ReaderSessionContent(
                 initialPageIndex = typed.initialVisualPageIndex,
                 initialPageCount = typed.initialVisualPageCount,
                 translationAvailable = translationAvailable,
+                canonicalText = typed.canonicalText,
+                tocTitleHint = typed.tocTitleHint,
                 renderer = { _, rendererModifier, renderState, onPageIndexChanged, onPageCountInvalidated,
                     onNavigationBoundary, onReaderTap ->
                     TypedReaderRenderer(
@@ -207,6 +209,7 @@ private fun ReaderCategoryPicker(app: ShinsouAppState, snapshot: AppSnapshot, ma
 
 private fun ReaderLoadError.message(strings: dev.shinsou.kmp.ui.i18n.ShinsouStrings): String = when (this) {
     is ReaderLoadError.Failed -> cause.localizedSourceFailure(strings)
+        ?: cause.localLoadFailure(strings)
         ?: cause.message ?: strings.text(StringKey.UNABLE_TO_LOAD_CHAPTER_PAGES)
     ReaderLoadError.NoLongerAvailable -> strings.text(StringKey.THIS_CONTENT_IS_NO_LONGER_AVAILABLE_UNDER)
 }
@@ -301,6 +304,10 @@ private fun TypedReaderRenderer(
         requestedPageIndex = renderState.requestedPageIndex,
         pageRequestSerial = renderState.pageRequestSerial,
         requestedDocumentEnd = renderState.requestedDocumentEnd,
+        tocJumpSerial = renderState.tocJumpSerial,
+        tocJumpPosition = renderState.tocJumpPosition,
+        onClose = renderState.onClose,
+        onUnitLink = renderState.onUnitLink,
         navigationAction = renderState.navigationAction,
         navigationRequestKey = renderState.navigationRequestKey,
         readerControlsVisible = renderState.controlsVisible,
@@ -322,6 +329,7 @@ private fun TypedReaderRenderer(
         onNavigationBoundary = callbacks.onNavigationBoundary,
         onReaderTap = callbacks.onReaderTap,
         onLocatorChanged = { locator, pageIndex, pageCount ->
+            renderState.onLocatorObserved(locator)
             app.reader.recordLocator(
                 session = session,
                 chapter = chapter,
@@ -332,4 +340,14 @@ private fun TypedReaderRenderer(
         },
         modifier = modifier,
     )
+}
+
+/** What a local chapter that could not be opened says in the user's language (docs/architecture/0011 stage S8); null for any other failure. */
+private fun Throwable.localLoadFailure(strings: dev.shinsou.kmp.ui.i18n.ShinsouStrings): String? {
+    val chain = generateSequence(this) { it.cause }.take(12).toList()
+    return when {
+        chain.any { it is dev.shinsou.kmp.content.blob.ContentBlobStoreException.ReadBoundExceeded } -> strings.text(StringKey.READER_CONTENT_TOO_LARGE)
+        chain.any { it is dev.shinsou.kmp.local.LocalContentUnavailableException } -> strings.text(StringKey.READER_LOCAL_UNAVAILABLE)
+        else -> null
+    }
 }

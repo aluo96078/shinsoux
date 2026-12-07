@@ -56,3 +56,26 @@ internal suspend fun signedRevocations(
         put("expiresAt", expiresAt)
     },
 )
+
+/** A `publisher-key-rotation` document: [old] hands over to [next], which agrees (double-signed). */
+internal suspend fun signedRotation(
+    old: SodiumKeyPair,
+    next: SodiumKeyPair,
+    repository: String,
+    publisherId: String,
+    effectiveSequence: Long = 1,
+    sequence: Long = 1,
+): JsonObject {
+    val newRoot = publisherRoot(next)
+    val statement = PublisherTrustStore.rotationStatement(publisherId, publisherRoot(old).fingerprint, newRoot, effectiveSequence)
+    return signedPublisherEnvelope(
+        old, repository, RepositorySignedDocumentType.PUBLISHER_KEY_ROTATION, PublisherTrustStore.ROTATION_DOCUMENT_ID, sequence,
+        buildJsonObject {
+            put("publisherId", publisherId)
+            put("newPublicKey", newRoot.publicKeyBase64Url)
+            put("newKeyFingerprint", newRoot.fingerprint)
+            put("effectiveSequence", effectiveSequence)
+            put("newKeySignature", SodiumPrimitives.base64UrlEncode(SodiumPrimitives.signEd25519(statement, next.privateKey)))
+        },
+    )
+}

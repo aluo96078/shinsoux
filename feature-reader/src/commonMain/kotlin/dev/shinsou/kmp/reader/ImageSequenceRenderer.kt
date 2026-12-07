@@ -1,5 +1,6 @@
 package dev.shinsou.kmp.reader
 
+import dev.shinsou.kmp.content.blob.readWithin
 import dev.shinsou.kmp.content.blob.ContentBlobStore
 import dev.shinsou.kmp.domain.content.ImageLayout
 import dev.shinsou.kmp.domain.content.ImageSequenceNavigation
@@ -38,7 +39,7 @@ public class ImageRenderPageFactory(
         require(index in 0 until navigation.itemCount) { "Image reader index is out of range" }
         val page = navigation.representation.pages[index]
         val reference = page.resource.blob
-        val bytes = blobStore.read(reference)
+        val bytes = blobStore.readWithin(reference, MAX_IMAGE_PAGE_BYTES)
             ?: throw IllegalArgumentException("Image reader resource is unavailable: ${page.resourceId}")
         require(bytes.size.toLong() == reference.byteSize && Sha256.hex(bytes) == reference.plaintextDigest) {
             "Image reader resource failed integrity verification: ${page.resourceId}"
@@ -53,6 +54,9 @@ public class ImageRenderPageFactory(
         )
     }
 }
+
+/** A page of an image sequence is decoded whole: 64 MiB, what a page could be before stores took larger blobs (docs/architecture/0011 stage S5). */
+internal const val MAX_IMAGE_PAGE_BYTES: Long = 64L * 1024 * 1024
 
 private fun ImageTransform.toReaderTransform(): ReaderImageTransform? = when (transformId) {
     "identity" -> null

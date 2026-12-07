@@ -50,6 +50,7 @@ import dev.shinsou.kmp.plugin.trust.InertReason
 import dev.shinsou.kmp.plugin.trust.PluginExecutionInertException
 import dev.shinsou.kmp.plugin.trust.PluginVerificationException
 import dev.shinsou.kmp.plugin.trust.PluginVerifier
+import dev.shinsou.kmp.plugin.trust.TrustStateUnavailableException
 
 /**
  * Builds, publishes and tears down script runtimes and their source reservations. Callers hold
@@ -124,6 +125,12 @@ internal class PluginRuntimeLoader(
                         // show it as blocked/corrupt and still let the user re-authorize or uninstall it.
                         Log.warn("Plugin", logged) {
                             "Failed to load an installed plugin package; leaving it installed as blocked"
+                        }
+                        // Its tier could not be decided (the trust state could not be read): this
+                        // reload is no re-evaluation of it, which the trust sync that asked for one
+                        // must learn so it asks again (PluginPackageSecurity.syncPublisherDocuments).
+                        if (logged.isTrustStateFailure()) {
+                            executionTierGate?.reportUnresolvedTier(stored.manifest.id, logged)
                         }
                     }
                 }
@@ -568,6 +575,12 @@ internal class PluginRuntimeLoader(
         manifest.sources.orEmpty().mapTo(linkedSetOf(), SourceIndexEntry::id)
             .ifEmpty { setOf(stableSourceId(manifest.id)) }
 }
+
+/** The trust state a tier is decided from could not be read: this or any cause of it. */
+private fun Throwable.isTrustStateFailure(): Boolean =
+    generateSequence(this) { it.cause }.take(MAX_CAUSE_DEPTH).any { it is TrustStateUnavailableException }
+
+private const val MAX_CAUSE_DEPTH = 8
 
 private class MetadataStubCatalogueSource(
     val pluginId: String,

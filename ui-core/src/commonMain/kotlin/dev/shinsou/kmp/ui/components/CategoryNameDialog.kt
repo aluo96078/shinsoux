@@ -19,11 +19,13 @@ public fun CategoryNameDialog(
     onValueChange: (String) -> Unit,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
+    failed: Boolean = false,
+    busy: Boolean = false,
 ) {
     val strings = LocalShinsouStrings.current
     AlertDialog(
         modifier = Modifier.dismissKeyboardOnMobileBlankTap(),
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(title) },
         text = {
             OutlinedTextField(
@@ -31,11 +33,18 @@ public fun CategoryNameDialog(
                 onValueChange = onValueChange,
                 label = { Text(strings.text(StringKey.CATEGORY_NAME)) },
                 singleLine = true,
+                enabled = !busy,
+                isError = failed,
+                supportingText = if (failed) {
+                    { Text(strings.text(StringKey.THE_OPERATION_COULD_NOT_BE_COMPLETED)) }
+                } else {
+                    null
+                },
             )
         },
         confirmButton = {
-            TextButton(enabled = value.isNotBlank(), onClick = onConfirm) { Text(strings.save) }
+            TextButton(enabled = value.isNotBlank() && !busy, onClick = onConfirm) { Text(strings.save) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(strings.cancel) } },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(strings.cancel) } },
     )
 }

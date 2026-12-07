@@ -1,6 +1,7 @@
 package dev.shinsou.kmp.plugin.browse
 
 import dev.shinsou.kmp.contract.AccountPackage
+import dev.shinsou.kmp.contract.AccountRepositoryDirectory
 import dev.shinsou.kmp.logging.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -88,6 +89,9 @@ internal class PluginExtensionManagement(
 
     private fun ExtensionRepository.toBrowseRepository(): BrowseRepository = with(core) { toBrowseRepository() }
 
+    /** [url] as the trust layer keys it; as given when it is not a valid repository URL. */
+    private fun trustKeyOf(url: String): String = repositoryConfig.trustKeyOf(url)
+
     override suspend fun addRepository(url: String): BrowseRepository? = shared.operationMutex.withLock {
         repositoryConfig.reconcilePortableRepositories()
         val input = url.trim()
@@ -106,7 +110,7 @@ internal class PluginExtensionManagement(
         // plain HTTP: there is no key to show, and the strict inspection transport (HTTPS only,
         // public addresses only) would refuse it before addRepository could take it. A URL already
         // bound to a publisher is still inspected: that binding wins over developer mode.
-        if (developerMode?.admitsRepository(input) == true && security.publishers.publisherForRepository(input) == null) {
+        if (developerMode?.admitsRepository(input) == true && security.publishers.publisherForRepository(trustKeyOf(input)) == null) {
             return null
         }
         // Anything the regular path can already take (pinned, trusted publisher)
@@ -143,13 +147,15 @@ internal class PluginExtensionManagement(
     override suspend fun trustAndAddRepository(prompt: RepositoryTrustPrompt, fingerprint: String?): BrowseRepository? {
         val security = checkNotNull(packageSecurity) { "Publisher trust is unavailable" }
         shared.operationMutex.withLock {
+            // A binding just restored into the portable store counts as configured below.
+            repositoryConfig.reconcilePortableRepositoryStorage()
             val presentation = inspectedRepositoryKeys[prompt.url]
             // The key this prompt showed, exactly: a later inspection presenting another key (or none)
             // makes the prompt stale. Trusting re-reads nothing from the network.
             check(presentation != null && presentation.key.fingerprint == prompt.keyFingerprint) {
                 "The repository's key changed; inspect it again before trusting it"
             }
-            // No publisher is official; one that says so is not trusted.
+            // No repository or publisher carries a special mark; a name that claims one is not trusted.
             PluginNamePolicy.requireNotMisleading(presentation.name)
             // A link's fingerprint binds the trust whatever the dialog sent: it cannot be cleared
             // back to trust-on-first-use, and a different typed value is refused.
@@ -183,23 +189,42 @@ internal class PluginExtensionManagement(
         // another repository as a prerequisite (or after the durable removal has succeeded).
         repositoryConfig.reconcilePortableRepositoryStorage()
         val base = repositoryConfig.normalizeRepositoryInput(repositoryId)
+        val baseKey = trustKeyOf(base)
         fun belongsToRemovedRepository(value: String): Boolean =
-            value == repositoryId || runCatching { repositoryConfig.normalizeRepositoryInput(value) == base }.getOrDefault(false)
-        repositoryConfig.deleteRepository(base)
-        // Deleting here must not bring the repository straight back as a suggestion from the account.
-        repositoryConfig.updateDismissedSuggestions { it + base }
+            value == repositoryId || repositoryConfig.normalizeRepositoryInput(value).let { it == base || trustKeyOf(it) == baseKey }
+        // Every stored spelling of the repository goes, each by its own stored URL (an exact match
+        // is what the stores delete by); the normalized form too, for a store that holds only that.
+        val stored = repositoryConfig.storedSpellingsOf(base).filter(::belongsToRemovedRepository)
+        // The removal from the account is made durable first, every spelling in one step: a stop between it and the local
+        // deletion leaves the repository here with its removal wished for (a second press completes the rest), never the
+        // repository gone here and the account still holding it for the next cycle to suggest or re-add.
+        if (fromAccount) accountRepositories?.forgetAll(stored + repositoryId + base + baseKey, baseKey)
+        (stored + repositoryId + base).distinct().forEach { repositoryConfig.deleteRepository(it) }
+        // Deleting here must not bring the repository straight back as a suggestion from the account:
+        // both the spelling suggestions are keyed by and the trust key are dismissed.
+        repositoryConfig.updateDismissedSuggestions { it + base + baseKey }
         // Removing a repository releases its URL -> publisher mapping (the publisher, its other
-        // URLs and all watermarks stay), so the URL can later be trusted under another key.
-        packageSecurity?.publishers?.forgetRepository(base)
+        // URLs and all watermarks stay), so the URL can later be trusted under another key. Keyed
+        // as trust is keyed: a restored spelling ("HTTPS://…/") must not leave its mapping behind.
+        packageSecurity?.publishers?.forgetRepository(baseKey)
         val remaining = repositoryStore.list()
         val selected = repositoryStore.selected().takeIf { id -> remaining.any { it.baseUrl == id } }
             ?: remaining.firstOrNull()?.baseUrl
         repositoryStore.select(selected)
 
         shared.repositorySnapshots = shared.repositorySnapshots.filterKeys { !belongsToRemovedRepository(it) }
+        shared.repositoryErrors = shared.repositoryErrors.filterKeys { !belongsToRemovedRepository(it) }
+        shared.repositoriesNeedingTrust = shared.repositoriesNeedingTrust.filterTo(hashSetOf()) { !belongsToRemovedRepository(it) }
+        shared.repositoriesWithChangedKey = shared.repositoriesWithChangedKey.filterTo(hashSetOf()) { !belongsToRemovedRepository(it) }
         manager.retainRepositoryPackages(remaining.map { it.baseUrl })
+        // An UPDATE_AVAILABLE entry of the removed repository goes too: the installed descriptors
+        // take the package over, so a rebuild cannot bring a stale "update available" back.
+        val removedRepositoryIds = shared.descriptors.values.filter {
+            it.repositoryBaseUrl?.let(::belongsToRemovedRepository) == true
+        }.map { it.id }.toSet()
         val removedGenericIds = shared.descriptors.values.filter {
-            it.repositoryBaseUrl?.let(::belongsToRemovedRepository) == true && it.state == ExtensionState.AVAILABLE
+            it.repositoryBaseUrl?.let(::belongsToRemovedRepository) == true &&
+                (it.state == ExtensionState.AVAILABLE || it.state == ExtensionState.UPDATE_AVAILABLE)
         }.map { it.id }.toSet()
         shared.descriptors = shared.descriptors - removedGenericIds
         // Reuse already-rendered source/settings state: rebuilding it can invoke a broken plugin.
@@ -209,13 +234,12 @@ internal class PluginExtensionManagement(
             selectedRepositoryId = selected,
             extensions = current.extensions.filterNot {
                 !it.installed && (it.id in removedGenericIds)
-            }.map { if (shared.descriptors[it.id]?.repositoryBaseUrl == base) {
+            }.map { if (it.id in removedRepositoryIds) {
                 it.copy(updateAvailable = false)
             } else it },
             isRefreshing = false,
             errorMessage = null,
         )
-        if (fromAccount) accountRepositories?.forget(base)
     }
 
     override suspend fun dismissRepositorySuggestion(url: String) {
@@ -444,17 +468,28 @@ internal class PluginExtensionManagement(
         // The displayed index when there is one; otherwise this repository's own fetch (the user
         // may have another repository selected), once per pass.
         val displayed = shared.repositorySnapshots[repository.baseUrl]
-        val snapshot = displayed ?: fetched.getOrPut(repository.baseUrl) { indexSnapshotFetcher(repository) }
+        val snapshot = displayed ?: fetched.getOrPut(repository.baseUrl) { freshIndexOf(repository) }
         val installed = try {
             installFrom(repository, snapshot, pkg)
         } catch (stale: RepositoryTrustException.UnauthenticatedArtifact) {
             // An index this pass fetched earlier was replaced by a later fetch of the same
             // repository: fetch it again once. A displayed index is current by construction.
             if (displayed != null) throw stale
-            installFrom(repository, indexSnapshotFetcher(repository).also { fetched[repository.baseUrl] = it }, pkg)
+            installFrom(repository, freshIndexOf(repository).also { fetched[repository.baseUrl] = it }, pkg)
         }
         if (installed) repositoryConfig.updatePackageList(PREINSTALLED_KEY) { it + pkg.packageId }
         return installed
+    }
+
+    /**
+     * [repository]'s index fetched for a pre-install, after the same publisher-document sync a
+     * visible refresh runs: the current rotation, withdrawals and key revocation are applied first,
+     * and an unresolved document fails the fetch (nothing installs from an index verified with a key
+     * that may already be rotated away).
+     */
+    private suspend fun freshIndexOf(repository: ExtensionRepository): RepositoryIndexSnapshot {
+        core.syncPublisherDocumentsBeforeIndex(repository)
+        return indexSnapshotFetcher(repository)
     }
 
     /** Installs [pkg] from [snapshot] when its publisher is trusted and it lists the package. */

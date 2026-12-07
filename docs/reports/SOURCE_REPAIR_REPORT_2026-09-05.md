@@ -59,8 +59,8 @@
 - 小說來源使用實際已載入 artifact 的 scope，避免錯綁至舊 profile。停用或撤銷審核授權後不再核發新的圖片 scope。
 - 保留安全內容標頭、去除來源 metadata 的帳密標頭；支援拷貝漫畫圖片回應的 binary/octet-stream，仍拒絕 HTML／SVG。
 - 嗶哩漫畫 sidecar 的單一媒體類型可以由 package 繼承；明示不一致及混合類型不明仍拒絕。
-- 嗶咔驗證補上舊式來源轉接器 lookup，登入資料寫入對應來源的隔離儲存。權限仍限定精確官方腳本與審核網站。
-- 禁漫天堂的瀏覽器能力只由精確官方 1.0.8／code 9 artifact 核發；頂層導覽限 `https://18comic.vip`，Cloudflare 僅列為 subresource origin，manifest 不授予 `browserSessionOrigins` 或一般瀏覽器 transport。匯入必須具有未過期、path 可涵蓋挑戰網址且屬於精確主機的 `cf_clearance`。
+- 嗶咔驗證補上舊式來源轉接器 lookup，登入資料寫入對應來源的隔離儲存。權限仍限定精確套件腳本與審核網站。
+- 禁漫天堂的瀏覽器能力只由精確套件 1.0.8／code 9 artifact 核發；頂層導覽限 `https://18comic.vip`，Cloudflare 僅列為 subresource origin，manifest 不授予 `browserSessionOrigins` 或一般瀏覽器 transport。匯入必須具有未過期、path 可涵蓋挑戰網址且屬於精確主機的 `cf_clearance`。
 - JavaScriptCore 僅辨識 primitive string 中固定、完整匹配的來源錯誤標記；任意 object exception 在 JavaScript 邊界先改為固定字串，避免引擎在例外離開時隱式執行 `toString()`。相關記錄已遮蔽；iOS 插件使用 literal marker，避免跨引擎包裝差異。包裝仍保留 legacy contract 的 `var source`／`var sources` 匯出。
 - MyComic 的 HTTP 403 現在提供明確後續操作，但沒有虛構或快取內容作為目錄恢復。
 - 動漫屋解析 escaped quotes，保留 cid/key 與章節 Referer；漫畫櫃以既有 LZString 解碼章節 HTML，不執行網站 JavaScript。依 Extension v2 skill 同步 script、index、sidecar、版本與雜湊。

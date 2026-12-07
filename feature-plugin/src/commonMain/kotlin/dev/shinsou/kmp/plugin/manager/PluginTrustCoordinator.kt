@@ -24,7 +24,6 @@ import dev.shinsou.kmp.plugin.runtime.ExtensionArtifactNotReviewedException
 import dev.shinsou.kmp.plugin.runtime.SandboxTierCeiling
 import dev.shinsou.kmp.plugin.runtime.ScriptRuntimeUnavailableException
 import dev.shinsou.kmp.plugin.trust.InertReason
-import dev.shinsou.kmp.plugin.trust.OFFICIAL_SHINSOU_REPOSITORY_BASE_URL
 import dev.shinsou.kmp.plugin.trust.PluginExecutionInertException
 import dev.shinsou.kmp.plugin.trust.UpdateGrantContinuation
 
@@ -38,12 +37,10 @@ internal class PluginTrustCoordinator(
     private val executionAdmission: PluginExecutionAdmission,
     private val runtimeLoader: PluginRuntimeLoader,
 ) {
-    private val repositoryClient = deps.repositoryClient
     private val packageStore = deps.packageStore
     private val verifier = deps.verifier
     private val eventGrantAdmission = deps.eventGrantAdmission
     private val executionAdmissionMode = deps.executionAdmissionMode
-    private val executionTierGate = deps.executionTierGate
     private val defaultDispatcher = deps.defaultDispatcher
 
     /**
@@ -288,21 +285,6 @@ internal class PluginTrustCoordinator(
     private fun StoredPlugin.continuationPublisher(): String? = metadata.publisherId
         ?: DEVELOPER_CONTINUATION_PUBLISHER.takeIf { PluginInstallKeys.isDeveloperKey(manifest.id) }
 
-    /**
-     * ADR-0002 S8 transition: a package installed from the original community repository while it
-     * was unsigned has no publisher. Its first signed update, from that same URL under the same bare
-     * key, counts as the publisher the user has since trusted for the URL (one key only can ever be
-     * pinned there), so D4 can keep the user's grant when nothing new is asked.
-     */
-    private suspend fun StoredPlugin.legacyCommunityPublisher(next: StoredPlugin): String? {
-        if (metadata.publisherId != null || PluginInstallKeys.isPublisherScoped(manifest.id)) return null
-        val nextPublisher = next.metadata.publisherId ?: return null
-        val official = repositoryClient.canonicalBaseUrl(OFFICIAL_SHINSOU_REPOSITORY_BASE_URL)
-        fun canonical(url: String?) = url?.let { runCatching { repositoryClient.canonicalBaseUrl(it) }.getOrNull() }
-        if (canonical(metadata.repositoryBaseUrl) != official || canonical(next.metadata.repositoryBaseUrl) != official) return null
-        return nextPublisher.takeIf { executionTierGate?.publisherForRepository(official) == it }
-    }
-
     internal suspend fun continuedGrantFor(
         previousStored: StoredPlugin?,
         previousReview: PluginEventGrantReview?,
@@ -314,7 +296,7 @@ internal class PluginTrustCoordinator(
         if (state.isLocallyRevoked(previousReview.artifact)) return null
         val previousGrant = admission.grantedSelection(previousReview.artifact) ?: return null
         return UpdateGrantContinuation.continuedSelection(
-            previousPublisherId = previousStored.continuationPublisher() ?: previousStored.legacyCommunityPublisher(stored),
+            previousPublisherId = previousStored.continuationPublisher(),
             nextPublisherId = stored.continuationPublisher(),
             previousReview = previousReview,
             previousGrant = previousGrant,

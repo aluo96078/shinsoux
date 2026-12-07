@@ -50,9 +50,13 @@ internal class ContentSqlAccess(
     /** Test and fault-injection seam, read through [SqlDriverContentTransactionStore.failureInjection]. */
     var failureInjection: ContentTransactionFailurePoint? = null
 
+    /** The injected failure is an [OutOfMemoryError] (what a commit that runs out of memory throws) and not an [IllegalStateException]. */
+    var failureInjectionOutOfMemory: Boolean = false
+
     override fun maybeFail(point: ContentTransactionFailurePoint) {
         if (failureInjection == point) {
             failureInjection = null
+            if (failureInjectionOutOfMemory) throw OutOfMemoryError("Java heap space")
             throw IllegalStateException("Injected SQL content transaction failure at $point")
         }
     }

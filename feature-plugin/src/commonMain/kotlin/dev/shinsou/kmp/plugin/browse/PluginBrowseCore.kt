@@ -16,12 +16,21 @@ import dev.shinsou.kmp.contract.SourceCookie as BrowseSourceCookie
 import dev.shinsou.kmp.contract.SourcePreference as BrowseSourcePreference
 import dev.shinsou.kmp.contract.SourcePreferenceKind
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlin.concurrent.Volatile
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import dev.shinsou.kmp.plugin.contracts.BrowseExtension
 import dev.shinsou.kmp.plugin.contracts.BrowseRepository
 import dev.shinsou.kmp.plugin.contracts.BrowseSnapshot
@@ -31,6 +40,7 @@ import dev.shinsou.kmp.plugin.contracts.LoginSource
 import dev.shinsou.kmp.plugin.contracts.PageRequestMetadata
 import dev.shinsou.kmp.plugin.contracts.SourcePreference
 import dev.shinsou.kmp.plugin.contracts.TextChapterSource
+import dev.shinsou.kmp.plugin.contracts.InstalledSourceIdentity
 import dev.shinsou.kmp.plugin.contracts.resolvedAgainst
 import dev.shinsou.kmp.plugin.contracts.toBrowseFilter
 import dev.shinsou.kmp.plugin.model.ExtensionRepository
@@ -48,9 +58,17 @@ import dev.shinsou.kmp.plugin.network.sanitizePluginContentHeaders
 import dev.shinsou.kmp.plugin.storage.PluginCookie
 import dev.shinsou.kmp.plugin.storage.PluginStorage
 import dev.shinsou.kmp.plugin.trust.PluginBlockEntry
+import dev.shinsou.kmp.plugin.repository.ExtensionRepositoryException
+import dev.shinsou.kmp.plugin.trust.RepositoryTrustException
 
 /** Startup/refresh discovery must never leave the browse surface behind a dead network host. */
 private const val BROWSE_REMOTE_REFRESH_TIMEOUT_MILLIS: Long = 8_000L
+
+/** Each publisher document (rotation, withdrawals, key revocation) has its own deadline. */
+private const val BROWSE_PUBLISHER_DOCUMENT_TIMEOUT_MILLIS: Long = 4_000L
+
+/** Repositories whose publisher documents are synced at the same time. */
+private const val BROWSE_PUBLISHER_SYNC_CONCURRENCY: Int = 4
 
 /** Keys the removed reviewed ShuYue runtime stored; deleted best-effort on first load. */
 private val LEGACY_SHUYUE_KV_KEYS: List<String> = listOf(
@@ -77,11 +95,13 @@ internal class PluginBrowseCore(
 ) {
     private val manager = deps.manager
     private val developerMode = deps.developerMode
+    private val repositoryClient = deps.repositoryClient
     private val repositoryStore = deps.repositoryStore
     private val keyValueStore = deps.keyValueStore
     private val migrationProvider = deps.migrationProvider
     private val fileSystem = deps.fileSystem
     private val packageSecurity = deps.packageSecurity
+    private val backgroundScope = deps.backgroundScope
     private val defaultDispatcher = deps.defaultDispatcher
     private val serverSources = deps.serverSources
 
@@ -180,8 +200,43 @@ internal class PluginBrowseCore(
 
     internal fun sourceSignedInKey(storageId: Long): String = "source.$storageId.signed-in"
 
-    internal suspend fun refreshLocked(): Unit =
-        withContext(defaultDispatcher) {
+    internal suspend fun refreshLocked(): Unit = withContext(defaultDispatcher) {
+        // A newer refresh supersedes the previous background pass before it starts: it would hold
+        // a publisher's lock (waiting for a stalled document) that this refresh needs. Whatever it
+        // already stored stays applied, and its own rebuild still runs.
+        publisherSync?.cancelAndJoin()
+        publisherSync = null
+        var notRefreshed: List<ExtensionRepository> = emptyList()
+        val failure = refreshVisibleLocked { notRefreshed = it }
+        // The selected repositories' rows are published first; then every other configured
+        // repository's rotation, withdrawals and key revocation are synced as well, so a selection
+        // never delays a publisher's revocation. That runs outside the operation lock (the caller's
+        // next install or switch does not wait for it); its failures are only logged.
+        startPublisherSync(notRefreshed)
+        failure?.let { throw it }
+    }
+
+    @Volatile
+    private var publisherSync: Job? = null
+
+    private suspend fun startPublisherSync(repositories: List<ExtensionRepository>) {
+        if (repositories.isEmpty()) return
+        val scope = backgroundScope
+        if (scope == null) {
+            // Previews and tests without a background scope: inline, under the caller's lock.
+            showingStoredChanges { onStored -> syncPublisherDocumentsOf(repositories, onStored) }
+            return
+        }
+        publisherSync = scope.launch(defaultDispatcher) { syncPublisherDocumentsOf(repositories) }
+    }
+
+    /** Waits for the background publisher-document sync the last refresh started, if any. */
+    internal suspend fun awaitPublisherSync() {
+        publisherSync?.join()
+    }
+
+    /** The visible repositories' refresh; its failure is returned (already shown), only cancellation is thrown. */
+    private suspend fun refreshVisibleLocked(reportNotRefreshed: (List<ExtensionRepository>) -> Unit): Throwable? {
         shared.mutableState.value = shared.mutableState.value.copy(isRefreshing = true, errorMessage = null)
         try {
             ensureInstalledLoaded()
@@ -203,30 +258,44 @@ internal class PluginBrowseCore(
             val visibleRepositories = selected?.let { selectedId ->
                 repositories.filter { it.baseUrl == selectedId }
             } ?: repositories
+            if (packageSecurity != null) reportNotRefreshed(repositories - visibleRepositories.toSet())
             // A repository is optional metadata; it must not hold the reader/browse UI hostage
-            // when a host is offline, a GitHub branch moved, or a LAN server is unreachable.
-            withTimeoutOrNull(BROWSE_REMOTE_REFRESH_TIMEOUT_MILLIS) {
-                // Publishers' rotations, withdrawals and key revocations first, so this refresh
-                // already sees the current key and an installed package goes inert at once.
-                packageSecurity?.let { security ->
-                    for (repository in repositories) {
-                        // Re-evaluated as soon as a change is stored, even if a later fetch times out.
-                        security.syncPublisherDocuments(repository.baseUrl) { manager.loadInstalled() }
-                    }
-                }
-                val refreshed = manager.refreshWithAdmissions(visibleRepositories)
-                shared.descriptors = refreshed.descriptors.associateBy { it.id }
-                shared.repositorySnapshots = refreshed.snapshots
-                shared.repositoriesNeedingTrust = refreshed.repositoriesNeedingTrust
+            // when a host is offline, a GitHub branch moved, or a LAN server is unreachable. Each
+            // repository has its own deadline (a timeout is that repository's error), so a stalled
+            // one neither hides the others' results nor stays silent.
+            // Publishers' rotations, withdrawals and key revocations first (per repository), so this
+            // refresh already sees the current key and an installed package goes inert at once.
+            val refreshed = showingStoredChanges { onStored ->
+                manager.refreshWithAdmissions(
+                    visibleRepositories,
+                    perRepositoryTimeoutMillis = BROWSE_REMOTE_REFRESH_TIMEOUT_MILLIS,
+                    beforeFetch = { repository -> syncPublisherDocuments(repository, onStored) },
+                )
             }
-            rebuildSnapshot(errorMessage = null)
-            // The repositories and their indexes are as fresh as they get: pre-install what the account has used.
-            shared.preinstallSignal.trySend(Unit)
+            shared.descriptors = refreshed.descriptors.associateBy { it.id }
+            shared.repositorySnapshots = refreshed.snapshots
+            // Only the repositories asked now get a new verdict; the others keep theirs until
+            // they are refreshed again (or removed, see rebuildSnapshot).
+            val attempted = visibleRepositories.mapTo(hashSetOf()) { it.baseUrl }
+            shared.repositoriesNeedingTrust = shared.repositoriesNeedingTrust.filterTo(hashSetOf()) { it !in attempted } +
+                refreshed.repositoriesNeedingTrust
+            shared.repositoryErrors = shared.repositoryErrors.filterKeys { it !in attempted } +
+                refreshed.failures.mapValues { (_, error) -> error.message ?: error::class.simpleName.orEmpty() }
+            shared.repositoriesWithChangedKey = shared.repositoriesWithChangedKey.filterTo(hashSetOf()) { it !in attempted } +
+                refreshed.failures.filterValues { it.isKeyChangedDuringFetch() }.keys
+            // Refreshing exactly one repository keeps its original contract: the failure is
+            // the operation's error. Everything else already succeeded stays published above.
+            val singleFailure = refreshed.failures.values.firstOrNull()?.takeIf { visibleRepositories.size == 1 }
+            if (singleFailure == null) {
+                rebuildSnapshot(errorMessage = null)
+                // The repositories and their indexes are as fresh as they get: pre-install what the account has used.
+                shared.preinstallSignal.trySend(Unit)
+            }
+            return singleFailure?.let { shownFailure(it) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Throwable) {
-            rebuildSnapshot(errorMessage = error.message ?: "Unable to refresh extensions")
-            throw error
+            return shownFailure(error)
         } finally {
             // Cancellation makes further suspension unsafe, but this synchronous StateFlow update
             // must still release the loading scrim. A successful rebuild already cleared the flag.
@@ -234,6 +303,109 @@ internal class PluginBrowseCore(
             if (current.isRefreshing) shared.mutableState.value = current.copy(isRefreshing = false)
         }
     }
+
+    /**
+     * Runs [block], handing it the callback for a stored publisher-document change. With a
+     * background scope that change already rebuilds the snapshot on its own; without one (previews
+     * and tests) it is rebuilt here, under the caller's operation lock, even when [block] then fails
+     * or is cancelled. A failing rebuild is only logged: [block]'s own outcome is kept.
+     */
+    private suspend fun <T> showingStoredChanges(block: suspend (onStored: () -> Unit) -> T): T {
+        val stored = MutableStateFlow(false)
+        try {
+            return block { stored.value = true }
+        } finally {
+            if (stored.value && backgroundScope == null) rebuildAfterStoredChange()
+        }
+    }
+
+    private suspend fun rebuildAfterStoredChange(): Unit = withContext(NonCancellable) {
+        val current = shared.mutableState.value
+        try {
+            rebuildSnapshot(errorMessage = current.errorMessage, isRefreshing = current.isRefreshing)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (logged: Exception) {
+            Log.warn("Plugin", logged) { "Rebuilding the browse state after a publisher-document change failed" }
+        }
+    }
+
+    /**
+     * [repository]'s publisher documents synced before an index of it is used outside a refresh
+     * (an account pre-install). Caller holds the operation lock. Throws when a document is unresolved.
+     */
+    internal suspend fun syncPublisherDocumentsBeforeIndex(repository: ExtensionRepository): Unit =
+        showingStoredChanges { onStored -> syncPublisherDocuments(repository, onStored) }
+
+    private suspend fun shownFailure(error: Throwable): Throwable {
+        rebuildSnapshot(errorMessage = error.message ?: "Unable to refresh extensions")
+        return error
+    }
+
+    /**
+     * Syncs [repository]'s publisher documents. [onStored] runs whenever a change was stored, even
+     * if the sync then fails or is cancelled. Throws when a document could not be resolved: an
+     * index of that repository must not be admitted then.
+     */
+    private suspend fun syncPublisherDocuments(repository: ExtensionRepository, onStored: () -> Unit = {}) {
+        packageSecurity?.syncPublisherDocuments(
+            repository.baseUrl,
+            documentTimeoutMillis = BROWSE_PUBLISHER_DOCUMENT_TIMEOUT_MILLIS,
+        ) {
+            // Runs as soon as a change is stored, even if the sync is then cancelled or fails: the
+            // runtimes are re-evaluated at once (their own locks), and the snapshot is rebuilt by a
+            // job of its own, so a cancelled sync cannot leave a withdrawn source on screen.
+            onStored()
+            manager.loadInstalled()
+            backgroundScope?.launch(defaultDispatcher) {
+                shared.operationMutex.withLock { rebuildSnapshot(errorMessage = shared.mutableState.value.errorMessage) }
+            }
+        }
+    }
+
+    /**
+     * Publisher documents of repositories that are not refreshed now; failures are only logged. A
+     * repository removed in the meantime is skipped.
+     */
+    private suspend fun syncPublisherDocumentsOf(repositories: List<ExtensionRepository>, onStored: () -> Unit = {}) {
+        val permits = Semaphore(BROWSE_PUBLISHER_SYNC_CONCURRENCY)
+        coroutineScope {
+            repositories.map { repository ->
+                async {
+                    permits.withPermit {
+                        try {
+                            if (repositoryStore.list().any { it.baseUrl == repository.baseUrl }) {
+                                syncPublisherDocuments(repository, onStored)
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (unsyncable: ExtensionRepositoryException.InvalidUrl) {
+                            // A plain http:// URL this client refuses (a local repository left in the settings
+                            // while developer mode is off) has no publisher to sync: say so at debug level,
+                            // not as a warning on every refresh. Any other invalid URL, and any other
+                            // failure, is still logged as a warning below.
+                            if (isCanonicalUrlRefusal(repository.baseUrl)) {
+                                Log.debug("Plugin", unsyncable) { "Skipping publisher document sync: not an admitted repository URL" }
+                            } else {
+                                Log.warn("Plugin", unsyncable) {
+                                    "Publisher document sync failed for a repository that is not being refreshed"
+                                }
+                            }
+                        } catch (logged: Throwable) {
+                            Log.warn("Plugin", logged) {
+                                "Publisher document sync failed for a repository that is not being refreshed"
+                            }
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
+    /** True only for a plain-HTTP URL the client refuses: any other invalid URL stays a warning. */
+    private fun isCanonicalUrlRefusal(baseUrl: String): Boolean =
+        baseUrl.trim().startsWith("http://", ignoreCase = true) &&
+            runCatching { repositoryClient.canonicalBaseUrl(baseUrl) }.exceptionOrNull() is ExtensionRepositoryException.InvalidUrl
 
     internal suspend fun ensureInstalledLoaded(): Unit = installedLoadMutex.withLock {
         if (!loadedInstalled) {
@@ -280,6 +452,12 @@ internal class PluginBrowseCore(
         reuseUnchangedSources: Boolean = false,
     ): Unit = withContext(defaultDispatcher) {
         val repositories = repositoryStore.list()
+        // A repository removed by sync or restore must not leave its error or trust flag behind to
+        // reappear when the same URL is added again.
+        val configuredUrls = repositories.mapTo(hashSetOf()) { it.baseUrl }
+        shared.repositoryErrors = shared.repositoryErrors.filterKeys { it in configuredUrls }
+        shared.repositoriesNeedingTrust = shared.repositoriesNeedingTrust.filterTo(hashSetOf()) { it in configuredUrls }
+        shared.repositoriesWithChangedKey = shared.repositoriesWithChangedKey.filterTo(hashSetOf()) { it in configuredUrls }
         val repositoryRows = repositories.map { it.toBrowseRepository() }
             .distinctBy(BrowseRepository::url)
         val selectedRowId = repositoryStore.selected()
@@ -301,9 +479,12 @@ internal class PluginBrowseCore(
         val liveV2SourceKeys = extensionDescriptorsV2.flatMap { it.sources }
             .mapTo(linkedSetOf()) { it.sourceKey }
         shared.pruneV2SourceMappings(liveV2SourceKeys)
+        // Installed packages whose repository was removed are no longer in shared.descriptors but
+        // still carry their NSFW flag and icon; the source descriptors come from the full set.
         // A stored `host.` package still has a descriptor (the extensions list shows it, so it can be
         // removed), but it must not describe a source it can never serve.
-        val sourceDescriptors = shared.descriptors.values.filterNot { ServerSourceIdentity.isHostReserved(it.id) }.flatMap { descriptor ->
+        val knownDescriptors = manager.installedExtensionDescriptors().associateBy { it.id } + shared.descriptors
+        val sourceDescriptors = knownDescriptors.values.filterNot { ServerSourceIdentity.isHostReserved(it.id) }.flatMap { descriptor ->
             descriptor.sources.map { source -> source.id to descriptor }
         }.toMap()
         val rebuiltSourceProjections = linkedMapOf<Long, BrowseSourceProjection>()
@@ -482,7 +663,9 @@ internal class PluginBrowseCore(
             .distinctBy(BrowseSource::identityKey)
             .sortedWith(compareBy<BrowseSource> { it.language }.thenBy { it.name.lowercase() })
         val preinstalledIds = repositoryConfig.packageList(PREINSTALLED_KEY)
-        val extensions = shared.descriptors.values.map { descriptor ->
+        // Installed packages are listed from the local store too, so a cold start whose
+        // repositories failed (or have not answered yet) still shows them for disable/remove.
+        val extensions = knownDescriptors.values.map { descriptor ->
             val local = installed[descriptor.id]
             // A verified digest is integrity state, not permission to execute sensitive host
             // services. The UI's execution switch reflects the exact-artifact approval gate.
@@ -510,13 +693,26 @@ internal class PluginBrowseCore(
             )
         }
         shared.sourceProjections = rebuiltSourceProjections
+        val installedSources = installed.values.flatMap { stored ->
+            stored.manifest.sources.orEmpty().map { source ->
+                val publishedSourceId = source.canonicalSourceId ?: source.id.toString()
+                InstalledSourceIdentity(
+                    installKey = stored.manifest.id,
+                    localId = source.id,
+                    publishedSourceId = publishedSourceId,
+                    // As the decoder runs it: a numeric source id is the engine id itself; only a
+                    // string id falls back to its declared legacy numeric id.
+                    legacyNumericId = publishedSourceId.toLongOrNull() ?: source.legacyLongId?.toLongOrNull(),
+                )
+            }
+        }
         shared.mutableState.value = BrowseSnapshot(
             repositories = repositoryRows,
             selectedRepositoryId = selectedRowId,
             repositorySuggestions = repositoryConfig.repositorySuggestions(),
             sources = sources,
             extensions = extensions,
-            migrations = migrationProvider.candidates().map { it.resolvedAgainst(sources) },
+            migrations = migrationProvider.candidates().map { it.resolvedAgainst(sources, installedSources) },
             isRefreshing = isRefreshing,
             errorMessage = errorMessage,
         )
@@ -529,7 +725,12 @@ internal class PluginBrowseCore(
         website = website,
         signingFingerprint = signingKeyFingerprint.takeIf { it.isNotBlank() },
         needsPublisherTrust = baseUrl in shared.repositoriesNeedingTrust,
+        refreshError = shared.repositoryErrors[baseUrl],
+        signingKeyChangedDuringRefresh = baseUrl in shared.repositoriesWithChangedKey,
     )
+
+    private fun Throwable.isKeyChangedDuringFetch(): Boolean =
+        generateSequence(this) { it.cause }.any { it is RepositoryTrustException.KeyRotatedDuringFetch }
 
     internal fun sourceEnabledKey(sourceId: Long): String = "source.$sourceId.enabled"
 

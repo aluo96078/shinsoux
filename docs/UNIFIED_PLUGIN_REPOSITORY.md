@@ -4,13 +4,13 @@
 
 - 導覽：[插件系統總覽](PLUGIN_SYSTEM.md) · [插件系統事件接口架構](PLUGIN_SYSTEM_EVENT_ARCHITECTURE.md)
 - 上游歷史專案：[Shinsou](https://github.com/aluo96078/shinsou) · [ShuYue](https://github.com/aluo96078/shuyue)
-- 官方 V2 repository：<https://github.com/aluo96078/shinsou_plugin>
+- 範例 V2 repository（公開教學範例）：<https://github.com/aluo96078/shinsou_plugin_example>
 
 Shinsou X 依 fetched JSON shape 偵測 repository 格式，不依 URL 檔名、GitHub hostname、`index.json`
 字樣或本機／LAN 位址猜測 protocol。這讓歷史 Shinsou、Mihon metadata、unified-v1 與 V2 repository
 可以使用相同的新增入口，同時維持不同的 execution admission。
 
-Production executable repository 必須以 pinned Ed25519 `shinsou-signed-envelope-v1` 發布。Envelope 的 key 必須命中 Host 事先配置的 trust root，並檢查 sequence replay／equivocation、payload SHA-256 與 byte size；unsigned 僅是明示的 local/developer compatibility 例外。這裡不宣稱官方簽章已部署：正式發布前仍須配置 out-of-band public key／fingerprint、簽署 repository/index/sidecar、持久化 watermark，並完成 rotation、撤銷與跨平台驗證。
+Production executable repository 必須以 pinned Ed25519 `shinsou-signed-envelope-v1` 發布。Envelope 的 key 必須命中 Host 事先配置的 trust root，並檢查 sequence replay／equivocation、payload SHA-256 與 byte size；unsigned 僅是明示的 local/developer compatibility 例外。這裡不宣稱任何 repository 的簽章已部署：正式發布前仍須配置 out-of-band public key／fingerprint、簽署 repository/index/sidecar、持久化 watermark，並完成 rotation、撤銷與跨平台驗證。
 
 ## 相容矩陣
 
@@ -105,9 +105,9 @@ quarantine、明確 approval，才會建立 runtime。
 - `referenceOnly: true`；
 - `legacyCompatibilityOnly: true`。
 
-官方 `example.dual` 展示同 package 內一個 `PLAIN_TEXT` 小說來源與一個 `IMAGE_SEQUENCE` 漫畫來源，
+範例庫的 `example.dual` 展示同 package 內一個 `PLAIN_TEXT` 小說來源與一個 `IMAGE_SEQUENCE` 漫畫來源，
 但明確標為 `referenceOnly: true`、`installable: false`。V2 schema 能描述 mixed package；目前 generic
-adapter 與 reviewed ShuYue coordinator 尚未保證此組合的完整 production runtime，因此官方可安裝
+adapter 與 reviewed ShuYue coordinator 尚未保證此組合的完整 production runtime，因此可安裝
 漫畫與小說來源採分包發布。
 
 ## Sidecar cross-check
@@ -120,11 +120,11 @@ quarantine metadata；這是下載記錄，不是索引內的發布者 digest bi
 - format 與 contract version；
 - package ID、version、version code；
 - script URL、script SHA-256 與 byte size；
-- content contract 與 type；官方 repository smoke test另會比對 content kinds；
+- content contract 與 type；套件庫 smoke test 另會比對 content kinds；
 - 每個 exact `SourceKey`、source ID 與 `browserSessionOrigins`；
 - requested Host permission 與 system-event declaration；reviewed ShuYue admission 另比對 capabilities。
 
-上述 Host admission 欄位不一致會使該 entry fail closed。官方發布 smoke test 還會完整比對
+上述 Host admission 欄位不一致會使該 entry fail closed。套件庫發布 smoke test 還會完整比對
 index／script metadata／sidecar 的 content kinds、capabilities 與 runtime permissions；generic Shinsou
 Host 目前尚未把這三組欄位全部保留為 runtime enforcement。Repository 的 permission declaration 只是
 review input，不能自行建立 execution 或 system-event grant。
@@ -169,26 +169,29 @@ exact reviewed runtime，generic steady-state 記憶體與效能不變。
 
 ## 本地測試
 
-從官方 plugin repository 根目錄啟動靜態 server：
+從 plugin repository（例如範例庫 `shinsou_plugin_example`）的未簽章原始檔目錄 `src/` 啟動靜態 server
+（根目錄的簽章副本由 GitHub Actions 產生，剛建立的 repository 還沒有）：
 
 ```sh
-python3 -m http.server 18081 --directory /path/to/shinsou_plugin
+python3 -m http.server 18081 --directory /path/to/shinsou_plugin_example/src
 ```
 
-在 App 加入以下基底 URL：
+App 只接受開發者模式下的 HTTP repository：先在「設定 → 套件安全」開啟**開發者模式**，再加入以下基底 URL：
 
 ```text
 http://127.0.0.1:18081
 ```
 
-若是實體裝置，將 `127.0.0.1` 換成 Mac 的 LAN 位址。正式官方 URL 為：
+若是實體裝置，將 `127.0.0.1` 換成 Mac 的私有 IPv4 LAN 位址，並在開發者模式中加入該位址；沒有加入的位址會被拒絕。
+開發者模式載入的套件標示為「開發中」，與正式安裝分開。公開教學範例庫的 URL 為（僅作範例；沒有任何套件庫享有特權，所有 repository 的 sidecar 都必須宣告 runtime）：
 
 ```text
-https://raw.githubusercontent.com/aluo96078/shinsou_plugin/refs/heads/master
+https://raw.githubusercontent.com/aluo96078/shinsou_plugin_example/refs/heads/master
 ```
 
-舊 `merged-shuyue/` 只保留 unified-v1／遷移 fixture；根 `index.json` 才是目前 Extension v2 source of
-truth。發布前從 plugin repository 執行：
+舊 `merged-shuyue/` 只保留 unified-v1／遷移 fixture。作者維護的 Extension v2 source of truth 是
+`src/index.json`（未簽章）；根目錄的 `index.json` 等簽章副本由簽章 workflow 產生，App 實際讀取的是後者，
+請勿手動修改。發布前從 plugin repository 執行：
 
 ```sh
 node test/v2-migration-smoke.js
@@ -196,5 +199,5 @@ git diff --check
 ```
 
 Smoke test 會驗證索引、script digest、sidecar binding、權限與 migration fixture，不會登入或請求
-正式第三方來源。Package schema 與作者清單見官方
-[`shinsou-extension-creator`](https://github.com/aluo96078/shinsou_plugin/blob/master/skills/shinsou-extension-creator/SKILL.md)。
+正式第三方來源。Package schema 與作者清單見範例庫的
+[`shinsou-extension-creator`](https://github.com/aluo96078/shinsou_plugin_example/blob/master/skills/shinsou-extension-creator/SKILL.md)。

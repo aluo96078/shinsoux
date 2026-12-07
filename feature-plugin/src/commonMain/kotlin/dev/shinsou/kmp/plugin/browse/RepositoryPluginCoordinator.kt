@@ -262,42 +262,59 @@ public class RepositoryPluginCoordinator(
         return PluginReaderChapterReference(manga.source, chapter.toSource())
     }
 
-    override suspend fun migrate(mangaId: Long, target: BrowseManga): Unit = mutationMutex.withLock {
-        val snapshot = repository.currentSnapshot
-        val manga = snapshot.mangas.firstOrNull { it.id == mangaId }
-            ?: throw IllegalArgumentException("Unknown manga: $mangaId")
-        require(manga.source != LOCAL_SOURCE_ID && target.sourceKey == null) {
-            "Extension-backed titles migrate only between extension sources"
-        }
-        val targetSource = manager.source(target.sourceId)
-            ?: throw IllegalStateException("Source '${target.sourceId}' is not loaded")
-        val details = targetSource.getMangaDetails(
-            SManga(target.url, target.title, author = target.author, thumbnailUrl = target.thumbnailUrl),
-        )
-        // The strict list: a chapter the source could not describe would read as gone, its progress dropped.
-        val remoteChapters = targetSource.getMigrationChapterList(details)
-        check(remoteChapters.isNotEmpty()) { "The target source returned no chapters" }
-
-        val oldChapters = snapshot.chapters.filter { it.mangaId == mangaId }
-        val claimedIds = mutableSetOf<Long>()
-        val migrated = remoteChapters.mapIndexed { order, remote ->
-            val match = oldChapters.firstOrNull { old ->
-                old.id !in claimedIds && when {
-                    remote.chapterNumber >= 0 && old.chapterNumber >= 0 ->
-                        remote.chapterNumber == old.chapterNumber && remote.scanlator == old.scanlator
-                    else -> remote.name.equals(old.name, ignoreCase = true)
-                }
+    override suspend fun migrate(
+        mangaId: Long,
+        target: BrowseManga,
+        guardCommit: suspend (commit: suspend () -> Unit) -> Unit,
+    ): Unit =
+        mutationMutex.withLock {
+            val snapshot = repository.currentSnapshot
+            val manga = snapshot.mangas.firstOrNull { it.id == mangaId }
+                ?: throw IllegalArgumentException("Unknown manga: $mangaId")
+            require(manga.source != LOCAL_SOURCE_ID && target.sourceKey == null) {
+                "Extension-backed titles migrate only between extension sources"
             }
-            match?.id?.let(claimedIds::add)
-            remote.toDomain(mangaId, newestFirstSourceOrder(order, remoteChapters.size), now(), match)
-        }
+            val targetSource = manager.source(target.sourceId)
+                ?: throw IllegalStateException("Source '${target.sourceId}' is not loaded")
+            val details = targetSource.getMangaDetails(
+                SManga(target.url, target.title, author = target.author, thumbnailUrl = target.thumbnailUrl),
+            )
+            // The strict list: a chapter the source could not describe would read as gone, its progress dropped.
+            val remoteChapters = targetSource.getMigrationChapterList(details)
+            check(remoteChapters.isNotEmpty()) { "The target source returned no chapters" }
 
-        repository.updateManga(mangaId) { latest ->
-            details.merging(latest, targetSource.id, now())
+            val oldChapters = snapshot.chapters.filter { it.mangaId == mangaId }
+            val claimedIds = mutableSetOf<Long>()
+            val migrated = remoteChapters.mapIndexed { order, remote ->
+                val match = oldChapters.firstOrNull { old ->
+                    old.id !in claimedIds && when {
+                        remote.chapterNumber >= 0 && old.chapterNumber >= 0 ->
+                            remote.chapterNumber == old.chapterNumber && remote.scanlator == old.scanlator
+                        else -> remote.name.equals(old.name, ignoreCase = true)
+                    }
+                }
+                match?.id?.let(claimedIds::add)
+                remote.toDomain(mangaId, newestFirstSourceOrder(order, remoteChapters.size), now(), match)
+            }
+
+            // The target may have been disabled (or removed) while its chapters were read: the guard
+            // re-checks that and keeps it from changing until the single-transaction commit is done.
+            // Lock order: mutationMutex -> (guard's) operationMutex -> repository mutex.
+            // Also: the target must still be the same loaded source (not uninstalled, not replaced
+            // by another package) when the write happens; the enabled flag alone can outlive it.
+            guardCommit {
+                check(manager.source(target.sourceId) === targetSource) {
+                    "The target source is no longer installed; nothing was changed"
+                }
+                repository.replaceMangaWithChapters(
+                    mangaId = mangaId,
+                    expectedSource = manga.source,
+                    transform = { latest -> details.merging(latest, targetSource.id, now()) },
+                    chapters = migrated,
+                    removedChapterIds = oldChapters.filterNot { it.id in claimedIds }.map { it.id },
+                )
+            }
         }
-        repository.upsertChapters(migrated)
-        oldChapters.filterNot { it.id in claimedIds }.forEach { repository.deleteChapter(it.id) }
-    }
 
     override suspend fun candidates(): List<MigrationCandidate> {
         val snapshot = repository.currentSnapshot

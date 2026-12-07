@@ -62,7 +62,8 @@ internal class LegacyMangaExtensionSourceV2(
     contentKinds: Set<ContentKind> = setOf(ContentKind.IMAGE_SEQUENCE),
     /** Shared by every adapter built over the same live source (one is built per lookup). */
     private val completeLists: LegacyCompleteChapterLists = LegacyCompleteChapterLists(),
-) : ExtensionSourceV2, WebChallengeUserAgentSourceV2 {
+) : ExtensionSourceV2, WebChallengeUserAgentSourceV2, RuntimeIdentifiedExtensionSourceV2 {
+    override val runtimeIdentity: Any get() = source
     private val extraProviders = additionalRepresentations.toList()
     private val ownKinds: Set<ContentKind> = contentKinds intersect supportedKindsOf(source)
     private val contentResolver = MultiRepresentationContentResolverV2(

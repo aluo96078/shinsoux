@@ -13,7 +13,7 @@ import kotlinx.coroutines.yield
 
 /**
  * The content store's background maintenance (docs/architecture/0007 B2): discarding the legacy
- * outbox, recovering orphaned blobs, and the derived-data pass (rights invalidations, expired and
+ * outbox (and clearing what an interrupted import left in its scratch directory), recovering orphaned blobs, and the derived-data pass (rights invalidations, expired and
  * unauthorized derived rows, the search index).
  *
  * The composition root used to keep these jobs, their signal channels and the recovery
@@ -53,6 +53,7 @@ public class ContentBackgroundWork(
     public fun startOutboxDiscarder() {
         if (outboxDiscardJob?.isActive == true) return
         outboxDiscardJob = scope.launch(dispatcher) {
+            sweepImportScratch()
             for (ignored in outboxDiscardSignals) {
                 try {
                     yield()
@@ -65,6 +66,18 @@ public class ContentBackgroundWork(
                     // retries the discard.
                 }
             }
+        }
+    }
+
+    /**
+     * The files of an import that did not finish (a crash, a kill) are not needed again: the
+     * import starts over from the document. What a session that is open owns is never removed.
+     */
+    private fun sweepImportScratch() {
+        try {
+            foundation.importScratch?.sweepStale()
+        } catch (logged: Exception) {
+            Log.warn("Startup", logged) { "Could not clear the import scratch directory" }
         }
     }
 

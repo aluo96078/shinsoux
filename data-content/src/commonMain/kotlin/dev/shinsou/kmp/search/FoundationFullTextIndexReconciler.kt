@@ -1,8 +1,10 @@
 package dev.shinsou.kmp.search
 
 import dev.shinsou.kmp.domain.content.BlobRef
+import dev.shinsou.kmp.content.blob.BlobReadLease
 import dev.shinsou.kmp.content.blob.ContentBlobStore
 import dev.shinsou.kmp.content.blob.ContentBlobStoreException
+import dev.shinsou.kmp.content.blob.requireReadableWithin
 import dev.shinsou.kmp.content.ContentFoundationRuntime
 import dev.shinsou.kmp.domain.content.ContentRepresentation
 import dev.shinsou.kmp.domain.content.TextBlock
@@ -10,8 +12,11 @@ import dev.shinsou.kmp.rights.ContentAccessRequest
 import dev.shinsou.kmp.content.access.ContentOperationDeniedException
 import dev.shinsou.kmp.content.access.ContentOperationGate
 import dev.shinsou.kmp.crypto.Sha256
+import dev.shinsou.kmp.domain.model.PublicationKey
 import dev.shinsou.kmp.domain.model.ReadingScope
 import dev.shinsou.kmp.domain.content.EpubSpineNavigation
+import dev.shinsou.kmp.domain.content.ExternalEpubSpine
+import dev.shinsou.kmp.content.readExternalSpine
 import dev.shinsou.kmp.rights.ContentOperation
 import dev.shinsou.kmp.rights.RightsDecision
 import dev.shinsou.kmp.rights.RightsOperationContext
@@ -47,6 +52,12 @@ public class FoundationFullTextIndexReconciler(
     private val index: DerivedLocalFullTextIndex,
     /** The text of EPUB spine documents, from the reader's semantic extraction. */
     private val epubText: EpubIndexTextReader,
+    /**
+     * Publications whose text is not indexed, and removed from the index when it is there: a title
+     * the library has retired (the earlier, single-chapter reading of a text that was converted to
+     * chapters) holds the same text as its replacement, which would give every search two hits.
+     */
+    private val excludedPublications: () -> Set<PublicationKey> = { emptySet() },
 ) {
 
     public suspend fun reconcile(): FullTextIndexReconcileResult {
@@ -63,11 +74,19 @@ public class FoundationFullTextIndexReconciler(
         var alreadyCurrentDocuments = 0
         val durableDocumentIds = LinkedHashSet<String>()
 
-        val publications = foundation.publications.all().sortedBy { it.key.value }
+        // Outlines first, then one unit row at a time: a book of 10,000 chapters is never decoded as
+        // a whole (every manifest at once), and no unit read decodes the outline again.
+        val excluded = excludedPublications()
+        val publications = foundation.publications.allOutlines().sortedBy { it.key.value }
         publications.forEach { publication ->
             publication.acquisitions.sortedBy { it.id }.forEach { acquisition ->
-                acquisition.units.sortedBy { it.key.value }.forEach { unit ->
-                    val manifest = unit.latestManifest ?: return@forEach
+                acquisition.units.sortedBy { it.key.value }.forEach unitLoop@{ outlineUnit ->
+                    if (publication.key in excluded) {
+                        // Nothing of it stays in the index: its rows are not in the durable set below.
+                        return@unitLoop
+                    }
+                    val unit = foundation.publications.readUnit(publication, outlineUnit.key) ?: return@unitLoop
+                    val manifest = unit.latestManifest ?: return@unitLoop
                     manifest.representations
                         .filterIsInstance<ContentRepresentation.PlainText>()
                         .sortedBy(ContentRepresentation.PlainText::representationId)
@@ -204,7 +223,15 @@ public class FoundationFullTextIndexReconciler(
                             yield()
                         }
                     manifest.representations
-                        .filterIsInstance<ContentRepresentation.EpubSpine>()
+                        // A spine kept in a metadata blob (docs/architecture/0011 section 6.2) is read for its unit, one at a time; an
+                        // unreadable one is left out like a missing body.
+                        .mapNotNull { stored ->
+                            if (stored is ExternalEpubSpine) {
+                                runCatching { foundation.blobStore.readExternalSpine(stored) }.getOrNull()
+                            } else {
+                                stored as? ContentRepresentation.EpubSpine
+                            }
+                        }
                         .sortedBy(ContentRepresentation.EpubSpine::representationId)
                         .forEach { representation ->
                             currentCoroutineContext().ensureActive()
@@ -405,40 +432,45 @@ public fun fullTextDocumentId(representationId: String, blockId: String): String
 
 private const val UTF8_DECODE_SLICE_BYTES: Int = 64 * 1024
 
-private suspend fun ContentBlobStore.readCancellable(reference: BlobRef): ByteArray {
+/** The largest unit text indexed: 64 MiB, what a text unit could be before the large-text mode (its chapters are at most 8 MiB). */
+internal const val MAX_SEARCH_BODY_BYTES: Long = 64L * 1024 * 1024
+
+internal suspend fun ContentBlobStore.readCancellable(reference: BlobRef, boundBytes: Long = MAX_SEARCH_BODY_BYTES): ByteArray {
     reference.validate()
-    if (reference.byteSize > Int.MAX_VALUE.toLong()) {
-        throw ContentBlobStoreException.SizeLimitExceeded(reference.byteSize, Int.MAX_VALUE.toLong())
-    }
-    if (reference.byteSize > maximumBlobSizeBytes) {
-        throw ContentBlobStoreException.SizeLimitExceeded(reference.byteSize, maximumBlobSizeBytes)
-    }
+    // The canonical text of one unit is held whole to cut its search rows: over the bound the unit is left unindexed (the caller
+    // logs it and removes its stale rows) instead of a body of any size being allocated (docs/architecture/0011 stage S5).
+    requireReadableWithin(reference, boundBytes, maximumBlobSizeBytes)
     currentCoroutineContext().ensureActive()
     val lease = openRead(reference) ?: throw ContentBlobStoreException.CorruptBlob(reference.blobId)
     val output = ByteArray(reference.byteSize.toInt())
-    var offset = 0
     // Rethrows unchanged after zeroing the partially read bytes.
     @Suppress("SuspendFunSwallowedCancellation") try {
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            val chunk = lease.readChunk() ?: break
-            require(chunk.isNotEmpty()) { "Blob reader returned an empty chunk before EOF" }
-            if (chunk.size > output.size - offset) {
-                throw ContentBlobStoreException.SizeMismatch(reference.byteSize, (offset + chunk.size).toLong())
-            }
-            chunk.copyInto(output, destinationOffset = offset)
-            offset += chunk.size
-            chunk.fill(0)
-            yield()
-        }
-        if (offset != output.size) {
-            throw ContentBlobStoreException.SizeMismatch(reference.byteSize, offset.toLong())
-        }
+        lease.fillCancellable(reference, output)
         return output
     } catch (failure: Throwable) {
         output.fill(0)
         throw failure
     } finally {
         lease.close()
+    }
+}
+
+/** Reads the body of [reference] into [output], which is exactly its size, a chunk at a time with a chance to cancel between chunks. */
+private suspend fun BlobReadLease.fillCancellable(reference: BlobRef, output: ByteArray) {
+    var offset = 0
+    while (true) {
+        currentCoroutineContext().ensureActive()
+        val chunk = readChunk() ?: break
+        require(chunk.isNotEmpty()) { "Blob reader returned an empty chunk before EOF" }
+        if (chunk.size > output.size - offset) {
+            throw ContentBlobStoreException.SizeMismatch(reference.byteSize, (offset + chunk.size).toLong())
+        }
+        chunk.copyInto(output, destinationOffset = offset)
+        offset += chunk.size
+        chunk.fill(0)
+        yield()
+    }
+    if (offset != output.size) {
+        throw ContentBlobStoreException.SizeMismatch(reference.byteSize, offset.toLong())
     }
 }

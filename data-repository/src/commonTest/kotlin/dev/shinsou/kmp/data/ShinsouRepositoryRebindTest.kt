@@ -69,4 +69,97 @@ class ShinsouRepositoryRebindTest {
         assertEquals(withNewChapter.chapters, repository.currentSnapshot.chapters)
         assertEquals(before.histories, repository.currentSnapshot.histories)
     }
+
+    @Test
+    fun replacingAMangaWithChaptersCommitsRowChaptersAndRemovalsTogether() = runTest {
+        val (repository, manga, chapters) = seeded()
+        repository.replaceMangaWithChapters(
+            mangaId = manga.id,
+            expectedSource = 0,
+            transform = { it.copy(source = 7, title = "New") },
+            chapters = listOf(Chapter(mangaId = manga.id, url = "new/2", name = "2")),
+            removedChapterIds = listOf(chapters[0].id),
+        )
+        val snapshot = repository.currentSnapshot
+        assertEquals(7, snapshot.mangas.single { it.id == manga.id }.source)
+        assertEquals(listOf("old/2", "new/2"), snapshot.chapters.filter { it.mangaId == manga.id }.map { it.url })
+        assertEquals(listOf(chapters[1].id), snapshot.histories.map { it.chapterId })
+    }
+
+    @Test
+    fun aFailingChapterStepLeavesTheMangaRowAndChaptersUnchanged() = runTest {
+        val (repository, manga, chapters) = seeded()
+        val before = repository.currentSnapshot
+        // The chapter write is refused (negative page), after the row rewrite was computed.
+        assertFailsWith<RepositoryConstraintException> {
+            repository.replaceMangaWithChapters(
+                manga.id, 0, { it.copy(source = 7, title = "New") },
+                listOf(Chapter(mangaId = manga.id, url = "new/2", name = "2", lastPageRead = -1)),
+                listOf(chapters[0].id),
+            )
+        }
+        // A removal of a chapter that does not exist is refused too.
+        assertFailsWith<RepositoryConstraintException> {
+            repository.replaceMangaWithChapters(manga.id, 0, { it.copy(source = 7) }, emptyList(), listOf(9999L))
+        }
+        // The row moved to another source meanwhile.
+        assertFailsWith<RepositoryConstraintException> {
+            repository.replaceMangaWithChapters(manga.id, 5, { it.copy(source = 7) }, emptyList(), emptyList())
+        }
+        val after = repository.currentSnapshot
+        assertEquals(before.mangas, after.mangas)
+        assertEquals(before.chapters, after.chapters)
+        assertEquals(before.histories, after.histories)
+    }
+
+    @Test
+    fun aDuplicateRowFoundInsideTheCommitRefusesTheRebind() = runTest {
+        val (repository, manga, chapters) = seeded()
+        // A row for the same title in another URL format that plain URL equality cannot see.
+        repository.upsertManga(Manga(source = 0, url = "typed://same-title", title = "Same", favorite = true))
+        val before = repository.currentSnapshot
+        assertFailsWith<RepositoryConstraintException> {
+            repository.rebindLibraryTitle(
+                mangaId = manga.id,
+                expectedUrl = "local://old",
+                transform = { it.copy(url = "local://new") },
+                rewrittenChapters = listOf(chapters[1].copy(url = "new/2")),
+                removedChapterIds = listOf(chapters[0].id),
+                isTargetDuplicate = { it.url == "typed://same-title" },
+            )
+        }
+        assertEquals(before.mangas, repository.currentSnapshot.mangas)
+        assertEquals(before.chapters, repository.currentSnapshot.chapters)
+    }
+
+    @Test
+    fun progressWrittenAfterThePlanSurvivesARebind() = runTest {
+        val (repository, manga, chapters) = seeded()
+        val planned = chapters[1].copy(url = "new/2") // lastPageRead = 4, unread
+        // The reader moves on after the plan was made.
+        repository.patchChapter(chapters[1].id, dev.shinsou.kmp.domain.model.ChapterPatch(read = true, bookmark = true, lastPageRead = 9))
+        repository.rebindLibraryTitle(
+            manga.id, "local://old", { it.copy(url = "local://new") },
+            listOf(planned), listOf(chapters[0].id),
+        )
+        val moved = repository.currentSnapshot.chapters.single { it.id == chapters[1].id }
+        assertEquals("new/2", moved.url)
+        assertEquals(9, moved.lastPageRead)
+        assertTrue(moved.read)
+        assertTrue(moved.bookmark)
+    }
+
+    @Test
+    fun progressWrittenAfterThePlanSurvivesAReplace() = runTest {
+        val (repository, manga, chapters) = seeded()
+        val planned = chapters[1].copy(url = "new/2")
+        repository.patchChapter(chapters[1].id, dev.shinsou.kmp.domain.model.ChapterPatch(read = true, lastPageRead = 11))
+        repository.replaceMangaWithChapters(
+            manga.id, 0, { it.copy(source = 7) }, listOf(planned), listOf(chapters[0].id),
+        )
+        val moved = repository.currentSnapshot.chapters.single { it.id == chapters[1].id }
+        assertEquals("new/2", moved.url)
+        assertEquals(11, moved.lastPageRead)
+        assertTrue(moved.read)
+    }
 }
