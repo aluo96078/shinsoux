@@ -147,6 +147,9 @@ internal class DesktopAppServices(
         true
     }.onFailure { Log.warn("Desktop", it) { "Copying text to the clipboard failed" } }.getOrDefault(false)
 
+    // AWT has no way to mark a clip as secret or to limit its lifetime.
+    override fun copySecret(label: String, text: String): Boolean = copyText(label, text)
+
     // A clipboard holding no text (or busy elsewhere) reads as empty; that is not a failure.
     override suspend fun readClipboardText(): String? = runCatchingCancellable {
         Toolkit.getDefaultToolkit().systemClipboard

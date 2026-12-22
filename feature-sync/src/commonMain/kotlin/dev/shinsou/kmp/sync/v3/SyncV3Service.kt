@@ -80,6 +80,8 @@ public class SyncV3Service internal constructor(
     passkeyAuthenticator: PasskeyAuthenticator? = null,
     recheckWait: suspend (Long) -> Unit = { delay(it) },
     transitionWait: suspend (Long) -> Unit = { delay(it) },
+    /** The wait of a device hand-off's expiry timer; a test gives it virtual time. */
+    handoffWait: suspend (Long) -> Unit = { delay(it) },
     /** The app's stable installation id (ADR-0015 §11.14.6): sent with every sign-in so signing in again claims the same device row. */
     private val installationIds: SyncInstallationIdStore = SyncInstallationIdStore.None,
     /** How long an encryption change may hold the sync cycle lock (ADR-0015 §11.14.8); tests shorten it. */
@@ -168,7 +170,7 @@ public class SyncV3Service internal constructor(
         ),
     )
     private val pusher = SyncPusher(context, tokens, puller, clocks, leaving::mayLeave)
-    private val social = SyncSocialClient(context, tokens)
+    private val social = SyncSocialClient(context, tokens) { generation -> prepareSocialWrite(null, false, generation) }
     private val pendingAccepts = SyncPendingAccepts(context, tokens, clocks, puller)
 
     private val cycleLocker = object : CycleLocker {
@@ -180,7 +182,9 @@ public class SyncV3Service internal constructor(
     /** The times a cycle was scheduled for (a deferred reconciliation's retry); for tests. */
     @Volatile internal var scheduledForTest: List<Long> = emptyList()
 
-    private val e2eeHooks = SyncE2eeHooks(cycleLocker, puller, clocks, transitionWait, publisher, { urls -> leaving.mayLeave(urls).allowed }) {
+    private val e2eeHooks = SyncE2eeHooks(
+        cycleLocker, puller, clocks, transitionWait, publisher, { urls -> leaving.mayLeave(urls).allowed }, { block -> scope.launch { block() } },
+    ) {
         if (!requestedSyncsPausedForTest) scope.launch { syncQueued() }
     }.also { hooks ->
         // A deferred reconciliation's retry time: one cycle then, for the sign-in that asked (another one is not woken by it); a later request replaces an earlier one.
@@ -206,7 +210,7 @@ public class SyncV3Service internal constructor(
         keyStore,
         secureStorage,
         e2eeHooks,
-        E2eeOptions(passphraseKdf, journal, transitionTimings),
+        E2eeOptions(passphraseKdf, journal, transitionTimings, handoffWait),
     )
     override val e2eeState: StateFlow<E2eeState> get() = e2ee.state
 
@@ -215,7 +219,7 @@ public class SyncV3Service internal constructor(
 
     /** Passkey 的瀏覽器交接、PRF 與清單（ADR-0015 §6.6）；沒有 [passkeyAuthenticator] 的平台不顯示 Passkey 按鈕。 */
     override val passkeys: SyncPasskeyServices =
-        SyncPasskeyClient(passkeyAuthenticator, SyncPasskeyDeps(context, tokens, e2ee, scope, { deviceInfo().asPasskeyDevice() }, ::completeSignIn))
+        SyncPasskeyClient(passkeyAuthenticator, SyncPasskeyDeps(context, tokens, e2ee, scope, { deviceInfo().asPasskeyDevice() }) { address, session, installation -> completeSignIn(address, session, installation, null) })
     @Volatile private var lastApplySources: String? = null
 
     /** Runs after a resync has applied its download and before it removes what the account lost; a seam for tests, nothing otherwise. */
@@ -258,6 +262,8 @@ public class SyncV3Service internal constructor(
         cycleMutex.withLock {
             // Edits keep being tracked after the session expired, so signing in again uploads them.
             activateSession()
+            runCatchingCancellable { e2ee.rememberLevel() }
+                .onFailure { Log.warn("Sync", it) { "Recording the account's encryption level failed; it is derived again later" } }
             runCatchingCancellable { e2ee.restore() }
                 .onFailure { Log.warn("Sync", it) { "Restoring the encryption state failed; the first sync asks the server" } }
             // A deferred reconciliation that was waiting for its retry time when the app stopped: the wait goes on (the persisted time, scheduled again) -- only
@@ -332,7 +338,7 @@ public class SyncV3Service internal constructor(
         tokens.withReservedSlot {
             val info = deviceInfo()
             val session = api.login(address.baseUrl, WireLoginRequest(username.trim(), password, info))
-            completeSignIn(address, session, info.installationId)
+            completeSignIn(address, session, info.installationId, username)
         }
         Unit
     }
@@ -358,7 +364,7 @@ public class SyncV3Service internal constructor(
                     device = info,
                 ),
             )
-            completeSignIn(address, session, info.installationId)
+            completeSignIn(address, session, info.installationId, username)
         }
         Unit
     }
@@ -385,10 +391,17 @@ public class SyncV3Service internal constructor(
      * identity (the previous account's data is cleared first when it is another account) and the slot pointer; only then does memory switch.
      * Returns the sign-in's [SyncBinding], taken under the same lock.
      */
-    private suspend fun completeSignIn(address: SyncServerAddress, session: WireSession, installationId: String?): SyncBinding = offCaller {
+    private suspend fun completeSignIn(
+        address: SyncServerAddress,
+        session: WireSession,
+        installationId: String?,
+        typedName: String?,
+    ): SyncBinding = offCaller {
         val binding = cycleMutex.withLock {
             // Another account: what the previous account's projection reached is finished first, outside the transaction (the tables are cleared).
             if (!store.isSameAccount(address, session)) {
+                // The previous account's level outlives its tables; a failure to read it stops the sign-in rather than losing the record.
+                e2ee.rememberLevel()
                 runCatchingCancellable { puller.recoverApplyBeforeClear() }
                     .onFailure { Log.warn("Sync", it) { "Finishing the previous account's projection failed; its tables are cleared" } }
             }
@@ -397,7 +410,7 @@ public class SyncV3Service internal constructor(
                     session,
                     commitIdentity = { sessionKey ->
                         if (!store.isSameAccount(address, session)) store.clearAll()
-                        store.writeSignInIdentity(address, session, sessionKey)
+                        store.writeSignInIdentity(address, session, sessionKey, typedName)
                         // The installation this sign-in belongs to (a refresh uses its record, and only that one) and no attempt of an earlier sign-in.
                         store.setMeta(META_SIGNIN_INSTALLATION, installationId ?: SIGNIN_UNBOUND)
                         store.setMeta(SyncSessionTokens.META_REFRESH_ATTEMPT, null)
@@ -435,6 +448,8 @@ public class SyncV3Service internal constructor(
             val url = store.meta(META_SERVER_URL)
             val userId = store.meta(META_USER_ID)
             triggers.stopBackgroundWork()
+            runCatchingCancellable { e2ee.rememberLevel() }
+                .onFailure { Log.warn("Sync", it) { "Recording the account's encryption level before signing out failed" } }
             // What the library reached on disk is finished first (a failed flush still clears the tables: they are the account's, being removed).
             runCatchingCancellable { puller.recoverApplyBeforeClear() }
                 .onFailure { Log.warn("Sync", it) { "Finishing the projection before signing out failed; the tables are cleared" } }
@@ -512,17 +527,22 @@ public class SyncV3Service internal constructor(
     ): Result<WireShare> = offCallerCatching {
         val generation = signInStamp ?: tokens.currentGeneration
         prepareSocialWrite(workHash, confirmDisclosure, generation)
-        uploadBeforeShare()
+        uploadBeforeSocialWrite()
         val text = message.trim().take(MAX_SHARE_MESSAGE).ifEmpty { null }
-        tokens.withGeneration(generation) { url, token -> api.createShare(url, token, WireShareRequest(recipientId, workHash, text)) }
+        tokens.withGeneration(generation) { url, token ->
+            // Asked again right before every send (the retry after a token refresh included): the upload above may have found the account's state changed.
+            prepareSocialWrite(workHash, confirmDisclosure, generation)
+            api.createShare(url, token, WireShareRequest(recipientId, workHash, text))
+        }
     }
 
-    private suspend fun uploadBeforeShare() {
+    /** A share or review names a title the server must already hold: what is pending goes up first, and nothing is written when that fails. */
+    private suspend fun uploadBeforeSocialWrite() {
         // Ask the store, not the published state: a title just added to the library is marked
         // dirty before the state is republished. The store is only read under the cycle lock.
         val pending = cycleMutex.withLock { context.pendingLocalCount() }
         if (pending > 0 && !syncQueued()) {
-            throw SyncApiException(0, "unknown_work", "Pending changes could not be uploaded before sharing")
+            throw SyncApiException(0, "unknown_work", "Pending changes could not be uploaded before sharing or reviewing")
         }
     }
 
@@ -543,7 +563,10 @@ public class SyncV3Service internal constructor(
             current to SyncBinding.capture(context, tokens)
         }
         // Sent only under the sign-in it was made for (URL, session key and generation): a request for another sign-in is stopped, never sent with its tokens.
-        val share = tokens.withSession(binding) { url, token -> api.answerShare(url, token, id, "accept") }
+        val share = tokens.withSession(binding) { url, token ->
+            prepareSocialWrite(null, false, generation)
+            api.answerShare(url, token, id, "accept")
+        }
         cycleMutex.withLock {
             // Another account signed in meanwhile: the answer is not for its tables (and its own entry list is not touched).
             check(pendingAccepts.identity() == identity) { "The sign-in changed while the accept was answered" }
@@ -566,10 +589,6 @@ public class SyncV3Service internal constructor(
         }
     }
 
-    /** The social calls that write: refused up front where the account may not use them. */
-    private suspend fun <T> guardedSocial(block: suspend () -> Result<T>): Result<T> =
-        runCatchingCancellable { prepareSocialWrite(null, false, tokens.currentGeneration) }.fold({ block() }, { Result.failure(it) })
-
     /** The work's descriptor from the library record, read under the cycle lock and only while the sign-in the action began under is current. */
     private suspend fun storedWork(hash: String, generation: Long): WireWork? = cycleMutex.withLock {
         if (tokens.currentGeneration != generation) throw SyncApiException(401, "unauthorized", "The sign-in changed during the disclosure")
@@ -585,11 +604,11 @@ public class SyncV3Service internal constructor(
         offCaller { social.pendingShares() }
 
     override suspend fun dismissShare(id: String): Result<WireShare> =
-        offCaller { guardedSocial { social.dismissShare(id) } }
+        offCaller { social.dismissShare(id) }
 
     /** Removes a received share from the inbox, or withdraws one that was sent. */
     override suspend fun deleteShare(id: String): Result<Unit> =
-        offCaller { guardedSocial { social.deleteShare(id) } }
+        offCaller { social.deleteShare(id) }
 
     /** Accounts whose username starts with [query]; a leading `@` is ignored. */
     override suspend fun searchUsers(query: String, limit: Int): Result<List<WireUserSummary>> =
@@ -674,10 +693,12 @@ public class SyncV3Service internal constructor(
     ): Result<WireReview> = offCallerCatching {
         val generation = signInStamp ?: tokens.currentGeneration
         prepareSocialWrite(workHash, confirmDisclosure, generation)
-        val pending = cycleMutex.withLock { context.pendingLocalCount() }
-        if (pending > 0) syncQueued()
+        uploadBeforeSocialWrite()
         val input = WireReviewInput(rating, body.trim().take(MAX_REVIEW_BODY), spoiler)
-        tokens.withGeneration(generation) { url, token -> api.putReview(url, token, workHash, input) }
+        tokens.withGeneration(generation) { url, token ->
+            prepareSocialWrite(workHash, confirmDisclosure, generation)
+            api.putReview(url, token, workHash, input)
+        }
     }
 
     /** The work page: average rating, review count and the caller's own review. 404 when the server does not know the work. */
@@ -694,27 +715,27 @@ public class SyncV3Service internal constructor(
         offCaller { social.listReviews(workHash, sort, offset, limit) }
 
     override suspend fun deleteReview(workHash: String): Result<Unit> =
-        offCaller { guardedSocial { social.deleteReview(workHash) } }
+        offCaller { social.deleteReview(workHash) }
 
     /** Idempotent: sets or clears the caller's "helpful" vote and returns the current count. */
     override suspend fun setHelpful(reviewId: String, helpful: Boolean): Result<WireVote> =
-        offCaller { guardedSocial { social.setHelpful(reviewId, helpful) } }
+        offCaller { social.setHelpful(reviewId, helpful) }
 
     override suspend fun listReplies(reviewId: String, offset: Int, limit: Int): Result<WireReplyPage> =
         offCaller { social.listReplies(reviewId, offset, limit) }
 
     override suspend fun writeReply(reviewId: String, body: String): Result<WireReply> =
-        offCaller { guardedSocial { social.writeReply(reviewId, body) } }
+        offCaller { social.writeReply(reviewId, body) }
 
     override suspend fun deleteReply(replyId: String): Result<Unit> =
-        offCaller { guardedSocial { social.deleteReply(replyId) } }
+        offCaller { social.deleteReply(replyId) }
 
     /** [reason] is `spam`, `harassment`, `spoiler`, `illegal` or `other`. */
     override suspend fun reportReview(reviewId: String, reason: String, note: String): Result<WireReport> =
-        offCaller { guardedSocial { social.reportReview(reviewId, reason, note) } }
+        offCaller { social.reportReview(reviewId, reason, note) }
 
     override suspend fun reportReply(replyId: String, reason: String, note: String): Result<WireReport> =
-        offCaller { guardedSocial { social.reportReply(replyId, reason, note) } }
+        offCaller { social.reportReply(replyId, reason, note) }
 
     // ---- lifecycle --------------------------------------------------------------------------
 
@@ -1157,6 +1178,9 @@ public class SyncV3Service internal constructor(
         internal const val META_INSECURE_LAN = "insecure_lan"
         internal const val META_USER_ID = "user_id"
         internal const val META_USERNAME = "username"
+
+        /** The name the user typed for this sign-in (normalised); absent for a passkey sign-in. Never taken from the server's answer. */
+        internal const val META_LOGIN_NAME = "login_name"
         internal const val META_DEVICE_ID = "device_id"
         internal const val META_SYNC_DEVICE_ID = "sync_device_id"
         internal const val META_DEVICE_NAME = "device_name"
@@ -1309,5 +1333,6 @@ private fun E2eeState.pausedMessage(): String = when (this) {
     E2eeState.SetupRequired -> "Encrypted sync is paused: this server requires encryption to be set up"
     E2eeState.Unknown -> "Sync is paused: this device cannot confirm the account's encryption state yet"
     is E2eeState.Unsupported -> "Encrypted sync is paused: this device cannot store the key safely ($reason)"
+    is E2eeState.DowngradeSuspected -> "Sync is paused: the server says encryption was turned off or weakened; check the encryption settings"
     else -> "Encrypted sync is paused"
 }

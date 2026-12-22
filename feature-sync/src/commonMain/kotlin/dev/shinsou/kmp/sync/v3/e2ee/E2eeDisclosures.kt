@@ -13,7 +13,12 @@ import kotlin.concurrent.Volatile
  * 盲化帳號的揭露（ADR §5.7）：讓伺服器得知帳號持有哪些作品，好讓分享與評論可以進行；以及「不再詢問」的偏好。
  * 記住這個行程已揭露的作品雜湊，避免重複詢問。
  */
-internal class E2eeDisclosures(context: SyncV3Context, private val tokens: SyncSessionTokens) {
+internal class E2eeDisclosures(
+    context: SyncV3Context,
+    private val tokens: SyncSessionTokens,
+    /** Throws when the account may not name a work now (encryption lowered and not confirmed, social features off); asked before every send. */
+    private val disclosureGate: suspend (generation: Long) -> Unit,
+) {
     private val store = context.store
     private val api = context.api
 
@@ -49,7 +54,11 @@ internal class E2eeDisclosures(context: SyncV3Context, private val tokens: SyncS
 
     /** [generation]: the sign-in the whole action (the question, this, the share or review) began under; nothing is sent or kept under another. */
     suspend fun disclose(work: WireWork, generation: Long = tokens.currentGeneration) {
-        tokens.withGeneration(generation) { url, token -> api.discloseWork(url, token, work) }
+        tokens.withGeneration(generation) { url, token ->
+            // Inside, so the retry after a token refresh asks again: the state may have changed while the token was refreshed.
+            disclosureGate(generation)
+            api.discloseWork(url, token, work)
+        }
         // An answer that arrives after another sign-in took over is not for the account now signed in.
         if (tokens.currentGeneration == generation) cache = cacheOf(generation).let { Cache(generation, it.hashes + work.hash, it.loaded) }
         requireSignIn(generation)

@@ -35,6 +35,13 @@ public interface ClipboardHost {
 
     public fun copyText(label: String, text: String): Boolean = false
 
+    /**
+     * [copyText] for a secret (a recovery key): kept out of clipboard previews and other devices'
+     * clipboards where the platform can (Android: marked sensitive; iOS: this device only, gone in
+     * two minutes). Desktop systems offer neither, so there it is an ordinary copy.
+     */
+    public fun copySecret(label: String, text: String): Boolean = false
+
     public suspend fun readClipboardText(): String? = null
 }
 

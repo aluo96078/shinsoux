@@ -192,9 +192,9 @@ class SyncV3E2eeReviewTwoTest {
             b.seedTitles()
             b.signIn()
             val request = b.service.e2ee.requestHandoff()
-            assertTrue(request.privateKey.any { it != 0.toByte() })
+            assertTrue(request.keys.privateKey.any { it != 0.toByte() })
             request.close()
-            assertTrue(request.privateKey.all { it == 0.toByte() })
+            assertTrue(request.keys.privateKey.all { it == 0.toByte() })
             request.close() // twice is fine
         } finally {
             a.close()

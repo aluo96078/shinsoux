@@ -3,6 +3,7 @@ package dev.shinsou.kmp.sync.v3
 import dev.shinsou.kmp.sync.v3.e2ee.SyncCipher
 import dev.shinsou.kmp.crypto.Sha256
 import dev.shinsou.kmp.crypto.e2ee.Base64Url
+import dev.shinsou.kmp.crypto.e2ee.E2ee
 import dev.shinsou.kmp.crypto.e2ee.Keyring
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeLimits
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeMode
@@ -89,16 +90,33 @@ internal class FakeSyncServer(val baseUrl: String = "http://127.0.0.1:8787") {
         val credentialId: String?,
     )
 
-    /** A hand-off mailbox: created at a fixed time and valid for 10 minutes; every judgement of expiry (list, deliver, poll, quota) uses the same test clock. */
-    private class Handoff(val id: String, val publicKey: String, val deviceName: String, val ownerDeviceId: String, val createdAt: Long) {
+    /** A hand-off mailbox (e2ee.md §10.6): valid for 10 minutes; every judgement of expiry uses the same test clock. */
+    private class Handoff(val id: String, val commitment: String, val deviceName: String, val ownerDeviceId: String, val createdAt: Long) {
+        var status = "pending"
+        var responderDeviceId: String? = null
+        var responder: WireHandoffRespond? = null
+        var reveal: WireHandoffReveal? = null
         var sealed: String? = null
 
         /** Set by a test that makes the mailbox expire at once (see [expireHandoffs]). */
         var forcedExpired = false
         val expiresAt: Long get() = createdAt + HANDOFF_TTL_MILLIS
+        val unfinished: Boolean get() = status == "pending" || status == "responded" || status == "revealed"
 
         fun expired(now: Long): Boolean = forcedExpired || now >= expiresAt
     }
+
+    /** A dishonest relay: what it answers to `GET /handoffs/{id}` and `GET /handoffs`, and ids it renames for the other device. */
+    @Volatile var tamperHandoff: ((creator: Boolean, id: String, state: WireHandoffState) -> WireHandoffState)? = null
+    @Volatile var tamperHandoffList: ((List<WireHandoffOffer>) -> List<WireHandoffOffer>)? = null
+    val handoffAliases = HashMap<String, String>()
+
+    /** A relay that does not drop the mailboxes when the account moves to another epoch. */
+    @Volatile var keepHandoffs = false
+
+    fun handoffIds(username: String): List<String> = accounts.getValue(username).handoffs.keys.toList()
+    fun handoffStatus(username: String, id: String): String? = accounts.getValue(username).handoffs[id]?.status
+    fun handoffSealed(username: String, id: String): String? = accounts.getValue(username).handoffs[id]?.sealed
 
     private class Stored(var state: RecordState, var seq: Long, var workHash: String?, var unitRemoteId: String?) {
         /** When the record last changed (the test clock): what `gcTombstones` ages by. */
@@ -406,6 +424,9 @@ internal class FakeSyncServer(val baseUrl: String = "http://127.0.0.1:8787") {
 
     /** The next push finds its session gone while it waited for the user's lock: 401, and the access tokens are dropped (the refresh token still works). */
     @Volatile var sessionLostInPush = false
+
+    /** A server that answers a sign-in under one name with another account (and its userId). */
+    val loginAliases: MutableMap<String, String> = java.util.concurrent.ConcurrentHashMap()
 
     /** requests under `/api/v1/sync/` that came without `Shinsou-E2EE: 1`. */
     val syncRequestsWithoutHeader: MutableList<String> = java.util.concurrent.CopyOnWriteArrayList()
@@ -807,7 +828,7 @@ internal class FakeSyncServer(val baseUrl: String = "http://127.0.0.1:8787") {
             }
             path == "/api/v1/auth/login" && request.method == HttpMethod.Post -> {
                 val req = SyncWireJson.decodeFromString(WireLoginRequest.serializer(), body(request))
-                val account = accounts[req.username]?.takeIf { it.password != null && it.password == req.password }
+                val account = accounts[loginAliases[req.username] ?: req.username]?.takeIf { it.password != null && it.password == req.password }
                     ?: return error(HttpStatusCode.Unauthorized, "invalid_credentials")
                 val installation = installationOf(req.device).getOrElse { return error(if (installationFailure(it) == "bad_request") HttpStatusCode.BadRequest else HttpStatusCode.UnprocessableEntity, installationFailure(it)) }
                 ok(WireSession.serializer(), session(account, req.device.name, req.device.platform, installation))
@@ -1452,66 +1473,98 @@ internal class FakeSyncServer(val baseUrl: String = "http://127.0.0.1:8787") {
             rest == "transition" -> error(HttpStatusCode.NotFound, "not_found")
             rest == "transitions" || rest.startsWith("transitions/") -> transitions(request, rest.removePrefix("transitions").trim('/'), account, deviceId)
             rest == "reset" && request.method == HttpMethod.Post -> reset(request, account)
-            // Only creating a hand-off checks that encryption is on (409 `e2ee_not_enabled`, after the public key): listing, delivering and polling do not (a mailbox
-            // can only exist for an account that had it on). Delivering and polling parse the id in the path first (404); delivering judges the payload next.
-            rest == "handoffs" && request.method == HttpMethod.Post -> {
-                val key = SyncWireJson.decodeFromString(WireHandoffCreateRequest.serializer(), body(request)).publicKey
-                if (Base64Url.decode(key)?.size != 32) return error(HttpStatusCode.UnprocessableEntity, "invalid_public_key")
-                if (account.encryption == "none") return error(HttpStatusCode.Conflict, "e2ee_not_enabled")
-                // The real server: a mailbox limit per account answers 409 `handoff_limit`.
-                if (account.handoffs.values.count { !it.expired(nowMillis()) } >= 3) return error(HttpStatusCode.Conflict, "handoff_limit")
-                counter++
-                val device = account.devices.lastOrNull()?.name ?: "device"
-                val handoff = Handoff(java.util.UUID.randomUUID().toString(), key, device, deviceId, nowMillis())
-                account.handoffs[handoff.id] = handoff
-                ok(
-                    WireHandoffCreated.serializer(),
-                    WireHandoffCreated(handoff.id, "000000", JsonPrimitive(handoff.expiresAt)),
-                    HttpStatusCode.Created,
-                )
-            }
-            rest == "handoffs" && request.method == HttpMethod.Get -> ok(
-                WireHandoffList.serializer(),
-                WireHandoffList(
-                    account.handoffs.values.filter { it.sealed == null && !it.expired(nowMillis()) && it.ownerDeviceId != deviceId }.map {
-                        WireHandoffOffer(it.id, it.publicKey, it.deviceName, JsonPrimitive(it.createdAt), JsonPrimitive(it.expiresAt))
-                    },
-                ),
-            )
-            rest.startsWith("handoffs/") && rest.endsWith("/deliver") && request.method == HttpMethod.Post -> {
-                // A malformed id is a 404 before anything about the body is judged; a valid id that names nothing still gets the payload judged first.
-                val deliverId = rest.removePrefix("handoffs/").removeSuffix("/deliver")
-                if (runCatching { java.util.UUID.fromString(deliverId) }.isFailure) return error(HttpStatusCode.NotFound, "not_found")
-                // Like the real server, the payload is judged first: base64url without padding, 49 to 1024 bytes; anything else is 422 and nothing is touched.
-                val sealed = SyncWireJson.decodeFromString(WireHandoffDeliver.serializer(), body(request)).sealed
-                val size = Base64Url.decode(sealed)?.size
-                if (size == null || size < 49 || size > 1024) return error(HttpStatusCode.UnprocessableEntity, "validation_failed")
-                val handoff = account.handoffs[rest.removePrefix("handoffs/").removeSuffix("/deliver")]
-                    ?: return error(HttpStatusCode.NotFound, "not_found")
-                // The creator never delivers to its own mailbox, and an expired one takes nothing.
-                if (handoff.ownerDeviceId == deviceId || handoff.expired(nowMillis())) return error(HttpStatusCode.NotFound, "not_found")
-                if (handoff.sealed != null) return error(HttpStatusCode.Conflict, "handoff_delivered")
-                handoff.sealed = sealed
-                respond("", HttpStatusCode.NoContent)
-            }
-            rest.startsWith("handoffs/") && request.method == HttpMethod.Get -> {
-                val id = rest.removePrefix("handoffs/")
-                if (runCatching { java.util.UUID.fromString(id) }.isFailure) return error(HttpStatusCode.NotFound, "not_found")
-                // A mailbox that does not exist, or that another device of the account made, is an expired one (nothing says which).
-                val handoff = account.handoffs[id]?.takeIf { it.ownerDeviceId == deviceId }
-                    ?: return ok(WireHandoffPoll.serializer(), WireHandoffPoll("expired"))
-                val sealed = handoff.sealed
-                when {
-                    handoff.expired(nowMillis()) -> ok(WireHandoffPoll.serializer(), WireHandoffPoll("expired"))
-                    sealed != null -> {
-                        account.handoffs.remove(id)
-                        ok(WireHandoffPoll.serializer(), WireHandoffPoll("delivered", sealed))
-                    }
-                    else -> ok(WireHandoffPoll.serializer(), WireHandoffPoll("pending"))
-                }
-            }
+            rest == "handoffs" || rest.startsWith("handoffs/") -> handoffs(request, rest.removePrefix("handoffs").trim('/'), account, deviceId)
             else -> error(HttpStatusCode.NotFound, "not_found")
         }
+    }
+
+    private fun handoffKey(text: String): Boolean = Base64Url.decode(text)?.size == 32
+
+    /** The order of the real server: the body (422), then missing or expired (404), then the role (404), then the state (409). */
+    private fun MockRequestHandleScope.handoffs(request: HttpRequestData, rest: String, account: Account, deviceId: String): HttpResponseData {
+        if (rest.isEmpty()) {
+            return if (request.method == HttpMethod.Post) createHandoff(request, account, deviceId) else listHandoffs(account, deviceId)
+        }
+        val named = rest.substringBefore('/')
+        val action = rest.substringAfter('/', "")
+        if (runCatching { java.util.UUID.fromString(named) }.isFailure) return error(HttpStatusCode.NotFound, "not_found")
+        val id = handoffAliases[named] ?: named
+        val respond = if (action == "respond") SyncWireJson.decodeFromString(WireHandoffRespond.serializer(), body(request)) else null
+        val reveal = if (action == "reveal") SyncWireJson.decodeFromString(WireHandoffReveal.serializer(), body(request)) else null
+        val sealed = if (action == "deliver") SyncWireJson.decodeFromString(WireHandoffDeliver.serializer(), body(request)).sealed else null
+        val valid = (respond == null || (handoffKey(respond.publicKey) && handoffKey(respond.nonce) && respond.epoch >= 1)) &&
+            (reveal == null || (handoffKey(reveal.publicKey) && handoffKey(reveal.nonce))) &&
+            (sealed == null || Base64Url.decode(sealed)?.size in 41..1024)
+        if (!valid) return error(HttpStatusCode.UnprocessableEntity, "validation_failed")
+        val handoff = account.handoffs[id] ?: return error(HttpStatusCode.NotFound, "not_found")
+        val creator = handoff.ownerDeviceId == deviceId
+        val responder = handoff.responderDeviceId == deviceId
+        val ended = handoff.status == "cancelled" || handoff.expired(nowMillis())
+        if (action.isEmpty() && request.method == HttpMethod.Get) {
+            if (!creator && !responder) return error(HttpStatusCode.NotFound, "not_found")
+            val state = if (ended) {
+                WireHandoffState(if (handoff.status == "cancelled") "cancelled" else "expired", handoff.commitment)
+            } else {
+                WireHandoffState(handoff.status, handoff.commitment, handoff.responder, handoff.reveal, handoff.sealed.takeIf { creator })
+            }
+            return ok(WireHandoffState.serializer(), tamperHandoff?.invoke(creator, id, state) ?: state)
+        }
+        if (handoff.expired(nowMillis())) return error(HttpStatusCode.NotFound, "not_found")
+        val allowed = when (action) {
+            "respond" -> !creator
+            "reveal" -> creator
+            "deliver" -> responder
+            else -> creator || responder || handoff.status == "pending"
+        }
+        if (!allowed) return error(HttpStatusCode.NotFound, "not_found")
+        val expected = mapOf("respond" to "pending", "reveal" to "responded", "deliver" to "revealed")[action]
+        if (handoff.status == "cancelled" || (expected != null && handoff.status != expected)) {
+            return error(HttpStatusCode.Conflict, "handoff_state")
+        }
+        when {
+            action.isEmpty() && request.method == HttpMethod.Delete -> {
+                handoff.status = "cancelled"
+                handoff.sealed = null
+            }
+            respond != null -> {
+                if (respond.epoch != account.epoch) return error(HttpStatusCode.Conflict, "epoch_conflict")
+                handoff.responder = respond
+                handoff.responderDeviceId = deviceId
+                handoff.status = "responded"
+            }
+            reveal != null -> {
+                val commitment = E2ee.handoffCommitment(account.id, checkNotNull(Base64Url.decode(reveal.publicKey)), checkNotNull(Base64Url.decode(reveal.nonce)))
+                if (commitment != handoff.commitment) return error(HttpStatusCode.UnprocessableEntity, "handoff_commitment_mismatch")
+                handoff.reveal = reveal
+                handoff.status = "revealed"
+            }
+            sealed != null -> {
+                handoff.sealed = sealed
+                handoff.status = "delivered"
+            }
+            else -> return error(HttpStatusCode.NotFound, "not_found")
+        }
+        return respond("", HttpStatusCode.NoContent)
+    }
+
+    private fun MockRequestHandleScope.createHandoff(request: HttpRequestData, account: Account, deviceId: String): HttpResponseData {
+        val commitment = SyncWireJson.decodeFromString(WireHandoffCreateRequest.serializer(), body(request)).commitment
+        if (!handoffKey(commitment)) return error(HttpStatusCode.UnprocessableEntity, "validation_failed")
+        if (account.encryption == "none") return error(HttpStatusCode.Conflict, "e2ee_not_enabled")
+        account.handoffs.values.removeAll { it.status == "cancelled" || it.expired(nowMillis()) }
+        if (account.handoffs.values.count { it.unfinished } >= 3) return error(HttpStatusCode.Conflict, "handoff_limit")
+        counter++
+        val device = account.devices.lastOrNull()?.name ?: "device"
+        val handoff = Handoff(java.util.UUID.randomUUID().toString(), commitment, device, deviceId, nowMillis())
+        account.handoffs[handoff.id] = handoff
+        return ok(WireHandoffCreated.serializer(), WireHandoffCreated(handoff.id, JsonPrimitive(handoff.expiresAt)), HttpStatusCode.Created)
+    }
+
+    private fun MockRequestHandleScope.listHandoffs(account: Account, deviceId: String): HttpResponseData {
+        val offers = account.handoffs.values.filter { it.unfinished && !it.expired(nowMillis()) && it.ownerDeviceId != deviceId }.map {
+            WireHandoffOffer(it.id, it.commitment, it.deviceName, it.status, JsonPrimitive(it.createdAt), JsonPrimitive(it.expiresAt))
+        }
+        return ok(WireHandoffList.serializer(), WireHandoffList(tamperHandoffList?.invoke(offers) ?: offers))
     }
 
     /** §5.3. */
@@ -1960,7 +2013,7 @@ internal class FakeSyncServer(val baseUrl: String = "http://127.0.0.1:8787") {
         for (w in t.works.values) account.works[w.hash] = w
         account.records.clear()
         account.records.putAll(replaced)
-        account.handoffs.clear()
+        if (!keepHandoffs) account.handoffs.clear()
         if (!toBlinded) account.disclosures.clear()
         account.seq = s + maxOf(rank, 1L)
         account.floor = s + 1

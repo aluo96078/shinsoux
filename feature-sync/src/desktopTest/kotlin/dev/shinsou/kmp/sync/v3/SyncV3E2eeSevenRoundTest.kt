@@ -151,7 +151,8 @@ class SyncV3E2eeSevenRoundTest {
             // Another device moved the account on (epoch 3) before this one reads it.
             server.forceEncryption("alice", "e2ee")
 
-            a.service.e2ee.refresh()
+            // Blinded was confirmed here and the account reads standard at another epoch than this device's own change: the user confirms.
+            a.confirmDowngrade()
 
             assertEquals(E2eeTransitionPhase.Aborted(E2eeAbortReason.Superseded), a.phase())
             assertEquals(setOf(SyncKinds.LIBRARY to hash), a.localOnly(), "kept, the change may have taken it out of the server")

@@ -201,6 +201,27 @@ public object SodiumPrimitives {
         }.getOrNull()
     }
 
+    /** crypto_box_easy：有寄件者驗證的公鑰加密；輸出長度 = 訊息 + 16。[nonce] 24 bytes，同一對金鑰不可重複使用。 */
+    public fun boxEasy(message: ByteArray, nonce: ByteArray, recipientPublicKey: ByteArray, senderPrivateKey: ByteArray): ByteArray {
+        requireReady()
+        require(nonce.size == BOX_NONCE_BYTES) { "Invalid box nonce size" }
+        require(recipientPublicKey.size == X25519_KEY_BYTES && senderPrivateKey.size == X25519_KEY_BYTES) { "Invalid X25519 key" }
+        return Box.easy(message.asUByteArray(), nonce.asUByteArray(), recipientPublicKey.asUByteArray(), senderPrivateKey.asUByteArray())
+            .asByteArray().copyOf()
+    }
+
+    /** crypto_box_open_easy；驗證失敗（或金鑰/長度不合）回傳 null。 */
+    public fun boxOpenEasy(ciphertext: ByteArray, nonce: ByteArray, senderPublicKey: ByteArray, recipientPrivateKey: ByteArray): ByteArray? {
+        requireReady()
+        val keysFit = senderPublicKey.size == X25519_KEY_BYTES && recipientPrivateKey.size == X25519_KEY_BYTES
+        if (!keysFit || nonce.size != BOX_NONCE_BYTES || ciphertext.size < BOX_MAC_BYTES) return null
+        return runCatching {
+            val opened = Box.openEasy(ciphertext.asUByteArray(), nonce.asUByteArray(), senderPublicKey.asUByteArray(), recipientPrivateKey.asUByteArray())
+            // The caller gets (and wipes) the only copy left in this process; the binding's own array is wiped here.
+            opened.asByteArray().copyOf().also { LibsodiumUtil.memzero(opened) }
+        }.getOrNull()
+    }
+
     public fun destroy(value: ByteArray) {
         if (value.isEmpty()) return
         if (initialized) LibsodiumUtil.memzero(value.asUByteArray()) else value.fill(0)
@@ -222,6 +243,8 @@ public object SodiumPrimitives {
     private const val PWHASH_MIN_OUT_BYTES = 16
     private const val X25519_KEY_BYTES = 32
     private const val BOX_SEAL_BYTES = 48
+    private const val BOX_NONCE_BYTES = 24
+    private const val BOX_MAC_BYTES = 16
     private const val ED25519_PUBLIC_KEY_BYTES = 32
     private const val ED25519_PRIVATE_KEY_BYTES = 64
     private const val ED25519_SIGNATURE_BYTES = 64

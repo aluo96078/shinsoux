@@ -78,6 +78,8 @@ class SyncV3E2eeFiveRoundTest {
             server.loseRecord("alice", SyncKinds.LIBRARY, purged)
 
             b.service.e2ee.disable()
+            assertFalse(a.sync(), "another device's change to none waits for the user")
+            a.confirmDowngrade()
             assertTrue(a.sync())
 
             assertEquals(0, server.accountRecords("alice").keys.count { it.second == purged }, "the purged tombstone was not written back")
@@ -159,6 +161,8 @@ class SyncV3E2eeFiveRoundTest {
                     assertEquals(E2eeTransitionPhase.Aborted(E2eeAbortReason.AccountChanged), a.service.e2ee.startDisable())
                 }
                 assertFalse(a.hasKeys() && a.service.e2ee.hasPendingTransition, "nothing of the change is kept")
+                assertFalse(a.sync(), "the reset is not this device's change: the user decides")
+                a.confirmDowngrade()
                 assertTrue(a.sync())
                 assertEquals(listOf("Title 0", "Title 1"), a.favorites(), "restart=$restart")
                 assertTrue(libraryKeys(server).size >= 2, "sent again")

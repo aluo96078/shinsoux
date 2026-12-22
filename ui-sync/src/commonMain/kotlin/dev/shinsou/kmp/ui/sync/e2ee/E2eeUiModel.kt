@@ -1,5 +1,8 @@
 package dev.shinsou.kmp.ui.sync.e2ee
 
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeHandoffAbort
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeHandoffStatus
+import dev.shinsou.kmp.ui.i18n.StringKey
 import dev.shinsou.kmp.sync.v3.SyncUiState
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeMode
 import dev.shinsou.kmp.sync.v3.e2ee.E2eePolicy
@@ -39,6 +42,9 @@ internal sealed interface E2eeCardModel {
     data object Unknown : E2eeCardModel
 
     data class Unsupported(val reason: String) : E2eeCardModel
+
+    /** 伺服器回報的加密比這台裝置確認過的弱：同步暫停，接受要二次確認。[seen] 是使用者看到、要確認的那個狀態。 */
+    data class DowngradeSuspected(val seen: E2eeState.DowngradeSuspected) : E2eeCardModel
 }
 
 /** 鎖定時可以給使用者的解鎖選項。 */
@@ -61,6 +67,13 @@ internal fun enableOptions(policy: E2eePolicy?, exclude: E2eeMode? = null): E2ee
     val default = if (E2eeMode.Blinded in modes) E2eeMode.Blinded else modes.firstOrNull()
     return E2eeEnableOptions(modes, default)
 }
+
+/** 「直接啟用加密」的選項：只有 [allowed]（管理器已濾掉政策不允許與比沿用等級低的）。 */
+internal fun encryptedStartOptions(allowed: Set<E2eeMode>): E2eeEnableOptions =
+    enableOptions(null).let { all ->
+        val modes = all.modes.filter { it in allowed }
+        E2eeEnableOptions(modes, all.default?.takeIf { it in modes } ?: modes.firstOrNull())
+    }
 
 /** [passkeyAvailable]：App 提供了 Passkey 解鎖（K2 的 hook）。 */
 internal fun cardModel(state: E2eeState, policy: E2eePolicy?, passkeyAvailable: Boolean): E2eeCardModel = when (state) {
@@ -86,6 +99,7 @@ internal fun cardModel(state: E2eeState, policy: E2eePolicy?, passkeyAvailable: 
     )
     E2eeState.Unknown -> E2eeCardModel.Unknown
     is E2eeState.Unsupported -> E2eeCardModel.Unsupported(state.reason)
+    is E2eeState.DowngradeSuspected -> E2eeCardModel.DowngradeSuspected(state)
 }
 
 // ---- 轉換（暫存提交，ADR-0015 §11） ----
@@ -131,9 +145,10 @@ internal enum class WizardPurpose { Enable, Rotate, SwitchMode }
 
 internal enum class WizardStep { Configure, Recovery, Drill, Transition, Done }
 
-/** 這個狀態下同步是暫停的（Locked、SetupRequired、Unsupported、Unknown 都不會送出或套用資料）。 */
+/** 這個狀態下同步是暫停的（Locked、SetupRequired、Unsupported、Unknown、DowngradeSuspected 都不會送出或套用資料）。 */
 internal fun isSyncPaused(state: E2eeState): Boolean =
-    state is E2eeState.Locked || state == E2eeState.SetupRequired || state is E2eeState.Unsupported || state == E2eeState.Unknown
+    state is E2eeState.Locked || state == E2eeState.SetupRequired || state is E2eeState.Unsupported || state == E2eeState.Unknown ||
+        state is E2eeState.DowngradeSuspected
 
 /**
  * 盲化帳號在 `social=disabled` 的實例上不能分享或評論（ADR §5.7）：UI 據此隱藏。
@@ -143,6 +158,7 @@ internal fun socialDisabled(state: E2eeState, policy: E2eePolicy?): Boolean {
     val blinded = when (state) {
         is E2eeState.Unlocked -> state.mode == E2eeMode.Blinded
         is E2eeState.Locked -> state.mode == E2eeMode.Blinded
+        is E2eeState.DowngradeSuspected -> state.recorded == E2eeMode.Blinded
         else -> false
     }
     return blinded && policy?.social == E2eePolicy.SocialPolicy.Disabled
@@ -254,4 +270,20 @@ internal suspend fun <T> retryAfterReauth(reauthenticate: suspend () -> Boolean,
     operation()
 } catch (required: ReauthRequiredException) {
     if (reauthenticate()) operation() else throw required
+}
+
+/** 裝置轉移是否已經結束（之後不再輪詢）。 */
+internal fun E2eeHandoffStatus.ended(): Boolean =
+    this !is E2eeHandoffStatus.Waiting && this !is E2eeHandoffStatus.Compare && this !is E2eeHandoffStatus.Confirmed
+
+/** 結束畫面的說明；還沒結束時為 null。解鎖成功時對話框會直接關掉。 */
+internal fun handoffEndText(status: E2eeHandoffStatus): StringKey? = when (status) {
+    E2eeHandoffStatus.Delivered -> StringKey.E2EE_APPROVED
+    E2eeHandoffStatus.Expired -> StringKey.E2EE_HANDOFF_EXPIRED
+    E2eeHandoffStatus.Cancelled -> StringKey.E2EE_HANDOFF_CANCELLED
+    is E2eeHandoffStatus.Aborted -> when (status.reason) {
+        E2eeHandoffAbort.Mismatch -> StringKey.E2EE_HANDOFF_ABORTED
+        E2eeHandoffAbort.AccountChanged -> StringKey.E2EE_HANDOFF_ACCOUNT_CHANGED
+    }
+    E2eeHandoffStatus.Waiting, is E2eeHandoffStatus.Compare, is E2eeHandoffStatus.Confirmed, E2eeHandoffStatus.Unlocked -> null
 }

@@ -135,6 +135,8 @@ class SyncV3PruneRecoveryTest {
             server.resetByOtherDevice("alice") // while this device was stopped: the server's data is gone
 
             a.restart().start()
+            assertFalse(a.sync())
+            a.confirmDowngrade()
             assertTrue(a.sync())
 
             val sent = server.accountRecords("alice")[SyncKinds.LIBRARY to forgotten]

@@ -3,6 +3,7 @@ package dev.shinsou.kmp.sync.v3
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeKeyStore
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeState
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeTransitionPhase
+import kotlin.test.assertIs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -160,3 +161,7 @@ internal fun TestDevice.resyncOwed(): Boolean =
 /** A prune that is journaled and not finished: ADR-0015's two-phase run (meta `prune.run`), or a row 0017's journal left (the merge settles those). */
 internal fun TestDevice.pruneJournaled(): Boolean =
     store.prunePendings().isNotEmpty() || store.meta(PruneLog.META_PRUNE_RUN) != null
+
+/** The user says "I turned encryption off (or down) on another device": what the app now asks before it follows a weaker level. */
+internal suspend fun TestDevice.confirmDowngrade(): E2eeState =
+    service.e2ee.confirmDowngrade(assertIs<E2eeState.DowngradeSuspected>(service.e2ee.refresh()))

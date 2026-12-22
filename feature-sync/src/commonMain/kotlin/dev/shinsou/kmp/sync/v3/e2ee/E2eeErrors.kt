@@ -125,9 +125,6 @@ public enum class E2eeUnlockFailure {
 
     /** 帳號沒有 keyring。 */
     KeyringMissing,
-
-    /** 裝置轉移的內容無效（userId、epoch 或 check 不符）。 */
-    InvalidHandoff,
 }
 
 public class E2eeUnlockException(public val failure: E2eeUnlockFailure) : E2eeException("E2EE unlock failed: $failure")

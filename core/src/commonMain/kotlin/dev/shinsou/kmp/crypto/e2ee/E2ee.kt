@@ -21,8 +21,21 @@ public data class FieldAd(
 /** wrap 綁定的附加資料（spec §5）：帳號、epoch、wrap 種類與 id。 */
 public data class WrapAd(val userId: String, val epoch: Long, val type: String, val id: String)
 
-/** 裝置轉移要綁定的帳號與 epoch；[expectedCheck] 不為 null 時另以 §5.1 驗證 AMK。 */
-public data class HandoffBinding(val userId: String, val epoch: Long, val expectedCheck: String? = null)
+/**
+ * 裝置轉移 v2（先承諾、後揭露）兩端各自看到的值（spec §8）。[commitment] 是這一端記住的承諾：
+ * 新裝置用自己送出的那一個，舊裝置用回應請求時看到的那一個。
+ */
+@Suppress("LongParameterList") // Exactly the fields the transcript hashes.
+public class HandoffTranscript(
+    public val handoffId: String,
+    public val userId: String,
+    public val epoch: Long,
+    public val commitment: String,
+    public val npk: ByteArray,
+    public val rn: ByteArray,
+    public val opk: ByteArray,
+    public val ro: ByteArray,
+)
 
 /**
  * E2EE v1 位元組層級實作（docs/spec/e2ee.md）。呼叫前須先 [SodiumPrimitives.initialize]。
@@ -209,11 +222,30 @@ public object E2ee {
         return kPrf?.takeIf { parts.size == 3 && parts[0] == "shx-prf/v1" && credentialMatches && it.size == KEY_BYTES }
     }
 
-    // ---- §8 裝置轉移 ----
+    // ---- §8 裝置轉移（v2） ----
 
-    /** 6 位數 SAS：兩台裝置各自由新裝置公鑰計算。 */
-    public fun sas(npk: ByteArray): String {
-        val h = SodiumPrimitives.genericHash(null, "shx-sas/v1|${Base64Url.encode(npk)}".encodeToByteArray())
+    /** 新裝置一次性公鑰與亂數的承諾；舊裝置回應之前伺服器只看得到它。 */
+    public fun handoffCommitment(userId: String, npk: ByteArray, rn: ByteArray): String = Base64Url.encode(
+        hashText("shx-handoff-commit/v2|$userId|${Base64Url.encode(npk)}|${Base64Url.encode(rn)}"),
+    )
+
+    /**
+     * transcript 雜湊 `T`。揭露的 `npk`、`rn` 與承諾不符（或任何長度、分隔字元不合）時回傳 null：
+     * 算不出 `T` 就沒有 SAS，也封不了、解不開 AMK。
+     */
+    public fun handoffTranscript(input: HandoffTranscript): ByteArray? = with(input) {
+        val sized = listOf(npk, rn, opk, ro).all { it.size == KEY_BYTES }
+        val plain = '|' !in handoffId && '|' !in userId && epoch >= 0
+        if (!sized || !plain || !constantTimeText(handoffCommitment(userId, npk, rn), commitment)) return null
+        hashText(
+            "shx-handoff-transcript/v2|$handoffId|$userId|$epoch|$commitment|" +
+                "${Base64Url.encode(npk)}|${Base64Url.encode(rn)}|${Base64Url.encode(opk)}|${Base64Url.encode(ro)}",
+        )
+    }
+
+    /** 兩台裝置要比對的 6 位數，各自由自己的 `T` 算出。 */
+    public fun handoffSas(transcript: ByteArray): String {
+        val h = hashText("shx-sas/v2|${Base64Url.encode(transcript)}")
         val n = (h[0].toLong() and 0xFF shl 24) or (h[1].toLong() and 0xFF shl 16) or
             (h[2].toLong() and 0xFF shl 8) or (h[3].toLong() and 0xFF)
         return (n % SAS_MOD).toString().padStart(SAS_DIGITS, '0')
@@ -221,37 +253,77 @@ public object E2ee {
 
     public fun newDeviceKeyPair(): SodiumKeyPair = SodiumPrimitives.x25519KeyPair()
 
-    public fun sealHandoff(userId: String, epoch: Long, amk: ByteArray, npk: ByteArray): String =
-        Base64Url.encode(
-            SodiumPrimitives.boxSeal(
-                "shx-handoff/v1|$userId|$epoch|${Base64Url.encode(amk)}".encodeToByteArray(),
-                npk,
-            ),
-        )
+    /** 舊裝置：以 `crypto_box_easy` 把 AMK 封給 `npk`，內容綁定帳號、epoch 與 `T`。 */
+    @Suppress("LongParameterList") // The fields of the sealed text and the two keys, as spec §8 names them.
+    public fun sealHandoff(userId: String, epoch: Long, transcript: ByteArray, amk: ByteArray, npk: ByteArray, osk: ByteArray): String =
+        sealHandoff(userId, epoch, transcript, amk, npk, osk, SodiumPrimitives.randomBytes(NONCE_BYTES))
 
-    /**
-     * 新裝置解開交接：檢查前綴、userId、epoch；若 [binding] 帶 `expectedCheck` 另以 §5.1 驗證 AMK。
-     * 任何失敗回傳 null。
-     */
-    public fun openHandoff(sealed: String, npk: ByteArray, nsk: ByteArray, binding: HandoffBinding): ByteArray? {
-        val plain = Base64Url.decode(sealed)?.let { SodiumPrimitives.boxSealOpen(it, npk, nsk) } ?: return null
-        return try {
-            parseHandoff(plain.decodeToString(), binding)
+    /** 固定 nonce 的版本，僅供測試向量使用。 */
+    @Suppress("LongParameterList") // The fields of the sealed text and the two keys, as spec §8 names them.
+    internal fun sealHandoff(
+        userId: String,
+        epoch: Long,
+        transcript: ByteArray,
+        amk: ByteArray,
+        npk: ByteArray,
+        osk: ByteArray,
+        nonce: ByteArray,
+    ): String {
+        require(amk.size == KEY_BYTES) { "AMK must be 32 bytes" }
+        // The key is encoded straight into the buffer that is wiped below; the rest of the text is not secret.
+        val head = handoffHead(userId, epoch, transcript)
+        val plain = head.copyOf(head.size + Base64Url.encodedLength(amk))
+        Base64Url.encodeInto(amk, plain, head.size)
+        try {
+            return Base64Url.encode(nonce + SodiumPrimitives.boxEasy(plain, nonce, npk, osk))
         } finally {
             SodiumPrimitives.destroy(plain)
         }
     }
 
-    private fun parseHandoff(text: String, binding: HandoffBinding): ByteArray? {
-        val parts = text.split('|')
-        val amk = parts.getOrNull(3)?.let(Base64Url::decode)?.takeIf { it.size == KEY_BYTES }
-        val bound = parts.size == 4 && parts[0] == "shx-handoff/v1" && parts[1] == binding.userId && parts[2] == binding.epoch.toString()
-        val checked = binding.expectedCheck == null ||
-            (amk != null && checkMatches(amk, binding.userId, binding.epoch, binding.expectedCheck))
-        val accepted = amk != null && bound && checked
+    /**
+     * 新裝置解開交接：寄件者必須是 `opk`，內容的前綴、userId、epoch、`T` 都要相符；[expectedCheck] 不為 null 時
+     * 另以 §5.1 驗證 AMK。任何失敗回傳 null。呼叫端要先讓使用者在本機確認過 SAS。
+     */
+    @Suppress("LongParameterList", "ReturnCount") // As [sealHandoff]; undecodable and unauthentic are refused before parsing.
+    public fun openHandoff(
+        sealed: String,
+        userId: String,
+        epoch: Long,
+        transcript: ByteArray,
+        opk: ByteArray,
+        nsk: ByteArray,
+        expectedCheck: String?,
+    ): ByteArray? {
+        val raw = Base64Url.decode(sealed)?.takeIf { it.size > NONCE_BYTES } ?: return null
+        val plain = SodiumPrimitives.boxOpenEasy(raw.copyOfRange(NONCE_BYTES, raw.size), raw.copyOfRange(0, NONCE_BYTES), opk, nsk)
+            ?: return null
+        return try {
+            parseHandoff(plain, userId, epoch, transcript, expectedCheck)
+        } finally {
+            SodiumPrimitives.destroy(plain)
+        }
+    }
+
+    /** `shx-handoff/v2|userId|epoch|T|`：金鑰之前、不是秘密的部分。 */
+    private fun handoffHead(userId: String, epoch: Long, transcript: ByteArray): ByteArray =
+        "shx-handoff/v2|$userId|$epoch|${Base64Url.encode(transcript)}|".encodeToByteArray()
+
+    /** 不把解開的內容轉成 `String`（無法清除）：前綴逐位元組比對，其餘整段就是 AMK 的 base64url（多一個 `|` 即解碼失敗）。 */
+    @Suppress("LongParameterList") // The opened text and what it has to be bound to.
+    private fun parseHandoff(plain: ByteArray, userId: String, epoch: Long, transcript: ByteArray, expectedCheck: String?): ByteArray? {
+        val head = handoffHead(userId, epoch, transcript)
+        val bound = '|' !in userId && plain.size > head.size && head.indices.all { plain[it] == head[it] }
+        val amk = if (bound) Base64Url.decodeAscii(plain, head.size, plain.size)?.takeIf { it.size == KEY_BYTES } else null
+        val accepted = amk != null && (expectedCheck == null || checkMatches(amk, userId, epoch, expectedCheck))
         if (!accepted) amk?.let(SodiumPrimitives::destroy)
         return amk.takeIf { accepted }
     }
+
+    private fun hashText(text: String): ByteArray = SodiumPrimitives.genericHash(null, text.encodeToByteArray())
+
+    private fun constantTimeText(first: String, second: String): Boolean =
+        SodiumPrimitives.constantTimeEquals(first.encodeToByteArray(), second.encodeToByteArray())
 
     internal fun hex(bytes: ByteArray): String {
         val digits = "0123456789abcdef"

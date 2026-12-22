@@ -6,8 +6,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -26,7 +28,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.crypto.e2ee.Base64Url
-import dev.shinsou.kmp.sync.v3.e2ee.E2eeHandoffRequest
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeHandoffSession
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeHandoffStatus
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeManager
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeWrapInfo
@@ -202,63 +204,114 @@ internal fun RemovePasskeyUnlockDialog(
 private const val PREVIEW_LENGTH = 6
 private const val HANDOFF_POLL_MILLIS = 2_000L
 
-/** 新裝置要求舊裝置轉移金鑰：顯示 6 位數比對碼，輪詢直到舊裝置核准或請求過期。 */
+/**
+ * 一次裝置轉移在畫面上的部分（兩端共用）：輪詢、顯示 6 位數與「數字一致」「不一致」、結束時的說明。
+ * 離開畫面就清掉這一端的一次性金鑰。
+ */
+@Composable
+internal fun HandoffProgress(manager: E2eeManager, session: E2eeHandoffSession, onEnd: (E2eeHandoffStatus) -> Unit) {
+    val strings = LocalShinsouStrings.current
+    val task = rememberE2eeTask()
+    var status by remember(session) { mutableStateOf<E2eeHandoffStatus>(E2eeHandoffStatus.Waiting) }
+    var mismatched by remember(session) { mutableStateOf(false) }
+    var pollError by remember(session) { mutableStateOf<String?>(null) }
+
+    DisposableEffect(session) { onDispose { manager.abandonHandoff(session) } }
+    // 網路錯誤只顯示，session 保留，下一次輪詢再試。
+    LaunchedEffect(session, mismatched) {
+        while (!mismatched && !status.ended()) {
+            runCatchingCancellable { manager.checkHandoff(session) }.fold(
+                onSuccess = { status = it; pollError = null },
+                onFailure = { pollError = it.userMessage(strings) },
+            )
+            if (!status.ended()) delay(HANDOFF_POLL_MILLIS)
+        }
+    }
+    LaunchedEffect(status) { if (status.ended() && !mismatched) onEnd(status) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        val current = status
+        when {
+            mismatched -> Text(strings.text(StringKey.E2EE_HANDOFF_MISMATCHED), style = MaterialTheme.typography.bodyMedium)
+            current == E2eeHandoffStatus.Waiting -> WaitingForOtherDevice()
+            current is E2eeHandoffStatus.Compare -> {
+                Text(strings.text(StringKey.E2EE_HANDOFF_COMPARE), style = MaterialTheme.typography.bodyMedium)
+                SasDigits(current.sas)
+                Button(
+                    enabled = !task.busy,
+                    onClick = { task.launch { status = manager.confirmHandoff(session) } },
+                ) { Text(strings.text(StringKey.E2EE_SAS_MATCH)) }
+                OutlinedButton(
+                    enabled = !task.busy,
+                    onClick = {
+                        mismatched = true
+                        onEnd(E2eeHandoffStatus.Cancelled)
+                        task.launch { manager.cancelHandoff(session) }
+                    },
+                ) { Text(strings.text(StringKey.E2EE_SAS_MISMATCH)) }
+            }
+            current is E2eeHandoffStatus.Confirmed -> {
+                SasDigits(current.sas)
+                Text(strings.text(StringKey.E2EE_HANDOFF_CONFIRMED), style = MaterialTheme.typography.bodyMedium)
+                WaitingForOtherDevice()
+                TextButton(
+                    onClick = {
+                        mismatched = true
+                        onEnd(E2eeHandoffStatus.Cancelled)
+                        task.launch { manager.cancelHandoff(session) }
+                    },
+                ) {
+                    Text(strings.text(StringKey.E2EE_SAS_MISMATCH))
+                }
+            }
+            else -> handoffEndText(current)?.let { Text(strings.text(it), style = MaterialTheme.typography.bodyMedium) }
+        }
+        if (!mismatched && !current.ended()) ErrorText(pollError)
+        TaskStatus(task)
+    }
+}
+
+@Composable
+private fun SasDigits(sas: String) {
+    Text(
+        formatSas(sas),
+        style = MaterialTheme.typography.displayMedium,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Bold,
+    )
+}
+
+/** 新裝置要求舊裝置轉移金鑰：建立請求，之後兩端各自比對並確認 6 位數。 */
 @Composable
 internal fun HandoffRequestDialog(manager: E2eeManager, onDismiss: () -> Unit) {
     val strings = LocalShinsouStrings.current
     var attempt by remember { mutableStateOf(0) }
-    var request by remember { mutableStateOf<E2eeHandoffRequest?>(null) }
-    var expired by remember { mutableStateOf(false) }
+    var session by remember { mutableStateOf<E2eeHandoffSession?>(null) }
+    var ended by remember { mutableStateOf<E2eeHandoffStatus?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    // 發出請求；失敗時停下來讓使用者按「重試」。
+    // 發出請求；失敗（例如待處理的請求已達上限）時停下來讓使用者按「重試」。
     LaunchedEffect(attempt) {
-        request = null
-        expired = false
+        session = null
+        ended = null
         error = null
         runCatchingCancellable { manager.requestHandoff() }.fold(
-            onSuccess = { request = it },
+            onSuccess = { session = it },
             onFailure = { error = it.userMessage(strings) },
         )
     }
-    // 離開畫面（含重新請求）就清掉這個請求的一次性私鑰。
-    DisposableEffect(request) {
-        val captured = request // the object this effect was created for, not whatever `request` holds at dispose time
-        onDispose { captured?.close() }
-    }
-    // 輪詢信箱：核准後 checkHandoff 會驗證並解鎖，狀態隨之變成 Unlocked，卡片自己換畫面。
-    LaunchedEffect(request) {
-        val pending = request ?: return@LaunchedEffect
-        while (true) {
-            delay(HANDOFF_POLL_MILLIS)
-            val status = runCatchingCancellable { manager.checkHandoff(pending) }
-            val value = status.getOrNull()
-            // Delivered, expired or failed: the one-time key is not needed any more (closing twice is fine).
-            when {
-                value == E2eeHandoffStatus.Unlocked -> { pending.close(); onDismiss(); return@LaunchedEffect }
-                value == E2eeHandoffStatus.Expired -> { pending.close(); expired = true; return@LaunchedEffect }
-                status.isFailure -> { pending.close(); error = status.exceptionOrNull()?.userMessage(strings); return@LaunchedEffect }
-            }
-        }
-    }
+    // 解鎖之後卡片自己換畫面。
+    LaunchedEffect(ended) { if (ended == E2eeHandoffStatus.Unlocked) onDismiss() }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(strings.text(StringKey.E2EE_TRANSFER_FROM_ANOTHER_DEVICE)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                val current = request
-                if (current != null && !expired && error == null) {
-                    Text(strings.text(StringKey.E2EE_HANDOFF_STEPS), style = MaterialTheme.typography.bodyMedium)
-                    Text(
-                        formatSas(current.sas),
-                        style = MaterialTheme.typography.displayMedium,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    WaitingForApproval()
-                } else if (expired) {
-                    Text(strings.text(StringKey.E2EE_HANDOFF_EXPIRED), style = MaterialTheme.typography.bodyMedium)
+                val current = session
+                if (current != null) {
+                    if (ended == null) Text(strings.text(StringKey.E2EE_HANDOFF_STEPS), style = MaterialTheme.typography.bodyMedium)
+                    HandoffProgress(manager, current) { ended = it }
                 } else if (error == null) {
                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                 }
@@ -266,14 +319,16 @@ internal fun HandoffRequestDialog(manager: E2eeManager, onDismiss: () -> Unit) {
             }
         },
         confirmButton = {
-            if (expired || error != null) TextButton(onClick = { attempt++ }) { Text(strings.text(StringKey.E2EE_HANDOFF_TRY_AGAIN)) }
+            // 不一致或任何失敗的結束後都可以重新發出。
+            val retryable = error != null || (ended != null && ended != E2eeHandoffStatus.Unlocked)
+            if (retryable) TextButton(onClick = { attempt++ }) { Text(strings.text(StringKey.E2EE_HANDOFF_TRY_AGAIN)) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(strings.cancel) } },
     )
 }
 
 @Composable
-private fun WaitingForApproval() {
+private fun WaitingForOtherDevice() {
     val strings = LocalShinsouStrings.current
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)

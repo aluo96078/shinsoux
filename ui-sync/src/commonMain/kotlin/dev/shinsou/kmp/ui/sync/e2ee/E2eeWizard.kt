@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeEnrollment
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeManager
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeMode
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeState
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeTransitionPhase
 import dev.shinsou.kmp.ui.i18n.LocalShinsouStrings
 import dev.shinsou.kmp.ui.i18n.StringKey
@@ -56,11 +57,12 @@ internal fun E2eeWizardDialog(
     options: E2eeEnableOptions,
     currentMode: E2eeMode?,
     prompter: ReauthPrompter,
-    copyText: (label: String, text: String) -> Boolean,
+    copySecret: (label: String, text: String) -> Boolean,
+    encryptedStart: E2eeState.DowngradeSuspected?,
     onDismiss: () -> Unit,
 ) {
     val task = rememberE2eeTask()
-    val wizard = remember { WizardState(if (purpose == WizardPurpose.Rotate) currentMode else options.default) }
+    val wizard = remember { WizardState(if (purpose == WizardPurpose.Rotate) currentMode else options.default, encryptedStart) }
     // 上一次留下的結果（完成、中止）先清掉，不然一打開就直接跳到完成畫面。
     remember(manager) { manager.dismissTransitionResult() }
     val phase by manager.transitionPhase.collectAsState()
@@ -77,7 +79,7 @@ internal fun E2eeWizardDialog(
                 Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                WizardBody(purpose, options, wizard, copyText, task, manager, prompter, onDismiss)
+                WizardBody(purpose, options, wizard, copySecret, task, manager, prompter, onDismiss)
             }
         },
         confirmButton = { WizardConfirmButton(wizard, manager, prompter, task, onDismiss) },
@@ -91,7 +93,11 @@ internal fun E2eeWizardDialog(
 
 /** 精靈的畫面狀態：目前步驟與使用者的輸入。 */
 @Stable
-internal class WizardState(initialMode: E2eeMode?) {
+internal class WizardState(
+    initialMode: E2eeMode?,
+    /** 「直接啟用加密」：草稿從這個暫停狀態準備（null：一般的精靈）。 */
+    val encryptedStart: E2eeState.DowngradeSuspected? = null,
+) {
     var step by mutableStateOf(WizardStep.Configure)
     var mode by mutableStateOf(initialMode)
     var passphrase by mutableStateOf("")
@@ -117,7 +123,7 @@ private fun WizardBody(
     purpose: WizardPurpose,
     options: E2eeEnableOptions,
     wizard: WizardState,
-    copyText: (label: String, text: String) -> Boolean,
+    copySecret: (label: String, text: String) -> Boolean,
     task: E2eeTask,
     manager: E2eeManager,
     prompter: ReauthPrompter,
@@ -139,7 +145,7 @@ private fun WizardBody(
         )
         WizardStep.Recovery -> RecoveryKeyPanel(
             key = wizard.enrollment?.recoveryKey.orEmpty(),
-            copyText = copyText,
+            copySecret = copySecret,
             written = wizard.written,
             onWritten = { wizard.written = it },
         )
@@ -172,7 +178,10 @@ private fun WizardConfirmButton(
                 val chosen = wizard.mode ?: return@TextButton
                 task.launch(onSuccess = { wizard.step = WizardStep.Recovery }) {
                     wizard.enrollment?.discard()
-                    wizard.enrollment = manager.prepareTransition(chosen, wizard.passphrase.ifEmpty { null })
+                    val passphrase = wizard.passphrase.ifEmpty { null }
+                    val start = wizard.encryptedStart
+                    wizard.enrollment =
+                        if (start == null) manager.prepareTransition(chosen, passphrase) else manager.prepareEncryptedStart(start, chosen, passphrase)
                 }
             },
         ) { Text(strings.text(StringKey.NEXT)) }
@@ -347,7 +356,7 @@ private fun strengthLabel(strength: PassphraseStrength): String {
 @Composable
 internal fun RecoveryKeyPanel(
     key: String,
-    copyText: (label: String, text: String) -> Boolean,
+    copySecret: (label: String, text: String) -> Boolean,
     written: Boolean,
     onWritten: (Boolean) -> Unit,
 ) {
@@ -367,7 +376,7 @@ internal fun RecoveryKeyPanel(
         }
     }
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { copied = copyText(strings.text(StringKey.E2EE_RECOVERY_KEY_TITLE), key) }) {
+        OutlinedButton(onClick = { copied = copySecret(strings.text(StringKey.E2EE_RECOVERY_KEY_TITLE), key) }) {
             Text(strings.text(StringKey.E2EE_COPY))
         }
         when (copied) {

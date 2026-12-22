@@ -2,16 +2,18 @@ package dev.shinsou.kmp.sync.v3
 
 import dev.shinsou.kmp.crypto.SodiumPrimitives
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeMode
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeSyncPausedException
 import dev.shinsou.kmp.sync.v3.e2ee.SyncCipher
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonPrimitive
 
 /** The thirteenth review (ADR-0015, "第十四輪"): the retry goes through the cycle, absence needs a safe range, holds are released by the prune, the clocks. */
 class SyncV3FourteenthRoundTest {
@@ -56,15 +58,19 @@ class SyncV3FourteenthRoundTest {
             unlockWith(b, d.recovery)
             b.service.e2ee.resetNow()
             assertEquals("none", d.server.encryption("alice"))
+            assertTrue(libraryKeys(d.server).isEmpty(), "the reset emptied the account")
 
             // "重新核對": the state is read again under the cycle's lock, the reset is seen, and nothing is judged absent.
+            assertFailsWith<E2eeSyncPausedException> { d.a.service.e2ee.retryReconcile() }
+            assertEquals(favourites, d.a.favorites(), "nothing happens before the user says so")
+            d.a.confirmDowngrade()
             d.a.service.e2ee.retryReconcile()
 
             assertEquals(favourites, d.a.favorites(), "no clean row was deleted")
             assertEquals(0, d.a.store.unconfirmedCount())
-            assertTrue(d.a.store.dirtyRecordCount() > 0, "every row is pushed again")
+            // Confirming already asked for a sync in the background, so what is still unsent here is not certain; what the server ends up with is.
             assertTrue(d.a.sync())
-            assertTrue(libraryKeys(d.server).size >= favourites.size, "and the server holds them again")
+            assertTrue(libraryKeys(d.server).size >= favourites.size, "every row was pushed again")
         } finally {
             d.a.close()
             b.close()
@@ -505,13 +511,14 @@ class SyncV3FourteenthRoundTest {
             val api = SyncApi(server.client())
             val token = checkNotNull(a.storedAccessToken())
             val badKey = runCatching { api.createHandoff(server.baseUrl, token, "short") }.exceptionOrNull() as SyncApiException
-            assertEquals(422, badKey.status, "the public key is judged before e2ee_not_enabled")
+            assertEquals(422, badKey.status, "the commitment is judged before e2ee_not_enabled")
             val notEnabled = runCatching { api.createHandoff(server.baseUrl, token, dev.shinsou.kmp.crypto.e2ee.Base64Url.encode(ByteArray(32) { 1 })) }.exceptionOrNull()
             assertEquals("e2ee_not_enabled", (notEnabled as SyncApiException).code)
-            val poll = runCatching { api.pollHandoff(server.baseUrl, token, "not-a-uuid") }.exceptionOrNull() as SyncApiException
+            val poll = runCatching { api.getHandoff(server.baseUrl, token, "not-a-uuid") }.exceptionOrNull() as SyncApiException
             assertEquals(404, poll.status, "the id in the path is parsed first")
-            // Only creating checks that encryption is on: the others answer as usual (an unknown mailbox is an expired one, the list is empty).
-            assertEquals("expired", api.pollHandoff(server.baseUrl, token, java.util.UUID.randomUUID().toString()).status)
+            // Only creating checks that encryption is on: the others answer as usual (an unknown mailbox is not found, the list is empty).
+            val unknown = runCatching { api.getHandoff(server.baseUrl, token, java.util.UUID.randomUUID().toString()) }.exceptionOrNull()
+            assertEquals(404, (unknown as SyncApiException).status)
             assertTrue(api.listHandoffs(server.baseUrl, token).isEmpty())
             val deliver = runCatching { api.deliverHandoff(server.baseUrl, token, "not-a-uuid", "x") }.exceptionOrNull() as SyncApiException
             assertEquals(404, deliver.status)

@@ -138,6 +138,9 @@ internal class TestDevice(
     /** A clock the test controls (null: the default); it is read when the service is built. */
     @Volatile var monotonic: (() -> Long)? = null
 
+    /** The wait of the hand-off expiry timer (null: real time); read when the service is built. */
+    @Volatile var handoffWait: (suspend (Long) -> Unit)? = null
+
     /** Runs every time the service reads the clock; lets a test interleave work mid-cycle. */
     @Volatile var onClockRead: (() -> Unit)? = null
 
@@ -232,6 +235,7 @@ internal class TestDevice(
         passkeyAuthenticator = passkeyAuthenticator,
         recheckWait = recheckWait,
         transitionWait = transitionWait,
+        handoffWait = handoffWait ?: { kotlinx.coroutines.delay(it) },
         installationIds = installationIds,
         transitionTimings = transitionTimings,
         monotonicMillis = monotonic,

@@ -32,6 +32,7 @@ class SyncV3EleventhRoundTest {
             // Another account takes the device over and reaches the same epoch.
             a.service.logout()
             a.signIn(register = true, user = "bob")
+            a.confirmDowngrade() // this device used an encrypted account on this server: a plaintext one is confirmed first
             a.service.e2ee.enable(E2eeMode.Standard)
             assertEquals(server.epoch("alice"), server.epoch("bob"))
             val bobsKeyring = server.keyring("bob")

@@ -46,12 +46,14 @@ internal class RunnerLinks(
  * 暫存階段**不持有同步週期鎖**，所以這台裝置照常以舊 epoch 同步；提交與收尾持有鎖（[E2eeHooks.withCycleLock]）。
  * 整個工作綁一個 [SyncBinding]（最初在鎖內取得，傳到底）：登出或換帳號時工作停止，什麼都不寫，不會用到別的帳號的權杖。
  */
+@Suppress("LongParameterList") // The parts of one manager, wired once.
 internal class E2eeTransitionRunner(
     private val context: SyncV3Context,
     private val tokens: SyncSessionTokens,
     private val keyStore: E2eeKeyStore,
     private val hooks: E2eeHooks,
     val journal: TransitionJournal,
+    pin: E2eeLevelPin,
     links: RunnerLinks,
 ) {
     private val store = context.store
@@ -61,7 +63,7 @@ internal class E2eeTransitionRunner(
     private val stager = TransitionStager(api, requests, journal, timings, ::publishFor) { urls -> hooks.repositoriesMayLeave(urls) }
     private val settler = TransitionSettler(
         context, tokens, keyStore, journal, hooks,
-        SettlerDeps(requests, timings, SettlerEffects(::publish, links.reconcile, links.protect, links.refreshLocked)),
+        SettlerDeps(pin, requests, timings, SettlerEffects(::publish, links.reconcile, links.protect, links.refreshLocked)),
     )
 
     private val mutablePhase = MutableStateFlow<E2eeTransitionPhase>(E2eeTransitionPhase.Idle)
@@ -189,6 +191,9 @@ internal class E2eeTransitionRunner(
     /** 這個狀態讀取之後（鎖內）的結算：`committing` 的列。回傳有沒有改變帳號的狀態。 */
     suspend fun settleCommittingLocked(status: WireE2eeStatus, generation: Long): Boolean =
         settler.settleCommittingLocked(status, generation).also { refreshPending() }
+
+    /** [status] 的降級是這台裝置送出的轉換造成的（[TransitionSettler.coversDowngrade]）。 */
+    suspend fun coversDowngrade(status: WireE2eeStatus): Boolean = settler.coversDowngrade(status)
 
     /** 孤兒 pending 金鑰：鎖內、讀到同帳號的權威狀態之後處理（§11.14.5(b)）。回傳有沒有提升金鑰。 */
     suspend fun forgetOrphans(serverUrl: String, userId: String, status: WireE2eeStatus): Boolean = settler.forgetOrphans(serverUrl, userId, status)

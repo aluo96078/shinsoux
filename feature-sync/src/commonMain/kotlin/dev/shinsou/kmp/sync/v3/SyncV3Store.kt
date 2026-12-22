@@ -139,6 +139,10 @@ internal class SyncV3Store(private val driver: SqlDriver) {
 
     fun meta(key: String): String? = queries.meta(key).executeAsList().firstOrNull()
 
+    /** The meta rows whose key starts with [prefix], compared as text (no LIKE wildcards). */
+    fun metaWithPrefix(prefix: String): List<Pair<String, String>> =
+        queries.metaBetween(prefix, prefix.dropLast(1) + (prefix.last() + 1)) { k, v -> k to v }.executeAsList()
+
     fun setMeta(key: String, value: String?) {
         if (value == null) queries.deleteMeta(key).value else queries.putMeta(key, value).value
     }

@@ -39,6 +39,20 @@ public sealed interface E2eeState {
 
     public data class Unlocked(val epoch: Long, val mode: E2eeMode) : E2eeState
 
+    /**
+     * 伺服器回報的加密等級比這台裝置確認過的弱（[reported] 為 null 代表「沒有加密」），而且不是這台裝置做的：同步暫停，
+     * 不送任何內容、不刪金鑰。只有使用者在本機確認（[E2eeManager.confirmDowngrade]）才接受。[epoch] 是伺服器回報的值，
+     * [signIn] 是看到它時的登入世代；確認綁定這三者。[fromOtherAccount]：目前的帳號自己沒有記錄，[recorded] 來自
+     * 這台裝置在同一個伺服器用過的其他帳號（新帳號從沒加密也會如此，畫面要分開說明）。
+     */
+    public data class DowngradeSuspected(
+        val recorded: E2eeMode,
+        val reported: E2eeMode?,
+        val epoch: Long,
+        val signIn: Long,
+        val fromOtherAccount: Boolean = false,
+    ) : E2eeState
+
     /** 這個裝置的金鑰儲存不安全，拒絕啟用或解鎖（ADR §4.1）。 */
     public data class Unsupported(val reason: String) : E2eeState
 }

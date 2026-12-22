@@ -102,6 +102,10 @@ import platform.UIKit.UIDocumentPickerViewController
 import platform.UIKit.UIViewController
 import platform.UIKit.UIWindow
 import platform.UIKit.UIPasteboard
+import platform.Foundation.dateWithTimeIntervalSinceNow
+import platform.Foundation.NSDate
+import platform.UIKit.UIPasteboardOptionLocalOnly
+import platform.UIKit.UIPasteboardOptionExpirationDate
 import platform.UIKit.popoverPresentationController
 import platform.UniformTypeIdentifiers.UTTypeData
 import platform.UserNotifications.UNAuthorizationOptionAlert
@@ -118,6 +122,8 @@ import kotlin.coroutines.resume
 /** Notification observed by the Swift trace recorder for one ordered reader-volume event. */
 public const val IOS_READER_VOLUME_KEY_TRACE_NOTIFICATION =
     "dev.aluo.shinsoux.reader-volume-keys.trace"
+
+private const val SECRET_CLIPBOARD_SECONDS = 120.0
 
 @OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
 internal class IosAppServices(
@@ -318,6 +324,18 @@ internal class IosAppServices(
 
     override fun copyText(label: String, text: String): Boolean {
         UIPasteboard.generalPasteboard.string = text
+        return true
+    }
+
+    override fun copySecret(label: String, text: String): Boolean {
+        UIPasteboard.generalPasteboard.setItems(
+            listOf(mapOf<Any?, Any?>("public.utf8-plain-text" to text)),
+            options = mapOf<Any?, Any>(
+                // Not offered to the user's other devices (Universal Clipboard), and soon gone.
+                UIPasteboardOptionLocalOnly to true,
+                UIPasteboardOptionExpirationDate to NSDate.dateWithTimeIntervalSinceNow(SECRET_CLIPBOARD_SECONDS),
+            ),
+        )
         return true
     }
 

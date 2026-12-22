@@ -67,6 +67,7 @@
 | 惡意伺服器竄改資料 | 偽造或拼接欄位值、把值搬到別的記錄、跨帳號搬移（AEAD 綁定 AD，見 §5.3） | 扣留記錄、回滾成舊密文、拒絕服務 |
 | 惡意伺服器竄改網頁程式碼 | 在 App 內輸入的復原金鑰或密語、裝置轉移 | **經瀏覽器交接的 PRF 解鎖**、網頁端解密（見下方說明） |
 | 竊取更新權杖或 cookie | 沒有金鑰就讀不到內容 | 刪除資料，或用垃圾密文覆寫 |
+| 惡意伺服器單方面把帳號說成較弱的加密等級 | 曾確認過加密的裝置暫停同步，不送內容、不刪金鑰（§3.1） | 從沒確認過這個帳號的裝置（首次信任） |
 | 被入侵且已解鎖的裝置 | 不保護。處理方式是撤銷該裝置並輪替主金鑰（§5.6） | — |
 
 **網頁程式碼的信任問題**：瀏覽器交接和網頁前台用的 JavaScript 都是伺服器提供的。惡意伺服器可以在使用者執行 PRF 解鎖的那一刻，把 PRF 輸出偷傳出去。這是所有網頁型 E2EE 共同的限制。
@@ -77,6 +78,28 @@
 - Android 原生 Credential Manager 路徑（K3）也不受影響。
 
 **已知限制：被拒絕的明文請求仍可能抵達伺服器。** App 以 `Shinsou-E2EE-Epoch` 標頭告訴伺服器它認定的帳號狀態，狀態不符時伺服器回 `409 e2ee_state_mismatch` 且不寫入。伺服器在讀 body 之前就比對標頭（縮小時間窗），但請求本身（含明文 body）在被拒絕之前仍已經離開了裝置：這個標頭防止的是「寫入」，不是「傳輸」。要完全避免，只能在明確知道帳號沒有加密之後才送明文（App 做法：`Unknown` 時一律暫停），而另一台裝置在這之間切換的窗口無法消除。
+
+### 3.1 降級保護（加密不能由伺服器單方面關閉）
+
+每台裝置對每個帳號（伺服器網址＋userId）持久記住確認過的加密等級：`none` < `e2ee` < `e2ee_blinded`。
+
+- **記錄**：`sync3_meta` 的 `e2ee.pin.<url>|<userId>`（網址裡的 `|` 寫成 `%7C`），`clearAll`（登出、換帳號）不清除。舊版升級、還沒有記錄的帳號，由 meta `e2ee_enc` 與使用中的金鑰即時推得，清資料表之前與啟動時寫下。
+- **同一伺服器的其他帳號**：userId 是伺服器給的，惡意伺服器可以讓登入失效、重新登入時換一個。因此帳號自己沒有任何記錄（沒有 pin、`e2ee_enc`、使用中的金鑰）時，以同一個伺服器網址（完全相同：鍵以「網址＋`|`」開頭比對，userId 含 `|` 也不受影響，`https://a.com` 不含 `https://a.com:8443`）其他帳號記過的最高等級當作它的記錄，同樣進入 `DowngradeSuspected`（`fromOtherAccount = true`，畫面另用一段文案，因為新帳號從沒加密是正常情況）。這個沿用的等級不會自動寫給帳號；使用者確認後寫下帳號自己的記錄（`none` 也寫），之後以它自己的為準、不再詢問。
+- **`none` 記錄綁登入名稱**：寫 `none` 時一併記下使用者這次**自己輸入**的登入名稱（去頭尾空白、小寫；meta `login_name`，每次登入都重寫，不取自伺服器回應），值為 `none\n<名稱>…`。之後以別的名稱登入而伺服器回同一個 userId 時，那筆 `none` 不算這次登入的記錄（照同伺服器最高等級判斷）。改用另一個名稱（改名、以 email 登入）會詢問一次，確認後兩個名稱都記住。
+- **何時更新**：本機真正採用一個狀態之後（發布 `Locked`／`Unlocked`／`Off`，或採用自己的轉換）。升級方向不需要確認。
+- **偵測**：伺服器回報的等級比記錄弱（盲化→標準、盲化或標準→`none`，含 `required` 實例的待設定與沒有 `/me/e2ee` 端點的舊伺服器），同 epoch 或更大的 epoch、不論 `lastResetEpoch`，都進入 `E2eeState.DowngradeSuspected(recorded, reported, epoch, signIn)`。此時不送任何內容（社群寫入也不送）、不套用、不刪金鑰（含 pending）、不改游標，不做退避重試；下一個週期只重讀狀態。週期開頭在偵測之前會先把本機 dirty 列提升成同步記錄（`promoteAll`），所以之後看到的是記錄上的 dirty 欄位而不是原始 dirty 列；這些修改在暫停期間不送出，也不會遺失。社群寫入在每一次實際送出前（含權杖更新後的重送）都再檢查一次。這裡的「社群寫入」指會提到作品、評論或分享的請求：分享、接受／略過／刪除分享、評論、回覆、有用票、檢舉，以及揭露作品（`/works/disclose`）。**例外**：追蹤、封鎖、「誰可以分享給我」的偏好與撤回揭露不受限制，因為它們不含書庫內容（撤回只送伺服器已經知道的雜湊），而且暫停期間使用者仍應能封鎖別人、收回已公開的資料。尚未得到回應的「接受分享」由同步週期重送，它在週期開頭的狀態檢查之後才執行，暫停時不會送出。收到串流的 `e2ee_transition` 之後，下一次社群寫入會先重讀狀態。
+- **只有兩種情況接受**：
+  1. 這台裝置自己送出的變更。轉換以日誌列為意圖（送出前持久化，含轉換編號與目標）：只認提交可能已送出的列（`committing`、`committed`），而且只認它的目標等級與目標 epoch；`lastResetEpoch` 表示那是重設時不認；目標仍加密時 keyring 的 `check` 要對得上。沒送過提交的降級轉換，伺服器宣稱已完成也不採用。重設以 meta `e2ee.reset_intent`（送出前寫下，只認 `fromEpoch + 1` 的重設結果）。
+  2. 使用者在本機確認：`E2eeManager.confirmDowngrade(seen)`。鎖內重讀，等級、epoch 或登入世代與他看到的不同就拒絕，要重新確認。接受後才更新記錄、清金鑰並繼續。沒有 `/me/e2ee` 端點的舊伺服器上，明確接受過的 `none`（和「沒有記錄」不同）讓同步在不登出的情況下恢復；使用中金鑰照 §11.13.6 清理，pending 金鑰與較新 epoch 的金鑰不動。
+- **直接啟用加密**（`DowngradeSuspected(fromOtherAccount = true, reported = null)`，例如同一伺服器上的新帳號）：可以不確認降級、直接為這個帳號走加密設定精靈。只在政策允許、安全儲存可用、伺服器有端點時提供；目標等級不得低於沿用的等級。草稿的來源模式、epoch、政策與登入綁定取自這次讀到的狀態，準備與開始轉換時在鎖內重新核對。整個過程維持暫停：不呼叫 `confirmDowngrade`、不寫 `none`、不發布 `Off`、沒有一般同步與社群寫入；取消、失敗、斷線、重啟都回到原畫面（未完成的轉換可繼續或放棄）。新金鑰採用（`TransitionSettler` 交易）後寫下帳號自己的記錄，同步才放行。
+- **行為改變**：別台裝置關閉加密或重設帳號後，曾加密的裝置不再自動跟進，要使用者確認。仍加密、epoch 增加的重設維持原行為（`Locked`，等解鎖）。
+- **限制**：
+  - 全新裝置第一次登入沒有記錄（首次信任）；清除 App 資料、或升級前就已登出的裝置同樣沒有記錄。
+  - 記錄以伺服器網址與伺服器給的 userId 為鍵：換一個網址寫法會被當成新伺服器（沒有記錄）。重新登入時伺服器給不同的 userId，由上面的同伺服器規則擋下；伺服器若給出先前確認為明文的某個 userId，只有登入名稱相同才照那筆記錄。
+  - 沒有輸入名稱的登入（Passkey 登入與註冊）無從核對，沿用那個 userId 的 `none` 記錄：惡意伺服器在 Passkey 登入時回傳這樣的 userId 仍可略過保護。舊版寫下、沒有名稱的 `none` 記錄同樣照舊採用（不重新詢問，也不補名稱）。
+  - 先前用過、但從沒寫下記錄的明文帳號（明文不寫任何東西），在同一伺服器出現加密帳號後，第一次回去會詢問一次。
+  - 這台裝置的變更回應遺失、讀到結果前另一台裝置又換了 epoch，會要求確認。
+  - 回報的 epoch 比本機已知的小時仍是 `Unknown`（不自洽的回應），同樣暫停。
 
 整體的說法是「**資料值（以及選擇盲化時的作品身分）保密，中繼資料公開**」，不能宣稱「伺服器什麼都不知道」。
 
@@ -173,7 +196,7 @@ AD = "shx-field/v1|" + userId + "|" + kind + "|" + key + "|" + fieldName + "|" +
 - `users.sync_epoch int not null default 0`：每次切換或輪替都加一，讓其他裝置收到 410。
 - `user_keyrings(user_id pk, version int, epoch int, body jsonb, updated_at, updated_by_device)`
 - `work_disclosures(user_id, work_id, disclosed_at, primary key(user_id, work_id))`
-- `e2ee_handoffs(id, user_id, new_device_pub bytea, sealed_amk bytea, expires_at)`：裝置轉移用的信箱，10 分鐘到期。
+- `e2ee_handoffs`：裝置轉移 v2 用的信箱（新裝置的承諾、舊裝置的公鑰／亂數／epoch、揭露的公鑰／亂數、封好的 AMK、狀態），10 分鐘到期；欄位以伺服器倉庫的 migration 與 `docs/spec/e2ee.md` §10.6 為準。
 
 #### API
 
@@ -183,7 +206,7 @@ AD = "shx-field/v1|" + userId + "|" + kind + "|" + key + "|" + fieldName + "|" +
 | `PUT /api/v1/me/e2ee/keyring` | 新增或移除 wrap，需帶 `If-Match`；最後一個 recovery wrap 不可移除 |
 | `POST /api/v1/me/e2ee/transitions` 與其子路徑 | 暫存後一次提交的模式轉換（**§11**；取代原本的 `POST /me/e2ee/transition`） |
 | `POST /api/v1/me/e2ee/reset` | 遺失所有金鑰時使用；細節見下方 |
-| `POST/GET /api/v1/me/e2ee/handoff`、`.../{id}` | 裝置轉移的信箱，伺服器只轉送公鑰和密文 |
+| `POST/GET /api/v1/me/e2ee/handoffs`、`GET/DELETE .../{id}`、`POST .../{id}/respond`／`reveal`／`deliver` | 裝置轉移的信箱，伺服器只轉送（先承諾、後揭露） |
 | `POST /api/v1/works/disclose` | 盲化帳號主動揭露單一作品，寫入 `works` 與 `work_disclosures` |
 | `DELETE /api/v1/me/disclosures/{hash}`、`GET /api/v1/me/disclosures` | 列出或撤回揭露 |
 
@@ -244,6 +267,7 @@ AD = "shx-field/v1|" + userId + "|" + kind + "|" + key + "|" + fieldName + "|" +
 #### 同步狀態處理
 
 - **`Locked` / `SetupRequired`**：可以登入，但暫停 push 和 pull。
+- **`DowngradeSuspected`**（§3.1）：伺服器回報的等級比本機確認過的弱；暫停 push 和 pull，等使用者確認。
 - **收到 410 且 epoch 改變**：清掉遠端鍵與游標，用新的 epoch 從零拉取，再依 `sync-semantics.md` §7 對帳。
   - 本機書庫不刪除。
   - ~~拉取完成後，本機有、遠端沒有的實體一律標為髒並推送。~~ **已廢止（§11）**：這會讓伺服器已清理的墓碑復活。暫存提交保證新 epoch 的內容就是舊 epoch 的忠實轉寫，所以只推送本機真正修改過的記錄。
@@ -267,8 +291,15 @@ AD = "shx-field/v1|" + userId + "|" + kind + "|" + key + "|" + fieldName + "|" +
    - 輸入復原金鑰。
    - 輸入密語。
    - 裝置轉移：
-     1. 新裝置產生 X25519 金鑰對，顯示 QR 碼或 8 位數配對碼，並把公鑰交給 handoff 信箱。
-     2. 舊裝置比對 SAS 後，用 `crypto_box_seal` 封裝 AMK。
+     協定 v2（先承諾、後揭露；`docs/spec/e2ee.md` §8、§10.6），目標是惡意的中繼者每次嘗試最多 10⁻⁶ 的機率通過比對：
+     1. 新裝置（N）產生 X25519 `(npk, nsk)` 與亂數 `rn`，只送承諾 `C`。
+     2. 舊裝置（O）的使用者選了請求，O 送 `(opk, ro, epoch)` 並記住看到的 `C`。
+     3. N 看到回應後才揭露 `(npk, rn)`。O 自己驗證承諾。
+     4. 兩端各自由 `handoffId`、`userId`、`epoch`、`C`、兩端公鑰與亂數算出 transcript `T` 與 6 位數 SAS（沒有 QR 碼或配對碼，SAS 不由伺服器提供）。**兩台裝置都要由使用者按「數字一致」**；任一邊按「不一致」就取消。
+     5. O 確認後才以 `crypto_box_easy`（`osk` → `npk`）送出 AMK，送出前重驗登入與 epoch。N 確認後才解開，檢查寄件者、帳號、epoch、`T` 與 keyring 的 `check`。
+     O 的 `/respond` 回應遺失（結果不明）時保留 session，下一次查詢核對伺服器登記的公鑰、亂數與 epoch 正是自己送出的那一份：相符才繼續；不同就中止，查不到就取消。明確的 4xx 照舊失敗。
+     期限由 App 端排程保證：到期即清掉私鑰，不靠下一次查詢；O 的期限另外不超過請求在伺服器上剩餘的時效（不合理的值改用 10 分鐘）。session 沒有交到畫面（協程取消）就立刻放棄。
+     每一端把第一次看到的對方資料固定下來，之後不同或步驟倒退就中止。私鑰、亂數與 AMK 只在記憶體，成功、失敗、取消、到期、畫面關閉、登出或換帳號時清除。
 3. **輪替 wrap**（換密語、重新產生復原金鑰、增刪 PRF Passkey）：只改 keyring。
 4. **輪替 AMK**（裝置遺失）：流程同「啟用」，`epoch + 1`，並撤銷可疑裝置。PRF wrap 需要重新加入。
 5. **切換模式**（標準與盲化互轉）：走同一個 `transition`，epoch 加一，重新推送。
@@ -508,7 +539,7 @@ E 軌（E2EE）和 K 軌（Passkey）可以平行進行。K4 要等 E3 和 K2 �
 | **K2 App 瀏覽器交接** | `/app-auth`、授權碼與 PKCE、三個平台的 `PasskeyAuthenticator`、App 內管理 Passkey、App 內用 Passkey 註冊 | Android、iOS 模擬器、macOS 都能用 Passkey 登入與註冊 |
 | **K4 PRF 解鎖** | PRF 註冊、`K_prf` wrap、`epk` 與 `sealed_prf`、`intent=prf`、登入即解鎖、網頁 W2 | 支援 PRF 的 Passkey 在新裝置登入時直接解鎖；不支援時能正確退回其他方式 |
 | **W2 網頁解密** | 在瀏覽器解鎖並檢視書庫 | E2EE 帳號可以在網頁上瀏覽自己的書庫 |
-| **E4 裝置轉移** | handoff、QR 碼或配對碼、SAS | 新裝置不輸入復原金鑰也能解鎖 |
+| **E4 裝置轉移** | handoff v2（先承諾、後揭露）、兩端各自確認的 6 位數 SAS | 新裝置不輸入復原金鑰也能解鎖；惡意中繼者換掉任何值都使數字不同或中止 |
 | **K3 Android 原生（選配）** | `assetlinks.json`、`androidx.credentials`、原生 PRF | 有 assetlinks 的伺服器在 Android 上不需跳出瀏覽器 |
 
 **建議順序**：E0 → E1 → K1 → K5 → E2 → E3 → K2 → K4 + W2 → E4 → K3。
@@ -614,6 +645,7 @@ E2EE 的帳號狀態（`E2eeState`）和「這台裝置發起的轉換」（`E2e
 
 - 暫存期間，帳號仍是 `Off`、`SetupRequired` 或 `Unlocked(fromEpoch)`，這台裝置照常以舊 epoch 同步。
 - `E2eeState.Transitioning` 移除。
+- `E2eeState.DowngradeSuspected`（§3.1）從任何狀態都可能進入；離開它只有：伺服器又回報不低於記錄的等級，或使用者 `confirmDowngrade`。
 - `E2eeState.Unknown` 只保留給「讀不到或讀不懂伺服器狀態」，不再因為轉換的回應遺失而進入。
 
 持久化（同一個帳號同時最多一筆）：

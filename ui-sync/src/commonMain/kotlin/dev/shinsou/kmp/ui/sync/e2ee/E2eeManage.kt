@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.sync.v3.WireDisclosure
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeHandoffOffer
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeHandoffSession
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeManager
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeTransitionPhase
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeRecoveryDraft
@@ -114,7 +115,7 @@ private enum class RegenerateStep { Warning, Show, Drill, Done }
 internal fun RegenerateRecoveryKeyDialog(
     manager: E2eeManager,
     prompter: ReauthPrompter,
-    copyText: (label: String, text: String) -> Boolean,
+    copySecret: (label: String, text: String) -> Boolean,
     onChanged: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -137,7 +138,7 @@ internal fun RegenerateRecoveryKeyDialog(
             ) {
                 when (step) {
                     RegenerateStep.Warning -> Callout(strings.text(StringKey.E2EE_REGENERATE_WARNING), danger = true)
-                    RegenerateStep.Show -> RecoveryKeyPanel(key.orEmpty(), copyText, written) { written = it }
+                    RegenerateStep.Show -> RecoveryKeyPanel(key.orEmpty(), copySecret, written) { written = it }
                     RegenerateStep.Drill -> DrillStep(groups, indexes, answers, enabled = !task.busy)
                     RegenerateStep.Done -> Text(strings.text(StringKey.E2EE_REGENERATE_DONE), style = MaterialTheme.typography.bodyMedium)
                 }
@@ -313,7 +314,9 @@ internal fun HandoffApprovalsDialog(manager: E2eeManager, onChanged: (Int) -> Un
     val hidden = remember { mutableStateListOf<String>() }
     var reload by remember { mutableStateOf(0) }
     var loadError by remember { mutableStateOf<String?>(null) }
-    var approved by remember { mutableStateOf(false) }
+    // 使用者選了一個請求之後的這次比對。
+    var session by remember { mutableStateOf<E2eeHandoffSession?>(null) }
+    var finished by remember { mutableStateOf(false) }
 
     LaunchedEffect(reload) {
         runCatchingCancellable { manager.pendingHandoffs() }.fold(
@@ -330,38 +333,39 @@ internal fun HandoffApprovalsDialog(manager: E2eeManager, onChanged: (Int) -> Un
                 Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(strings.text(StringKey.E2EE_APPROVAL_EXPLAIN), style = MaterialTheme.typography.bodySmall)
-                if (approved) Text(strings.text(StringKey.E2EE_APPROVED), style = MaterialTheme.typography.bodyMedium)
-                when {
-                    visible == null && loadError == null -> CircularProgressIndicator(Modifier.heightIn(max = 24.dp))
-                    visible != null && visible.isEmpty() -> Text(strings.text(StringKey.E2EE_NO_DEVICE_REQUESTS), style = MaterialTheme.typography.bodyMedium)
-                }
-                visible?.forEach { offer ->
-                    HorizontalDivider()
-                    Text(offer.deviceName, style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        formatSas(offer.sas),
-                        style = MaterialTheme.typography.headlineMedium,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Button(
-                            enabled = !task.busy,
-                            onClick = {
-                                task.launch(onSuccess = { approved = true; hidden += offer.id; reload++ }) { manager.approveHandoff(offer) }
-                            },
-                        ) { Text(strings.text(StringKey.E2EE_APPROVE)) }
-                        OutlinedButton(enabled = !task.busy, onClick = { hidden += offer.id; onChanged(offers.orEmpty().count { it.id !in hidden }) }) {
-                            Text(strings.text(StringKey.E2EE_REJECT))
+                val current = session
+                if (current != null) {
+                    HandoffProgress(manager, current) { finished = true }
+                } else {
+                    Text(strings.text(StringKey.E2EE_APPROVAL_EXPLAIN), style = MaterialTheme.typography.bodySmall)
+                    when {
+                        visible == null && loadError == null -> CircularProgressIndicator(Modifier.heightIn(max = 24.dp))
+                        visible != null && visible.isEmpty() -> Text(strings.text(StringKey.E2EE_NO_DEVICE_REQUESTS), style = MaterialTheme.typography.bodyMedium)
+                    }
+                    visible?.forEach { offer ->
+                        HorizontalDivider()
+                        Text(offer.deviceName, style = MaterialTheme.typography.titleSmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Button(
+                                enabled = !task.busy,
+                                onClick = { task.launch { finished = false; session = manager.respondHandoff(offer) } },
+                            ) { Text(strings.text(StringKey.E2EE_HANDOFF_START_COMPARE)) }
+                            OutlinedButton(enabled = !task.busy, onClick = { hidden += offer.id; onChanged(offers.orEmpty().count { it.id !in hidden }) }) {
+                                Text(strings.text(StringKey.E2EE_REJECT))
+                            }
                         }
                     }
+                    ErrorText(loadError)
                 }
-                ErrorText(loadError)
                 TaskStatus(task)
             }
         },
-        confirmButton = { TextButton(enabled = !task.busy, onClick = { reload++ }) { Text(strings.refresh) } },
+        confirmButton = {
+            // 回到清單（並重新讀取）；比對進行中不提供，免得不小心取消。
+            if (session == null || finished) {
+                TextButton(enabled = !task.busy, onClick = { session = null; reload++ }) { Text(strings.refresh) }
+            }
+        },
         dismissButton = { TextButton(enabled = !task.busy, onClick = onDismiss) { Text(strings.close) } },
     )
 }

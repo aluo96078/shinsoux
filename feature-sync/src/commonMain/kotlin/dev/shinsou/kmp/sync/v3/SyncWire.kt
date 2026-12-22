@@ -23,7 +23,7 @@ private val LOGGABLE_CODES = setOf(
     "unauthorized", "resync_required", "unsupported_api_version", "rate_limited", "refresh_token_reused",
     "e2ee_client_required", "e2ee_setup_required", "keyring_conflict", "epoch_conflict", "e2ee_policy",
     "reauth_required", "e2ee_social_disabled", "e2ee_account", "e2ee_not_enabled", "invalid_keyring",
-    "e2ee_not_blinded", "handoff_limit", "handoff_delivered", "precondition_required",
+    "e2ee_not_blinded", "handoff_limit", "handoff_state", "handoff_commitment_mismatch", "precondition_required",
     "transition_in_progress", "transition_id_conflict", "transition_closed", "transition_incomplete", "omitted_mismatch",
     "payload_too_large", "staging_quota", "not_found",
 )
@@ -488,16 +488,17 @@ internal data class WireCommitRequest(val omitted: Int, val omittedFields: Int)
 internal data class WireResetRequest(val confirm: String, val fromEpoch: Long)
 
 @Serializable
-internal data class WireHandoffCreateRequest(val publicKey: String)
+internal data class WireHandoffCreateRequest(val commitment: String)
 
 @Serializable
-internal data class WireHandoffCreated(val id: String, val sas: String = "", val expiresAt: JsonPrimitive? = null)
+internal data class WireHandoffCreated(val id: String, val expiresAt: JsonPrimitive? = null)
 
 @Serializable
 internal data class WireHandoffOffer(
     val id: String,
-    val publicKey: String,
+    val commitment: String,
     val deviceName: String = "",
+    val status: String = "pending",
     val createdAt: JsonPrimitive? = null,
     val expiresAt: JsonPrimitive? = null,
 )
@@ -506,10 +507,23 @@ internal data class WireHandoffOffer(
 internal data class WireHandoffList(val handoffs: List<WireHandoffOffer> = emptyList())
 
 @Serializable
-internal data class WireHandoffDeliver(val sealed: String)
+internal data class WireHandoffRespond(val publicKey: String, val nonce: String, val epoch: Long)
 
 @Serializable
-internal data class WireHandoffPoll(val status: String = "pending", val sealed: String? = null)
+internal data class WireHandoffReveal(val publicKey: String, val nonce: String)
+
+@Serializable
+internal data class WireHandoffDeliver(val sealed: String)
+
+/** `GET /me/e2ee/handoffs/{id}`; `cancelled` and `expired` carry only the status and the commitment. */
+@Serializable
+internal data class WireHandoffState(
+    val status: String,
+    val commitment: String = "",
+    val responder: WireHandoffRespond? = null,
+    val reveal: WireHandoffReveal? = null,
+    val sealed: String? = null,
+)
 
 @Serializable
 internal data class WireDisclosureRequest(val work: WireWork)
