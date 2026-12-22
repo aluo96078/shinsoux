@@ -47,6 +47,10 @@ internal data class ExtensionDownloadRecordV2(
 internal interface ExtensionDownloadQueueStoreV2 {
     public suspend fun load(): List<ExtensionDownloadRecordV2>
     public suspend fun save(records: List<ExtensionDownloadRecordV2>)
+
+    /** Whether the user paused the whole queue in an earlier run. */
+    public suspend fun loadPaused(): Boolean = false
+    public suspend fun savePaused(paused: Boolean) {}
 }
 
 /**
@@ -89,7 +93,11 @@ internal class ExtensionDownloadQueueV2(
     private var worker: Job? = null
     private var activeId: String? = null
     private var activeJob: Job? = null
-    private var paused = false
+    private val _paused = MutableStateFlow(false)
+    /** Whether the whole queue is paused (by the user, or by itself after repeated failures). */
+    public val paused: StateFlow<Boolean> = _paused.asStateFlow()
+    /** Set once the user has chosen in this run, so a late [restore] does not undo it. */
+    private var pauseChosen = false
     private var persisting = false
     private var consecutiveFailures = 0
     /** Retries per unit after the local database was briefly locked; not download failures. */
@@ -107,7 +115,9 @@ internal class ExtensionDownloadQueueV2(
     public suspend fun restore(issue: (ExtensionDownloadRecordV2) -> ExtensionUnitSelectionV2?) {
         val loaded = runCatchingCancellable { store?.load().orEmpty() }
         val records = loaded.getOrDefault(emptyList())
+        val wasPaused = runCatchingCancellable { store?.loadPaused() == true }.getOrDefault(false)
         lock.withLock {
+            if (wasPaused && !pauseChosen) _paused.value = true
             records.forEach { record ->
                 val selection = runCatchingCancellable { issue(record) }.getOrNull()
                 if (selection == null) {
@@ -292,7 +302,7 @@ internal class ExtensionDownloadQueueV2(
             }
             failureStreak.clear()
             consecutiveFailures = 0
-            paused = false
+            _paused.value = false
             _entries.update { list ->
                 list.map { if (it.state == DownloadState.PAUSED) it.copy(state = DownloadState.QUEUED) else it }
             }
@@ -306,7 +316,11 @@ internal class ExtensionDownloadQueueV2(
             pausedAfterFailures = false
             failureStreak.clear()
             consecutiveFailures = 0
-            paused = value
+            _paused.value = value
+            pauseChosen = true
+            // Saved at once: the next launch must not start what the user just stopped.
+            runCatchingCancellable { store?.savePaused(value) }
+                .onFailure { Log.warn("Plugin", it) { "Saving whether downloads are paused failed" } }
             if (value) {
                 activeJob?.cancel()
                 _entries.update { list ->
@@ -351,7 +365,7 @@ internal class ExtensionDownloadQueueV2(
     }
 
     private fun startWorkerLocked() {
-        if (paused || worker?.isActive == true) return
+        if (_paused.value || worker?.isActive == true) return
         worker = scope.launch { drain() }
     }
 
@@ -365,7 +379,7 @@ internal class ExtensionDownloadQueueV2(
             val next = lock.withLock {
                 // Retire under the lock so a concurrent enqueue/resume starts a fresh worker
                 // instead of seeing this one still active as it exits.
-                if (paused) {
+                if (_paused.value) {
                     worker = null
                     return
                 }
@@ -424,7 +438,7 @@ internal class ExtensionDownloadQueueV2(
                             } == true ->
                                 DownloadState.DOWNLOADED
                             // Paused for the whole queue, or this entry alone (a system pause).
-                            paused || _entries.value.firstOrNull { it.id == id }?.state == DownloadState.PAUSED ->
+                            _paused.value || _entries.value.firstOrNull { it.id == id }?.state == DownloadState.PAUSED ->
                                 DownloadState.PAUSED
                             else -> DownloadState.QUEUED
                         },
@@ -445,7 +459,7 @@ internal class ExtensionDownloadQueueV2(
                         // the UI and wastes the source. Stop and wait for the app to come back.
                         if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
                             pausedAfterFailures = true
-                            paused = true
+                            _paused.value = true
                             _entries.update { list ->
                                 list.map { if (it.state == DownloadState.QUEUED) it.copy(state = DownloadState.PAUSED) else it }
                             }
@@ -532,6 +546,12 @@ internal class ExtensionDownloadQueueFileStoreV2(
         }
     }
 
+    override suspend fun loadPaused(): Boolean = fileSystem.exists(PAUSED_PATH)
+
+    override suspend fun savePaused(paused: Boolean) {
+        if (paused) fileSystem.writeAtomically(PAUSED_PATH, byteArrayOf(1)) else fileSystem.delete(PAUSED_PATH)
+    }
+
     override suspend fun save(records: List<ExtensionDownloadRecordV2>) {
         fileSystem.writeAtomically(
             PATH,
@@ -542,6 +562,7 @@ internal class ExtensionDownloadQueueFileStoreV2(
 
     private companion object {
         const val PATH = "extension-v2/download-queue.json"
+        const val PAUSED_PATH = "extension-v2/download-queue.paused"
         val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
     }
 }

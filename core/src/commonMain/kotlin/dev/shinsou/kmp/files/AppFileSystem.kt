@@ -31,6 +31,12 @@ public interface AppFileSystem {
 
     public suspend fun read(relativePath: String): ByteArray?
     public suspend fun exists(relativePath: String): Boolean
+
+    /**
+     * The length of the file in bytes, or null when there is none. Production file systems answer
+     * from the file's metadata; the default reads it, for in-memory/test implementations.
+     */
+    public suspend fun size(relativePath: String): Long? = read(relativePath)?.size?.toLong()
     public suspend fun delete(relativePath: String): Boolean
     public suspend fun deleteTree(relativeDirectory: String): Boolean
     public suspend fun list(relativeDirectory: String): List<String>

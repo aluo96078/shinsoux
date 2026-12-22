@@ -38,4 +38,12 @@ class LibrarySelectionStateTest {
         selection.clearAll()
         assertEquals(LibrarySelection(categoryId = 5L), selection.state.value)
     }
+
+    @Test
+    fun aReplacementAlsoReturnsToEveryTitle() {
+        selection.selectCategory(5L)
+        selection.selectLibraryTitles(setOf(1L))
+        selection.resetForReplacement()
+        assertEquals(LibrarySelection(categoryId = ALL_LIBRARY_CATEGORY_ID), selection.state.value)
+    }
 }

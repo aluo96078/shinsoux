@@ -111,6 +111,8 @@ internal class PluginContentAcquisition(
 
     override suspend fun pauseExtensionDownloadsV2(paused: Boolean) = extensionDownloadQueueV2.setPaused(paused)
 
+    override val extensionDownloadsPausedV2: StateFlow<Boolean> get() = extensionDownloadQueueV2.paused
+
     override suspend fun materializeExtensionContentV2(
         selection: ExtensionUnitSelectionV2,
         representationId: String?,

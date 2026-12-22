@@ -2,6 +2,7 @@ package dev.shinsou.kmp.download
 
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.data.AppSnapshotJson
+import dev.shinsou.kmp.data.DownloadIdentities
 import dev.shinsou.kmp.files.AppFileSystem
 import dev.shinsou.kmp.logging.Log
 import dev.shinsou.kmp.crypto.Sha256
@@ -22,6 +23,8 @@ internal data class DownloadCompletionManifest(
     val version: Int = CURRENT_VERSION,
     val pageCount: Int,
     val pages: List<DownloadCompletionPage>,
+    /** Hash of the chapter's source and URLs; null in manifests written before it was recorded. */
+    val identity: String? = null,
 ) {
     companion object {
         const val CURRENT_VERSION: Int = 2
@@ -48,6 +51,39 @@ internal object DownloadCompletionManifests {
 
     fun directory(mangaId: Long, chapterId: Long): String = "downloads/$mangaId/$chapterId"
 
+    /** The stored form of [DownloadIdentities.of] for one chapter; null when it is not in the library. */
+    fun identity(identities: DownloadIdentities, mangaId: Long, chapterId: Long): String? =
+        identities.of(mangaId, chapterId)?.let { Sha256.hex(it.encodeToByteArray()) }
+
+    /** The decoded manifest, whether or not its files are all there. */
+    suspend fun stored(fileSystem: AppFileSystem, mangaId: Long, chapterId: Long): DownloadCompletionManifest? {
+        val bytes = fileSystem.read(manifestPath(mangaId, chapterId))
+            ?.takeIf { it.isNotEmpty() && it.size <= MAX_MANIFEST_BYTES }
+            ?: return null
+        // A manifest that does not decode counts as "not complete": the chapter is checked or fetched again.
+        return runCatchingCancellable {
+            AppSnapshotJson.format.decodeFromString<DownloadCompletionManifest>(bytes.decodeToString())
+        }.getOrNull()
+    }
+
+    /** Records [identity] in an existing manifest. */
+    suspend fun stamp(
+        fileSystem: AppFileSystem,
+        mangaId: Long,
+        chapterId: Long,
+        manifest: DownloadCompletionManifest,
+        identity: String,
+    ) {
+        fileSystem.writeAtomically(
+            manifestPath(mangaId, chapterId),
+            AppSnapshotJson.format.encodeToString(manifest.copy(identity = identity)).encodeToByteArray(),
+        )
+    }
+
+    /** Whether [manifest] may stand for chapter [identity]; one without identity only if the queue vouches for it. */
+    private fun belongsTo(manifest: DownloadCompletionManifest, identity: String, trustUnstamped: Boolean): Boolean =
+        manifest.identity?.let { it == identity } ?: trustUnstamped
+
     private fun manifestPath(mangaId: Long, chapterId: Long): String =
         "${directory(mangaId, chapterId)}/$FILE_NAME"
 
@@ -56,8 +92,13 @@ internal object DownloadCompletionManifests {
         mangaId: Long,
         chapterId: Long,
         pages: List<DownloadCompletionPage>,
+        identity: String,
     ): DownloadCompletionManifest {
-        val manifest = DownloadCompletionManifest(pageCount = pages.size, pages = pages.sortedBy { it.index })
+        val manifest = DownloadCompletionManifest(
+            pageCount = pages.size,
+            pages = pages.sortedBy { it.index },
+            identity = identity,
+        )
         require(isStructurallyValid(manifest)) { "Invalid completed-download manifest" }
         require(filesMatchManifest(fileSystem, mangaId, chapterId, manifest)) {
             "Downloaded page files do not match the completion manifest"
@@ -68,21 +109,25 @@ internal object DownloadCompletionManifests {
         return manifest
     }
 
+    /**
+     * The verified manifest of chapter [identity], or null. [trustUnstamped] (the queue has this
+     * chapter as downloaded) accepts a manifest without identity, and records it.
+     */
     suspend fun readValid(
         fileSystem: AppFileSystem,
         mangaId: Long,
         chapterId: Long,
+        identity: String,
+        trustUnstamped: Boolean,
     ): DownloadCompletionManifest? {
-        val bytes = fileSystem.read(manifestPath(mangaId, chapterId))
-            ?.takeIf { it.isNotEmpty() && it.size <= MAX_MANIFEST_BYTES }
-            ?: return null
-        // A manifest that does not decode counts as "not complete": the chapter is checked or fetched again.
-        val decoded = runCatchingCancellable {
-            AppSnapshotJson.format.decodeFromString<DownloadCompletionManifest>(bytes.decodeToString())
-        }.getOrNull() ?: return null
+        val decoded = stored(fileSystem, mangaId, chapterId) ?: return null
+        if (!belongsTo(decoded, identity, trustUnstamped)) return null
         if (!isStructurallyValid(decoded)) return null
         if (!filesMatchManifest(fileSystem, mangaId, chapterId, decoded)) return null
-        if (decoded.version == DownloadCompletionManifest.CURRENT_VERSION) return decoded
+        if (decoded.version == DownloadCompletionManifest.CURRENT_VERSION) {
+            if (decoded.identity == null) stampQuietly(fileSystem, mangaId, chapterId, decoded, identity)
+            return decoded
+        }
 
         // V1 recorded only names. Verify its exact file set first, then atomically replace it with
         // a digest-bearing v2 marker so every subsequent reopen detects truncation/corruption.
@@ -97,7 +142,7 @@ internal object DownloadCompletionManifests {
             )
         }
         return runCatchingCancellable {
-            publish(fileSystem, mangaId, chapterId, upgradedPages)
+            publish(fileSystem, mangaId, chapterId, upgradedPages, identity)
         }.onFailure { Log.warn("Download", it) { "Writing an upgraded download manifest failed" } }.getOrNull()
     }
 
@@ -111,16 +156,26 @@ internal object DownloadCompletionManifests {
         fileSystem: AppFileSystem,
         mangaId: Long,
         chapterId: Long,
+        identity: String,
+        trustUnstamped: Boolean,
     ): DownloadCompletionManifest? {
-        val bytes = fileSystem.read(manifestPath(mangaId, chapterId))
-            ?.takeIf { it.isNotEmpty() && it.size <= MAX_MANIFEST_BYTES }
-            ?: return null
-        // A manifest that does not decode counts as "not complete": the chapter is checked or fetched again.
-        val decoded = runCatchingCancellable {
-            AppSnapshotJson.format.decodeFromString<DownloadCompletionManifest>(bytes.decodeToString())
-        }.getOrNull() ?: return null
+        val decoded = stored(fileSystem, mangaId, chapterId) ?: return null
         if (decoded.version != DownloadCompletionManifest.CURRENT_VERSION || !isStructurallyValid(decoded)) return null
-        return decoded.takeIf { fileSetMatchesManifest(fileSystem, mangaId, chapterId, it) }
+        if (!belongsTo(decoded, identity, trustUnstamped)) return null
+        if (!fileSetMatchesManifest(fileSystem, mangaId, chapterId, decoded)) return null
+        if (decoded.identity == null) stampQuietly(fileSystem, mangaId, chapterId, decoded, identity)
+        return decoded
+    }
+
+    private suspend fun stampQuietly(
+        fileSystem: AppFileSystem,
+        mangaId: Long,
+        chapterId: Long,
+        manifest: DownloadCompletionManifest,
+        identity: String,
+    ) {
+        runCatchingCancellable { stamp(fileSystem, mangaId, chapterId, manifest, identity) }
+            .onFailure { Log.warn("Download", it) { "Recording a download's identity failed" } }
     }
 
     /** One-time upgrade for queues completed by builds that predate the atomic manifest. */
@@ -129,8 +184,9 @@ internal object DownloadCompletionManifests {
         mangaId: Long,
         chapterId: Long,
         expectedPageCount: Int,
+        identity: String,
     ): DownloadCompletionManifest? {
-        readValid(fileSystem, mangaId, chapterId)?.let { return it }
+        readValid(fileSystem, mangaId, chapterId, identity, trustUnstamped = true)?.let { return it }
         if (expectedPageCount !in 1..MAX_PAGES || fileSystem.exists(manifestPath(mangaId, chapterId))) {
             return null
         }
@@ -157,7 +213,7 @@ internal object DownloadCompletionManifests {
         if (pages.size != expectedPageCount || transforms.size != pages.count { it.transformFileName != null }) {
             return null
         }
-        return runCatchingCancellable { publish(fileSystem, mangaId, chapterId, pages) }
+        return runCatchingCancellable { publish(fileSystem, mangaId, chapterId, pages, identity) }
             .onFailure { Log.warn("Download", it) { "Writing a download manifest failed" } }
             .getOrNull()
     }

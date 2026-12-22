@@ -104,10 +104,10 @@ class AutoBackupServiceTest {
         val damagedName = "auto-99999-r1.$AUTO_BACKUP_EXTENSION"
         files.write("$AUTO_BACKUP_DIRECTORY/$damagedName", "not-json".encodeToByteArray())
 
-        val damaged = service.listBackups().single()
-        assertFalse(damaged.recoverable)
-        assertNotNull(damaged.errorMessage)
-        assertFailsWith<AutoBackupException> { service.restore(damagedName) }
+        // Listing does not open the file; choosing it verifies it and says what is wrong.
+        assertEquals(damagedName, service.listBackups().single().fileName)
+        val refused = assertFailsWith<AutoBackupException> { service.restore(damagedName) }
+        assertTrue("damaged" in refused.message.orEmpty())
         assertEquals(BackupStatus.FAILED, repository.currentSnapshot.backupState.status)
         assertTrue(service.delete(damagedName))
 
@@ -117,6 +117,28 @@ class AutoBackupServiceTest {
         assertTrue(failed.message.contains("atomic", ignoreCase = true))
         assertEquals(BackupStatus.FAILED, repository.currentSnapshot.backupState.status)
         assertTrue(service.listBackups().isEmpty())
+    }
+
+    @Test
+    fun listingAndPruningNeverReadBackupContents() = runTest {
+        val files = BackupMemoryFileSystem()
+        val repository = ShinsouRepository()
+        repository.setBackupState(BackupState(retainedBackupCount = 2))
+        var currentTime = 1_000L
+        val service = AutoBackupService(repository, files, now = { currentTime })
+        files.write("$AUTO_BACKUP_DIRECTORY/notes.txt", byteArrayOf(1))
+        files.write("$AUTO_BACKUP_DIRECTORY/auto-1-r1.$AUTO_BACKUP_EXTENSION", ByteArray(0))
+        repeat(3) { service.createNow(); currentTime++ }
+        files.reads = 0
+
+        val listed = service.listBackups()
+        service.enforceRetention()
+
+        assertEquals(0, files.reads)
+        assertEquals(listOf(1_002L, 1_001L), listed.map { it.createdAt })
+        assertTrue(listed.all { it.sizeBytes > 0 && it.recoverable })
+        // A file that is not a backup by name is never pruned.
+        assertTrue(files.exists("$AUTO_BACKUP_DIRECTORY/notes.txt"))
     }
 
     @Test
@@ -182,7 +204,14 @@ private class BackupMemoryFileSystem : AppFileSystem {
         write(relativePath, bytes)
     }
 
-    override suspend fun read(relativePath: String): ByteArray? = files[relativePath]?.copyOf()
+    var reads = 0
+
+    override suspend fun read(relativePath: String): ByteArray? {
+        reads++
+        return files[relativePath]?.copyOf()
+    }
+
+    override suspend fun size(relativePath: String): Long? = files[relativePath]?.size?.toLong()
 
     override suspend fun exists(relativePath: String): Boolean = relativePath in files
 

@@ -1,5 +1,8 @@
 package dev.shinsou.kmp.files
 
+import platform.Foundation.longLongValue
+import platform.Foundation.NSNumber
+import platform.Foundation.NSFileSize
 import kotlinx.cinterop.BetaInteropApi
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
@@ -74,6 +77,11 @@ public class IosAppFileSystem constructor(private val root: String) : AppFileSys
 
     override suspend fun read(relativePath: String): ByteArray? = withContext(Dispatchers.Default) {
         NSData.dataWithContentsOfFile(path(relativePath))?.toByteArray()
+    }
+
+    override suspend fun size(relativePath: String): Long? = withContext(Dispatchers.Default) {
+        val attributes = manager.attributesOfItemAtPath(path(relativePath), error = null)
+        if (attributes?.get(NSFileType) != NSFileTypeRegular) null else (attributes?.get(NSFileSize) as? NSNumber)?.longLongValue
     }
 
     override suspend fun exists(relativePath: String): Boolean = withContext(Dispatchers.Default) {

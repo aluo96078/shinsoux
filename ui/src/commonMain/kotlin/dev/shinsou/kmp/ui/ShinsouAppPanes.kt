@@ -1,8 +1,14 @@
 package dev.shinsou.kmp.ui
 
+import androidx.compose.runtime.key
+import dev.shinsou.kmp.data.rowsStillShowing
+import dev.shinsou.kmp.data.ShownChapter
+import dev.shinsou.kmp.data.chaptersOfShownTitles
+import dev.shinsou.kmp.backup.withBackupStatus
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.testTag
 import dev.shinsou.kmp.contract.LocalBatchImportLog
 import dev.shinsou.kmp.contract.LocalImportResult
@@ -81,7 +87,6 @@ import dev.shinsou.kmp.domain.model.ChapterPatch
 import dev.shinsou.kmp.domain.model.MainSection
 import dev.shinsou.kmp.domain.model.Manga
 import dev.shinsou.kmp.domain.model.MangaPatch
-import dev.shinsou.kmp.download.downloadIdsToRemoveAfterMarkedRead
 import dev.shinsou.kmp.domain.model.shouldAskForCategoriesOnFavorite
 import dev.shinsou.kmp.local.LOCAL_CONTENT_EXTENSIONS
 import dev.shinsou.kmp.local.LOCAL_IMPORTED_DOCUMENT_LIMITS
@@ -119,6 +124,7 @@ import dev.shinsou.kmp.ui.library.MangaDetailScreen
 import dev.shinsou.kmp.ui.settings.MoreDestination
 import dev.shinsou.kmp.ui.settings.SyncScreen
 import dev.shinsou.kmp.ui.settings.syncSummary
+import dev.shinsou.kmp.ui.settings.LocalLibraryReplacement
 import dev.shinsou.kmp.ui.settings.MoreScreen
 import dev.shinsou.kmp.ui.settings.SettingsScreen
 import dev.shinsou.kmp.ui.settings.ShuYueMigrationScreen
@@ -262,13 +268,16 @@ internal fun SectionPane(
                         .filter { it.sourceKey == null }
                         .associate { it.id to it.contentType }
                 }
-                // Their download counts: a download finishing or going leaves the shell's snapshot
-                // as it was (DownloadQueueObservation).
-                val downloadedItems = rememberDownloadQueueValue(repository, ::downloadedItemIds)
-                val libraryItems = remember(snapshot.revision, downloadedItems) {
-                    repository.libraryItems().let { items ->
-                        if (snapshot.settings.library.downloadOnly) items.filter { it.downloadCount > 0 } else items
-                    }
+                // Follows the repository, not the shell's snapshot: a download finishing or going
+                // leaves the latter as it was (DownloadQueueObservation).
+                val allLibraryItems = rememberLibraryItems(repository, workDispatcher)
+                if (allLibraryItems == null) {
+                    LibraryItemsPending()
+                    return@AnimatedContent
+                }
+                val downloadOnly = snapshot.settings.library.downloadOnly
+                val libraryItems = remember(allLibraryItems, downloadOnly) {
+                    if (downloadOnly) allLibraryItems.filter { it.downloadCount > 0 } else allLibraryItems
                 }
                 // The title read last on any device, where its reading goes on.
                 val continueReading = rememberLibraryContinueReading(
@@ -280,160 +289,109 @@ internal fun SectionPane(
                     workDispatcher = workDispatcher,
                 )
                 val continueScope = rememberCoroutineScope()
+                // The rows acted on are the ones shown here: an id alone may name another title by
+                // the time the action runs.
+                val shownTitles: (Set<Long>) -> List<Manga> = { ids ->
+                    allLibraryItems.filter { it.id in ids }.map { it.libraryManga.manga }
+                }
+                val stillShown: (Long) -> Boolean = { id ->
+                    repository.currentSnapshot.rowsStillShowing(shownTitles(setOf(id))).isNotEmpty()
+                }
+                // Dialogs opened over the list go with a restore, reset or import.
+                val replacement by repository.wholeReplacementRevision.collectAsState()
                 val strings = LocalShinsouStrings.current
                 val typedPublicationKinds = rememberTypedPublicationKinds(snapshot, appServices.contentFeatures, workDispatcher)
                 val legacyExtensionBindings = typedBindings
                 val waitingSources = appServices.sync?.state?.collectAsState()?.value?.missingSources.orEmpty()
-                LibraryScreen(
-                    items = libraryItems,
-                    contentTypes = remember(
-                        snapshot.revision,
-                        libraryItems,
-                        extensionSourceTypes,
-                        legacySourceTypes,
-                        typedPublicationKinds,
-                        legacyExtensionBindings,
-                    ) {
-                        libraryItems.associate { item ->
-                            item.id to libraryContentType(
-                                manga = item.libraryManga.manga,
-                                extensionSourceTypes = extensionSourceTypes,
-                                legacySourceTypes = legacySourceTypes,
-                                legacyExtensionBinding = legacyExtensionBindings::get,
-                                typedPublicationKinds = typedPublicationKinds::get,
-                            )
-                        }
-                    },
-                    categories = snapshot.categories.sortedBy { it.sort },
-                    settings = snapshot.settings.library,
-                    selectedCategoryId = selectedCategoryId,
-                    selectedMangaIds = selectedLibraryIds,
-                    compactChrome = compactChrome,
-                    onCategorySelected = onCategorySelected,
-                    onCreateCategory = { name ->
-                        actions.committed { repository.createCategory(name) }
-                    },
-                    onRenameCategory = { category, name ->
-                        actions.committed { repository.renameCategory(category.id, name) }
-                    },
-                    onDeleteCategory = { categoryId -> actions.inStores { repository.deleteCategory(categoryId) } },
-                    onReorderCategories = { ids ->
-                        actions.inStores { repository.reorderCategories(listOf(Category.Default.id) + ids) }
-                    },
-                    onSelectionChange = onLibrarySelectionChange,
-                    onSettingsChange = { edit ->
-                        actions.editSettings(repository) { it.copy(library = edit(it.library)) }
-                    },
-                    waitingSources = waitingSources,
-                    onOpenWaitingSources = { onOpenMore(MoreDestination.Sync) },
-                    onOpenManga = onOpenManga,
-                    onContinueReading = { mangaId ->
-                        val item = libraryItems.firstOrNull { it.id == mangaId }
-                        if (item == null || extensionBindingOf(item.libraryManga.manga, typedBindings) == null) {
-                            continueChapter(snapshot, mangaId)?.let { onReadChapter(mangaId, it.id) }
-                        } else {
-                            // An extension title continues through its page, as its own button
-                            // does: the chapter may be one only another device has read.
-                            continueScope.launch {
-                                val unitId = continueReading?.takeIf { it.item.id == mangaId }?.extensionUnitId
-                                    ?: runCatchingCancellable {
-                                        withContext(workDispatcher) {
-                                            continueReadingOf(item, snapshot, typedBindings, appServices.browse, strings)
-                                        }
-                                    }.onFailure { Log.warn("Library", it) { "Reading the chapter to continue failed" } }
-                                        .getOrNull()?.extensionUnitId
-                                if (unitId != null) onContinueExtensionUnit(mangaId, unitId) else onOpenManga(mangaId)
+                key(replacement) {
+                    LibraryScreen(
+                        items = libraryItems,
+                        contentTypes = remember(
+                            snapshot.revision,
+                            libraryItems,
+                            extensionSourceTypes,
+                            legacySourceTypes,
+                            typedPublicationKinds,
+                            legacyExtensionBindings,
+                        ) {
+                            libraryItems.associate { item ->
+                                item.id to libraryContentType(
+                                    manga = item.libraryManga.manga,
+                                    extensionSourceTypes = extensionSourceTypes,
+                                    legacySourceTypes = legacySourceTypes,
+                                    legacyExtensionBinding = legacyExtensionBindings::get,
+                                    typedPublicationKinds = typedPublicationKinds::get,
+                                )
                             }
-                        }
-                    },
-                    continueReading = continueReading,
-                    onRefresh = {
-                        val ids = snapshot.mangas.filter { it.favorite }.mapTo(linkedSetOf()) { it.id }
-                        actions.inStores { appServices.content.refreshLibrary(ids) }
-                    },
-                    onMarkSelectedRead = { ids ->
-                        actions.inStores {
-                            markChaptersRead(
-                                repository = repository,
-                                content = appServices.content,
-                                snapshot = snapshot,
-                                chapterIds = snapshot.chapters
-                                    .filterTo(linkedSetOf()) { it.mangaId in ids }
-                                    .mapTo(linkedSetOf()) { it.id },
-                                read = true,
-                            )
-                        }
-                    },
-                    onMoveSelected = { ids, categoryIds ->
-                        actions.inStores { ids.forEach { repository.setMangaCategories(it, categoryIds) } }
-                    },
-                    onDeleteSelected = { ids ->
-                        onLibraryTitlesRemoved(ids)
-                        actions.inStores {
-                            removeDownloadsForMangas(
-                                content = appServices.content,
-                                queue = repository.currentSnapshot.downloadQueue,
-                                mangaIds = ids,
-                            )
-                            withContext(workDispatcher) {
-                                forgetExtensionTitles(appServices.browse, appServices.browse, appServices.browse, snapshot.mangas.filter { it.id in ids })
+                        },
+                        categories = snapshot.categories.sortedBy { it.sort },
+                        settings = snapshot.settings.library,
+                        selectedCategoryId = selectedCategoryId,
+                        selectedMangaIds = selectedLibraryIds,
+                        compactChrome = compactChrome,
+                        onCategorySelected = onCategorySelected,
+                        onCreateCategory = { name ->
+                            actions.committed { repository.createCategory(name) }
+                        },
+                        onRenameCategory = { category, name ->
+                            actions.committed { repository.renameCategory(category.id, name) }
+                        },
+                        onDeleteCategory = { categoryId -> actions.inStores { repository.deleteCategory(categoryId) } },
+                        onReorderCategories = { ids ->
+                            actions.inStores { repository.reorderCategories(listOf(Category.Default.id) + ids) }
+                        },
+                        onSelectionChange = onLibrarySelectionChange,
+                        onSettingsChange = { edit ->
+                            actions.editSettings(repository) { it.copy(library = edit(it.library)) }
+                        },
+                        waitingSources = waitingSources,
+                        onOpenWaitingSources = { onOpenMore(MoreDestination.Sync) },
+                        onOpenManga = { mangaId -> if (stillShown(mangaId)) onOpenManga(mangaId) },
+                        onContinueReading = { mangaId ->
+                            if (!stillShown(mangaId)) return@LibraryScreen
+                            val item = libraryItems.firstOrNull { it.id == mangaId }
+                            if (item == null || extensionBindingOf(item.libraryManga.manga, typedBindings) == null) {
+                                continueChapter(snapshot, mangaId)?.let { onReadChapter(mangaId, it.id) }
+                            } else {
+                                // An extension title continues through its page, as its own button
+                                // does: the chapter may be one only another device has read.
+                                continueScope.launch {
+                                    val unitId = continueReading?.takeIf { it.item.id == mangaId }?.extensionUnitId
+                                        ?: runCatchingCancellable {
+                                            withContext(workDispatcher) {
+                                                continueReadingOf(item, snapshot, typedBindings, appServices.browse, strings)
+                                            }
+                                        }.onFailure { Log.warn("Library", it) { "Reading the chapter to continue failed" } }
+                                            .getOrNull()?.extensionUnitId
+                                    if (!stillShown(mangaId)) return@launch
+                                    if (unitId != null) onContinueExtensionUnit(mangaId, unitId) else onOpenManga(mangaId)
+                                }
                             }
-                            ids.forEach { repository.patchManga(it, MangaPatch(favorite = false)) }
-                        }
-                    },
-                    loadCoverBytes = loadCover,
-                )
+                        },
+                        continueReading = continueReading,
+                        onRefresh = {
+                            val ids = snapshot.mangas.filter { it.favorite }.mapTo(linkedSetOf()) { it.id }
+                            actions.inStores { appServices.content.refreshLibrary(ids) }
+                        },
+                        onMarkSelectedRead = { ids ->
+                            val titles = shownTitles(ids)
+                            actions.inStores { markShownTitlesRead(repository, snapshot.settings.downloads, titles) }
+                        },
+                        onMoveSelected = { ids, categoryIds ->
+                            val titles = shownTitles(ids)
+                            actions.inStores { repository.setCategoriesOfShownTitles(titles, categoryIds) }
+                        },
+                        onDeleteSelected = { ids ->
+                            val titles = shownTitles(ids)
+                            onLibraryTitlesRemoved(repository.currentSnapshot.rowsStillShowing(titles).mapTo(linkedSetOf()) { it.id })
+                            actions.inStores { removeTitles(repository, appServices, titles, workDispatcher) }
+                        },
+                        loadCoverBytes = loadCover,
+                    )
+                }
             }
-            MainSection.UPDATES -> UpdatesScreen(
-                updates = remember(snapshot.revision) { repository.recentUpdates() },
-                allManga = snapshot.mangas,
-                allChapters = snapshot.chapters,
-                onRefresh = {
-                    actions.inStores {
-                        appServices.content.refreshLibrary(snapshot.mangas.filter { it.favorite }.mapTo(linkedSetOf()) { it.id })
-                    }
-                },
-                onOpenManga = onOpenManga,
-                onReadChapter = onReadChapter,
-                onDownloadChapter = { mangaId, chapterId ->
-                    actions.inStores { appServices.content.enqueueDownload(mangaId, chapterId) }
-                },
-                onMarkChaptersRead = { chapterIds, read ->
-                    actions.inStores {
-                        markChaptersRead(repository, appServices.content, snapshot, chapterIds, read)
-                    }
-                },
-                onDownloadChapters = { chapterIds ->
-                    actions.inStores {
-                        snapshot.chapters.filter { it.id in chapterIds }.forEach { chapter ->
-                            appServices.content.enqueueDownload(chapter.mangaId, chapter.id)
-                        }
-                    }
-                },
-                onDeleteChapterDownloads = { chapterIds ->
-                    actions.inStores {
-                        repository.currentSnapshot.downloadQueue.filter { it.chapterId in chapterIds }.forEach { item ->
-                            appServices.content.removeDownload(item.id)
-                        }
-                    }
-                },
-                onToggleChapterBookmarks = { chapterIds ->
-                    actions.inStores {
-                        snapshot.chapters.filter { it.id in chapterIds }.forEach { chapter ->
-                            repository.patchChapter(chapter.id, ChapterPatch(bookmark = !chapter.bookmark))
-                        }
-                    }
-                },
-                loadCoverBytes = loadCover,
-            )
-            MainSection.HISTORY -> HistoryScreen(
-                history = remember(snapshot.revision) { repository.history() },
-                onOpenManga = onOpenManga,
-                onResumeChapter = onReadChapter,
-                onDeleteChapterHistory = { chapterId -> actions.inStores { repository.deleteHistory(chapterId) } },
-                onClearHistory = { actions.inStores { repository.clearHistory() } },
-                loadCoverBytes = loadCover,
-            )
+            MainSection.UPDATES -> UpdatesPane(snapshot, repository, appServices, actions, onOpenManga, onReadChapter, loadCover)
+            MainSection.HISTORY -> HistoryPane(snapshot, repository, actions, onOpenManga, onReadChapter, loadCover)
             MainSection.BROWSE -> BrowseScreen(
                 callbacks = appServices.browse,
                 sync = appServices.sync,
@@ -546,6 +504,94 @@ internal fun SectionPane(
             }
         }
     }
+}
+
+/** The Updates page; every action is for the rows it shows ([ShownChapter]). */
+@Composable
+private fun UpdatesPane(
+    snapshot: AppSnapshot,
+    repository: ShinsouRepository,
+    appServices: ShinsouAppServices,
+    actions: UserActions,
+    onOpenManga: (Long) -> Unit,
+    onReadChapter: (Long, Long) -> Unit,
+    loadCover: (Manga) -> (suspend () -> ByteArray?)?,
+) {
+    val updates = remember(snapshot.revision) { repository.recentUpdates() }
+    val replacement by repository.wholeReplacementRevision.collectAsState()
+    val shown: (Set<Long>) -> List<ShownChapter> = { ids ->
+        updates.filter { it.chapter.id in ids }.map { ShownChapter(it.manga, it.chapter) }
+    }
+    UpdatesScreen(
+        updates = updates,
+        allManga = snapshot.mangas,
+        allChapters = snapshot.chapters,
+        replacement = replacement,
+        onRefresh = {
+            actions.inStores {
+                appServices.content.refreshLibrary(snapshot.mangas.filter { it.favorite }.mapTo(linkedSetOf()) { it.id })
+            }
+        },
+        onOpenManga = { mangaId ->
+            if (snapshot.mangas.any { it.id == mangaId && repository.stillShows(it) }) onOpenManga(mangaId)
+        },
+        onReadChapter = { mangaId, chapterId ->
+            if (shown(setOf(chapterId)).any(repository::stillShows)) onReadChapter(mangaId, chapterId)
+        },
+        onDownloadChapter = { _, chapterId ->
+            val rows = shown(setOf(chapterId))
+            actions.inStores { downloadShownChapters(repository, appServices.content, rows) }
+        },
+        onMarkChaptersRead = { chapterIds, read ->
+            val rows = shown(chapterIds)
+            actions.inStores { markShownChaptersRead(repository, snapshot.settings.downloads, rows, read) }
+        },
+        onDownloadChapters = { chapterIds ->
+            val rows = shown(chapterIds)
+            actions.inStores { downloadShownChapters(repository, appServices.content, rows) }
+        },
+        onDeleteChapterDownloads = { chapterIds ->
+            val rows = shown(chapterIds)
+            actions.inStores { removeShownChapterDownloads(repository, rows) }
+        },
+        onToggleChapterBookmarks = { chapterIds ->
+            val rows = shown(chapterIds)
+            actions.inStores { toggleShownBookmarks(repository, rows) }
+        },
+        loadCoverBytes = loadCover,
+    )
+}
+
+/** The History page; every action is for the rows it shows. */
+@Composable
+private fun HistoryPane(
+    snapshot: AppSnapshot,
+    repository: ShinsouRepository,
+    actions: UserActions,
+    onOpenManga: (Long) -> Unit,
+    onReadChapter: (Long, Long) -> Unit,
+    loadCover: (Manga) -> (suspend () -> ByteArray?)?,
+) {
+    val history = remember(snapshot.revision) { repository.history() }
+    val replacement by repository.wholeReplacementRevision.collectAsState()
+    val shown: (Long) -> ShownChapter? = { chapterId ->
+        history.firstOrNull { it.chapter.id == chapterId }?.let { ShownChapter(it.manga, it.chapter) }
+    }
+    HistoryScreen(
+        history = history,
+        replacement = replacement,
+        onOpenManga = { mangaId ->
+            if (history.any { it.manga.id == mangaId && repository.stillShows(it.manga) }) onOpenManga(mangaId)
+        },
+        onResumeChapter = { mangaId, chapterId ->
+            if (shown(chapterId)?.let(repository::stillShows) == true) onReadChapter(mangaId, chapterId)
+        },
+        onDeleteChapterHistory = { chapterId ->
+            shown(chapterId)?.let { row -> actions.inStores { repository.deleteShownHistory(row) } }
+        },
+        onClearHistory = { actions.inStores { repository.clearHistory() } },
+        loadCoverBytes = loadCover,
+    )
 }
 
 @Composable
@@ -865,18 +911,16 @@ internal fun DetailPane(
         onBack = onBack,
         onToggleFavorite = {
             actions.onUi {
-                val updated = actions.stores { repository.toggleMangaFavorite(manga.id) }
-                if (!updated.favorite) {
-                    categoryPickerVisible = false
-                    onUnfavorited()
-                    actions.stores {
-                        removeDownloadsForMangas(
-                            content = appServices.content,
-                            queue = repository.currentSnapshot.downloadQueue,
-                            mangaIds = setOf(manga.id),
-                        )
+                if (repository.currentSnapshot.mangas.any { it.id == manga.id && it.favorite }) {
+                    // Downloads first: a title whose downloads stay is still in the library, to try again.
+                    val removal = actions.stores { removeFromLibraryWithDownloads(repository, listOf(manga)) }
+                    removal.failure?.let { throw it }
+                    if (removal.removed.isNotEmpty()) {
+                        categoryPickerVisible = false
+                        onUnfavorited()
                     }
                 } else {
+                    actions.stores { repository.toggleMangaFavorite(manga.id) }
                     val current = repository.currentSnapshot
                     if (shouldAskForCategoriesOnFavorite(
                             configuredCategoryId = current.settings.library.defaultCategoryId,
@@ -913,7 +957,8 @@ internal fun DetailPane(
         },
         onReadChapter = { onRead(manga.id, it) },
         onMarkChaptersRead = { ids, read ->
-            actions.inStores { markChaptersRead(repository, appServices.content, snapshot, ids, read) }
+            val shown = snapshot.chaptersOfShownTitles(listOf(manga)).filter { it.chapter.id in ids }
+            actions.inStores { markShownChaptersRead(repository, snapshot.settings.downloads, shown, read) }
         },
         onBookmarkChapters = { ids, bookmark ->
             actions.inStores { ids.forEach { repository.patchChapter(it, ChapterPatch(bookmark = bookmark)) } }
@@ -1067,20 +1112,18 @@ internal fun DetailPane(
     }
 }
 
-private suspend fun markChaptersRead(
+/** Takes [titles] out of the library with their downloads ([removeFromLibraryWithDownloads]). */
+private suspend fun removeTitles(
     repository: ShinsouRepository,
-    content: ContentCallbacks,
-    snapshot: AppSnapshot,
-    chapterIds: Set<Long>,
-    read: Boolean,
+    appServices: ShinsouAppServices,
+    titles: List<Manga>,
+    workDispatcher: CoroutineDispatcher,
 ) {
-    chapterIds.forEach { chapterId -> repository.patchChapter(chapterId, ChapterPatch(read = read)) }
-    downloadIdsToRemoveAfterMarkedRead(
-        settings = snapshot.settings.downloads,
-        queue = repository.currentSnapshot.downloadQueue,
-        chapterIds = chapterIds,
-        markedRead = read,
-    ).forEach { downloadId -> content.removeDownload(downloadId) }
+    val removal = removeFromLibraryWithDownloads(repository, titles)
+    withContext(workDispatcher) {
+        forgetExtensionTitles(appServices.browse, appServices.browse, appServices.browse, removal.removed)
+    }
+    removal.failure?.let { throw it }
 }
 
 /** Novel titles leaving the library also leave the download queue and the offline copy. */
@@ -1179,6 +1222,7 @@ internal fun MoreDestinationPane(
     }
     when (destination) {
         MoreDestination.Downloads -> DownloadsScreen(
+            replacement = repository.wholeReplacementRevision.collectAsState().value,
             queue = downloadQueue.value.filter { it.visibleInQueue },
             extensionQueue = extensionDownloads,
             openedWorkKey = openedDownloadWork,
@@ -1226,15 +1270,16 @@ internal fun MoreDestinationPane(
                 }
             },
         )
-        MoreDestination.Statistics -> StatisticsScreen(
-            library = rememberDownloadQueueValue(repository, ::downloadedItemIds).let { downloadedItems ->
-                remember(snapshot.revision, downloadedItems) { repository.libraryItems() }
-            },
-            chapters = snapshot.chapters,
-            tracks = snapshot.tracks,
-            categories = snapshot.categories,
-            onBack = onBack,
-        )
+        MoreDestination.Statistics -> when (val library = rememberLibraryItems(repository, workDispatcher)) {
+            null -> LibraryItemsPending()
+            else -> StatisticsScreen(
+                library = library,
+                chapters = snapshot.chapters,
+                tracks = snapshot.tracks,
+                categories = snapshot.categories,
+                onBack = onBack,
+            )
+        }
         MoreDestination.Translation -> TranslationScreen(
             translation = appServices.contentFeatures?.translation,
             wideLayout = wideLayout,
@@ -1243,39 +1288,45 @@ internal fun MoreDestinationPane(
             onBackAvailabilityChanged = { settingsNestedBackAvailable = it },
             onBack = onBack,
         )
-        MoreDestination.Settings -> SettingsScreen(
-            settings = snapshot.settings,
-            categories = snapshot.categories.sortedBy { it.sort },
-            securityCapabilities = securityCapabilities,
-            wideLayout = wideLayout,
-            systemBackRequest = systemBackRequest,
-            backGestureProgress = if (settingsNestedBackAvailable) backGestureProgress else 0f,
-            onBackAvailabilityChanged = { settingsNestedBackAvailable = it },
-            onBack = onBack,
-            onChange = { edit -> actions.editSettings(repository, edit) },
-            onCreateCategory = { name ->
-                actions.committed { repository.createCategory(name) }
-            },
-            onRenameCategory = { category, name ->
-                actions.committed { repository.renameCategory(category.id, name) }
-            },
-            onDeleteCategory = { categoryId -> actions.inStores { repository.deleteCategory(categoryId) } },
-            onReorderCategories = { ids ->
-                actions.inStores { repository.reorderCategories(listOf(Category.Default.id) + ids) }
-            },
-            authenticate = appServices::authenticate,
-            pluginDeveloper = rememberPluginDeveloperControls(
-                trust = appServices.browse,
-                active = destination == MoreDestination.Settings,
-                workDispatcher = workDispatcher,
-                actions = actions,
-            ),
-        )
+        MoreDestination.Settings -> CompositionLocalProvider(
+            LocalLibraryReplacement provides repository.wholeReplacementRevision.collectAsState().value,
+        ) {
+            SettingsScreen(
+                settings = snapshot.settings,
+                proxyReviewRequired = snapshot.backupState.proxyReviewRequired,
+                categories = snapshot.categories.sortedBy { it.sort },
+                securityCapabilities = securityCapabilities,
+                wideLayout = wideLayout,
+                systemBackRequest = systemBackRequest,
+                backGestureProgress = if (settingsNestedBackAvailable) backGestureProgress else 0f,
+                onBackAvailabilityChanged = { settingsNestedBackAvailable = it },
+                onBack = onBack,
+                onChange = { edit -> actions.editSettings(repository, edit) },
+                onCreateCategory = { name ->
+                    actions.committed { repository.createCategory(name) }
+                },
+                onRenameCategory = { category, name ->
+                    actions.committed { repository.renameCategory(category.id, name) }
+                },
+                onDeleteCategory = { categoryId -> actions.inStores { repository.deleteCategory(categoryId) } },
+                onReorderCategories = { ids ->
+                    actions.inStores { repository.reorderCategories(listOf(Category.Default.id) + ids) }
+                },
+                authenticate = appServices::authenticate,
+                pluginDeveloper = rememberPluginDeveloperControls(
+                    trust = appServices.browse,
+                    active = destination == MoreDestination.Settings,
+                    workDispatcher = workDispatcher,
+                    actions = actions,
+                ),
+            )
+        }
         MoreDestination.Backup -> {
             val backupTranslations = remember(appServices) {
                 appServices.contentFeatures?.translation?.let { dev.shinsou.kmp.translation.ReaderTranslationBackups(it) }
             }
             BackupScreen(
+                replacement = repository.wholeReplacementRevision.collectAsState().value,
             state = snapshot.backupState,
             automaticBackups = automaticBackups,
             onBack = onBack,
@@ -1285,23 +1336,24 @@ internal fun MoreDestinationPane(
                     val name = "shinsou_$createdAt.shinsoubackup"
                     // Only the status fields are written, to the state current then: an option the
                     // user just changed (paid translations) is neither undone nor exported against.
-                    val payload = actions.stores {
-                        repository.updateBackupState { it.copy(status = BackupStatus.CREATING, errorMessage = null) }
-                        SnapshotBackupService.encode(
-                            repository.createBackupEnvelope(createdAt, appVersion = dev.shinsou.kmp.buildinfo.SHINSOU_APP_VERSION)
-                                .withTranslations(backupTranslations, repository.currentSnapshot.backupState),
-                        )
-                    }
-                    // The platform's save dialog belongs to the UI thread.
-                    val saved = appServices.exportDocument(name, payload)
-                    actions.stores {
-                        repository.updateBackupState { current ->
-                            current.copy(
-                                status = if (saved) BackupStatus.COMPLETED else BackupStatus.FAILED,
-                                lastBackupAt = if (saved) Clock.System.now().toEpochMilliseconds() else current.lastBackupAt,
-                                lastFileName = if (saved) name else current.lastFileName,
-                                errorMessage = if (saved) null else strings.text(StringKey.BACKUP_EXPORT_WAS_CANCELLED),
+                    repository.withBackupStatus(BackupStatus.CREATING, strings.text(StringKey.BACKUP_WAS_INTERRUPTED)) {
+                        val payload = actions.stores {
+                            SnapshotBackupService.encode(
+                                repository.createBackupEnvelope(createdAt, appVersion = dev.shinsou.kmp.buildinfo.SHINSOU_APP_VERSION)
+                                    .withTranslations(backupTranslations, repository.currentSnapshot.backupState),
                             )
+                        }
+                        // The platform's save dialog belongs to the UI thread.
+                        val saved = appServices.exportDocument(name, payload)
+                        actions.stores {
+                            repository.updateBackupState { current ->
+                                current.copy(
+                                    status = if (saved) BackupStatus.COMPLETED else BackupStatus.FAILED,
+                                    lastBackupAt = if (saved) Clock.System.now().toEpochMilliseconds() else current.lastBackupAt,
+                                    lastFileName = if (saved) name else current.lastFileName,
+                                    errorMessage = if (saved) null else strings.text(StringKey.BACKUP_EXPORT_WAS_CANCELLED),
+                                )
+                            }
                         }
                     }
                 }
@@ -1310,7 +1362,8 @@ internal fun MoreDestinationPane(
                 actions.onUi {
                     val document = appServices.importDocument(setOf("json", "shinsoubackup")) ?: return@onUi
                     actions.stores {
-                    repository.updateBackupState { it.copy(status = BackupStatus.RESTORING, errorMessage = null) }
+                    val reviewedBefore = repository.currentSnapshot.backupState.proxyReviewRequired
+                    repository.withBackupStatus(BackupStatus.RESTORING, strings.text(StringKey.RESTORE_WAS_INTERRUPTED)) {
                     val encoded = document.contents.decodeToString()
                     // A format probe: a file that is not a backup envelope is imported as a plain snapshot.
                     val envelope = runCatchingCancellable { SnapshotBackupService.decode(encoded) }.getOrNull()
@@ -1329,6 +1382,10 @@ internal fun MoreDestinationPane(
                             lastRestoreAt = Clock.System.now().toEpochMilliseconds(),
                             lastFileName = document.name,
                         )
+                    }
+                    }
+                    if (!reviewedBefore && repository.currentSnapshot.backupState.proxyReviewRequired) {
+                        actions.showMessage(StringKey.RESTORE_DISABLED_THE_PROXY)
                     }
                     }
                 }
@@ -1375,9 +1432,13 @@ internal fun MoreDestinationPane(
             onRestoreAutomatic = { backup ->
                 actions.onUi {
                     if (autoBackupService != null) {
+                        val reviewedBefore = repository.currentSnapshot.backupState.proxyReviewRequired
                         automaticBackups = actions.stores {
                             autoBackupService.restore(backup.fileName)
                             autoBackupService.listBackups()
+                        }
+                        if (!reviewedBefore && repository.currentSnapshot.backupState.proxyReviewRequired) {
+                            actions.showMessage(StringKey.RESTORE_DISABLED_THE_PROXY)
                         }
                     }
                 }
@@ -1485,6 +1546,7 @@ internal fun MoreDestinationPane(
             appServices.sync,
             appServices::copyText,
             onBack,
+            copySecret = appServices::copySecret,
             kinds = snapshot.settings.sync.kinds,
             onKindsChange = { edit ->
                 actions.editSettings(repository) { it.copy(sync = it.sync.copy(kinds = edit(it.sync.kinds))) }

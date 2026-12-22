@@ -19,6 +19,7 @@ import dev.shinsou.kmp.content.access.PendingContentBodyStoreRequest
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.data.SnapshotChange
 import dev.shinsou.kmp.data.SnapshotReplacementOrigin
+import dev.shinsou.kmp.data.keepingDeviceState
 import dev.shinsou.kmp.domain.model.AcquisitionAvailability
 import dev.shinsou.kmp.domain.model.Publication
 import dev.shinsou.kmp.crypto.Sha256
@@ -164,7 +165,7 @@ public class PortableContentBackupV2RestoreCoordinator(
         val reclaimed = ArrayList<BlobPublishReceipt>()
         try {
             repository.commitSnapshotMutationAtomically(
-                requested = state.legacySnapshot,
+                requested = state.legacySnapshot.keepingDeviceState(repository.currentSnapshot),
                 origin = SnapshotReplacementOrigin.DIRECT,
                 change = SnapshotChange.WHOLE_REPLACEMENT,
             ) { _, _, commitSyncJournal ->

@@ -62,11 +62,9 @@ import dev.aluo.shinsoux.generated.resources.Res
 import dev.aluo.shinsoux.generated.resources.shinsou_icon
 import dev.shinsou.kmp.backup.AutoBackupService
 import dev.shinsou.kmp.plugin.contracts.ContentAcquisition
-import dev.shinsou.kmp.contract.ContentCallbacks
 import dev.shinsou.kmp.plugin.contracts.SourceCatalog
 import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.data.ShinsouRepository
-import dev.shinsou.kmp.domain.model.DownloadQueueItem
 import dev.shinsou.kmp.domain.model.DownloadState
 import dev.shinsou.kmp.domain.model.MainSection
 import dev.shinsou.kmp.domain.model.ThemeMode
@@ -494,9 +492,16 @@ private fun rememberQueuesPaused(repository: ShinsouRepository, appServices: Shi
     // Derived: the shell recomposes when the answer changes, not on every download's progress.
     val queue = rememberDownloadQueue(repository)
     val novelDownloads = appServices.browse.extensionDownloadsV2.collectAsState()
-    return remember(queue, novelDownloads) {
+    val mangaPaused = appServices.content.downloadsPaused.collectAsState()
+    val novelPaused = appServices.browse.extensionDownloadsPausedV2.collectAsState()
+    return remember(queue, novelDownloads, mangaPaused, novelPaused) {
         derivedStateOf {
             val states = queue.value.map { it.state } + novelDownloads.value.map { it.state }
+            // A paused queue says so even while empty or holding newly added, waiting entries;
+            // not while the other queue is still downloading (one that paused itself on failures).
+            if ((mangaPaused.value || novelPaused.value) && DownloadState.DOWNLOADING !in states) {
+                return@derivedStateOf true
+            }
             states.any { it == DownloadState.PAUSED } &&
                 states.none { it == DownloadState.QUEUED || it == DownloadState.DOWNLOADING }
         }
@@ -514,19 +519,6 @@ public fun ShinsouStartupScreen() {
             CircularProgressIndicator()
         }
     }
-}
-
-internal suspend fun removeDownloadsForMangas(
-    content: ContentCallbacks,
-    queue: List<DownloadQueueItem>,
-    mangaIds: Set<Long>,
-) {
-    queue
-        .asSequence()
-        .filter { it.mangaId in mangaIds }
-        .map { it.id }
-        .toList()
-        .forEach { content.removeDownload(it) }
 }
 
 /** Manga and novel downloads that still need work; both queues feed the same Downloads screen. */

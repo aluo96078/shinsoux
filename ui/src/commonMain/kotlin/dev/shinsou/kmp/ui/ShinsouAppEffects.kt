@@ -29,6 +29,7 @@ internal fun ShellLifecycleEffects(app: ShinsouAppState, lifecycle: AppLifecycle
         withContext(app.environment.workDispatcher) { appServices.browse.setPluginUiAvailable(available) }
         if (!available) appServices.browse.dismissAllPluginLogouts()
     }
+    LaunchedEffect(app) { app.clearSelectionsOnReplacement() }
     LaunchedEffect(app.v2Progress) { withContext(app.environment.workDispatcher) { app.v2Progress.run() } }
     LaunchedEffect(app.localProgress) { withContext(app.environment.workDispatcher) { app.localProgress.run() } }
     DisposableEffect(appServices, app.volumeKeyRouter) {

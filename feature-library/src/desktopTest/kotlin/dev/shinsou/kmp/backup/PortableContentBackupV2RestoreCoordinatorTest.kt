@@ -1,5 +1,9 @@
 package dev.shinsou.kmp.backup
 
+import dev.shinsou.kmp.domain.model.DownloadState
+import dev.shinsou.kmp.domain.model.DownloadQueueItem
+import dev.shinsou.kmp.domain.model.AdvancedSettings
+import dev.shinsou.kmp.domain.model.AppSettings
 import app.cash.sqldelight.db.QueryResult
 import app.cash.sqldelight.db.SqlDriver
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
@@ -176,6 +180,34 @@ class PortableContentBackupV2RestoreCoordinatorTest {
             assertEquals(UNIT_ID, preflight.scope.unitId?.value)
             assertEquals(MANIFEST_ID, preflight.scope.manifestId)
             assertEquals(1L, preflight.scope.contentRevision)
+        }
+    }
+
+    @Test
+    fun aRestoreKeepsThisDevicesQueueAndProxyKeyOnlyWhereTheyStillApply() = runTest {
+        val archive = archiveFixture()
+        withRuntime("backup-v2-device-state") { _, foundation ->
+            // The same numeric ids name another work here, and the key belongs to another Worker.
+            val repository = ShinsouRepository(
+                AppSnapshot(
+                    mangas = listOf(Manga(id = 1, source = 9, url = "/local", title = "Local")),
+                    chapters = listOf(Chapter(id = 2, mangaId = 1, url = "/local/1", name = "One")),
+                    downloadQueue = listOf(
+                        DownloadQueueItem(DownloadQueueItem.id(1, 2), 1, 2, state = DownloadState.DOWNLOADED),
+                    ),
+                    settings = AppSettings(
+                        advanced = AdvancedSettings(proxyWorkerUrl = "https://mine.example", proxyApiKey = "local-secret"),
+                    ),
+                ),
+            )
+            PortableContentBackupV2RestoreCoordinator(repository, foundation, offlineStoreAuthorizer(foundation))
+                .restore(archive.inspection, archive.encoded)
+
+            assertTrue(repository.currentSnapshot.downloadQueue.isEmpty())
+            assertEquals("", repository.currentSnapshot.settings.advanced.proxyApiKey)
+            // The archive names no Worker, so there is no address to confirm.
+            assertFalse(repository.currentSnapshot.settings.advanced.proxyEnabled)
+            assertFalse(repository.currentSnapshot.backupState.proxyReviewRequired)
         }
     }
 

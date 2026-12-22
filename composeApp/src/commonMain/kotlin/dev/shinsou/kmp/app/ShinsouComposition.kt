@@ -1,5 +1,6 @@
 package dev.shinsou.kmp.app
 
+import dev.shinsou.kmp.backup.failInterruptedBackup
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.backup.AutoBackupService
 import dev.shinsou.kmp.backup.BackupV2AttachmentCandidate
@@ -406,6 +407,8 @@ public class ShinsouComposition(
     public val backgroundDownloads: BackgroundDownloadCoordinator = BackgroundDownloadCoordinator(
         snapshot = repository.snapshot,
         novels = browse.extensionDownloadsV2,
+        mangaPaused = downloads.paused,
+        novelsPaused = browse.extensionDownloadsPausedV2,
         // Each change is on disk before the coordinator updates its own mark, so the two never
         // disagree after the process is killed.
         pauseManga = { ids ->
@@ -444,6 +447,10 @@ public class ShinsouComposition(
     public suspend fun start() {
         if (startupHydrationJob?.isActive == true) return
         startupHydrationJob = trackingScope.launch {
+            // First, before anything can start a backup: a status left mid-operation was interrupted.
+            startupStep("Could not clear an interrupted backup status") {
+                repository.failInterruptedBackup(currentStrings().text(StringKey.BACKUP_WAS_INTERRUPTED))
+            }
             // On failure: stays pending; the next content operation loads it and reports the failure.
             startupStep("Could not load the attachment ledger at startup") {
                 // Deferred out of construction (the first frame); load it here, off the main thread.

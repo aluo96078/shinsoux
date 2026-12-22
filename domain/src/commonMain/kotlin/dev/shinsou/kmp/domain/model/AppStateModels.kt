@@ -258,6 +258,8 @@ public data class BackupState(
     val includePaidTranslations: Boolean = true,
     /** Whether a backup carries stored translations the device can make again for free. */
     val includeFreeTranslations: Boolean = false,
+    /** A restore brought another proxy address: the proxy stays off until the user confirms it. */
+    val proxyReviewRequired: Boolean = false,
 )
 
 @Serializable

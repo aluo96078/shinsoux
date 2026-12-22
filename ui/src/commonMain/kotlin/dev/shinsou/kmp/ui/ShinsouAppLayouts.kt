@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
@@ -404,23 +405,27 @@ private fun AppDetailPane(
     wideLayout: Boolean,
 ) {
     val selection by app.selection.state.collectAsState()
-    DetailPane(
-        mangaId = mangaId,
-        snapshot = snapshot,
-        repository = app.repository,
-        appServices = app.appServices,
-        wideLayout = wideLayout,
-        systemBackRequest = nav.backRequests[BackTarget.DETAIL],
-        onNestedBackAvailabilityChanged = app.navigator::setDetailNestedBackAvailable,
-        selectedChapterIds = selection.chapterIds,
-        onSelectionChange = app.selection::selectChapters,
-        onBack = app.navigator::closeDetail,
-        onRead = app::openReader,
-        actions = app.actions,
-        workDispatcher = app.environment.workDispatcher,
-        onUnfavorited = { app.navigator.closeDetailOf(mangaId) },
-        onReplaced = app::openManga,
-    )
+    // A restore, reset or import closes the page's open dialogs: they were about the title before it.
+    val replacement by app.repository.wholeReplacementRevision.collectAsState()
+    key(replacement) {
+        DetailPane(
+            mangaId = mangaId,
+            snapshot = snapshot,
+            repository = app.repository,
+            appServices = app.appServices,
+            wideLayout = wideLayout,
+            systemBackRequest = nav.backRequests[BackTarget.DETAIL],
+            onNestedBackAvailabilityChanged = app.navigator::setDetailNestedBackAvailable,
+            selectedChapterIds = selection.chapterIds,
+            onSelectionChange = app.selection::selectChapters,
+            onBack = app.navigator::closeDetail,
+            onRead = app::openReader,
+            actions = app.actions,
+            workDispatcher = app.environment.workDispatcher,
+            onUnfavorited = { app.navigator.closeDetailOf(mangaId) },
+            onReplaced = app::openManga,
+        )
+    }
 }
 
 @Composable

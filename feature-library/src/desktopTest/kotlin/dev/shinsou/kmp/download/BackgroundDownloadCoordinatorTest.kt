@@ -12,6 +12,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.flow.first
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -23,6 +25,8 @@ class BackgroundDownloadCoordinatorTest {
     private val snapshot = MutableStateFlow(AppSnapshot())
     private val novels = MutableStateFlow<List<ExtensionDownloadEntryV2>>(emptyList())
     private val calls = mutableListOf<String>()
+    private val mangaPaused = MutableStateFlow(false)
+    private val novelsPaused = MutableStateFlow(false)
 
     @AfterTest
     fun tearDown() = scope.cancel()
@@ -32,6 +36,8 @@ class BackgroundDownloadCoordinatorTest {
     private fun coordinator() = BackgroundDownloadCoordinator(
         snapshot = snapshot,
         novels = novels,
+        mangaPaused = mangaPaused,
+        novelsPaused = novelsPaused,
         pauseManga = { ids ->
             calls += "manga:true"
             snapshot.value = snapshot.value.copy(
@@ -84,6 +90,36 @@ class BackgroundDownloadCoordinatorTest {
         setManga(DownloadState.PAUSED)
         setNovel(DownloadState.ERROR)
         assertNull(backgroundDownloadStatus(snapshot.value, novels.value))
+    }
+
+    @Test
+    fun whatWaitsInAWhollyPausedQueueIsNotWork() = runBlocking {
+        setManga(DownloadState.QUEUED)
+        setNovel(DownloadState.QUEUED)
+        val coordinator = coordinator()
+
+        mangaPaused.value = true
+        assertEquals(1, coordinator.currentStatus()?.total)
+        assertEquals(listOf("Book"), coordinator.currentStatus()?.works?.map { it.title })
+        novelsPaused.value = true
+        assertNull(coordinator.currentStatus())
+        assertNull(withTimeout(5_000) { coordinator.status.first { it == null } })
+        assertNull(coordinator.liveStatus.first())
+        // A system stop then has nothing to pause, so a later resume lifts nothing.
+        coordinator.suspendForSystem()
+        assertEquals(emptyList(), calls)
+
+        mangaPaused.value = false
+        assertEquals(1, coordinator.liveStatus.first()?.total)
+        assertEquals(1, withTimeout(5_000) { coordinator.status.first { it != null } }?.total)
+        coordinator.suspendForSystem()
+        assertEquals(listOf("manga:true"), calls, "only the queue that was working was stopped")
+    }
+
+    @Test
+    fun aDownloadStillStoppingInAPausedQueueCountsUntilItHasStopped() {
+        setManga(DownloadState.DOWNLOADING)
+        assertEquals(1, backgroundDownloadStatus(snapshot.value, emptyList(), mangaPaused = true)?.total)
     }
 
     @Test

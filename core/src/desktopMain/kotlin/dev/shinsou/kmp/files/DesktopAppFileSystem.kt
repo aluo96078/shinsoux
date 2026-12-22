@@ -63,6 +63,10 @@ public class DesktopAppFileSystem(
         path(relativePath).takeIf(Files::isRegularFile)?.let(Files::readAllBytes)
     }
 
+    override suspend fun size(relativePath: String): Long? = withContext(dispatcher) {
+        path(relativePath).takeIf(Files::isRegularFile)?.let(Files::size)
+    }
+
     override suspend fun exists(relativePath: String): Boolean = withContext(dispatcher) {
         Files.exists(path(relativePath))
     }

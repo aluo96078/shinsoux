@@ -64,6 +64,10 @@ public class AndroidAppFileSystem internal constructor(rootDirectory: File) : Ap
         file(relativePath).takeIf(File::isFile)?.readBytes()
     }
 
+    override suspend fun size(relativePath: String): Long? = withContext(Dispatchers.IO) {
+        file(relativePath).takeIf(File::isFile)?.length()
+    }
+
     override suspend fun exists(relativePath: String): Boolean = withContext(Dispatchers.IO) {
         file(relativePath).exists()
     }

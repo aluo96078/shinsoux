@@ -57,6 +57,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.ProvidableCompositionLocal
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -130,6 +132,8 @@ public fun SettingsScreen(
     /** The extension developer mode switch of the Developer page; null where the app has no extensions. */
     pluginDeveloper: PluginDeveloperSettingsControls? = null,
     modifier: Modifier = Modifier,
+    /** A restore brought another proxy address that the user has not confirmed yet. */
+    proxyReviewRequired: Boolean = false,
 ) {
     var selected by remember { mutableStateOf<SettingsSection?>(if (wideLayout) SettingsSection.General else null) }
     var processedSystemBackRequest by remember { mutableStateOf(systemBackRequest) }
@@ -173,6 +177,7 @@ public fun SettingsScreen(
                 onReorderCategories = onReorderCategories,
                 authenticate = authenticate,
                 pluginDeveloper = pluginDeveloper,
+                proxyReviewRequired = proxyReviewRequired,
                 modifier = Modifier.weight(1f),
             )
         }
@@ -205,6 +210,7 @@ public fun SettingsScreen(
                         onReorderCategories = onReorderCategories,
                         authenticate = authenticate,
                         pluginDeveloper = pluginDeveloper,
+                        proxyReviewRequired = proxyReviewRequired,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -266,6 +272,7 @@ private fun SettingsDetail(
     onReorderCategories: (List<Long>) -> Unit,
     authenticate: suspend (String) -> Boolean,
     pluginDeveloper: PluginDeveloperSettingsControls?,
+    proxyReviewRequired: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val strings = LocalShinsouStrings.current
@@ -298,7 +305,7 @@ private fun SettingsDetail(
                 onChange = onChange,
                 authenticate = authenticate,
             )
-            SettingsSection.Advanced -> AdvancedSettingsPane(settings, onChange)
+            SettingsSection.Advanced -> AdvancedSettingsPane(settings, proxyReviewRequired, onChange)
             SettingsSection.Developer -> DeveloperSettingsPane(settings, onChange, pluginDeveloper)
         }
     }
@@ -794,7 +801,7 @@ private fun DeveloperSettingsPane(
 }
 
 @Composable
-private fun AdvancedSettingsPane(settings: AppSettings, onChange: (SettingsEdit<AppSettings>) -> Unit) {
+private fun AdvancedSettingsPane(settings: AppSettings, proxyReviewRequired: Boolean, onChange: (SettingsEdit<AppSettings>) -> Unit) {
     val strings = LocalShinsouStrings.current
     SettingsList {
         item {
@@ -812,6 +819,9 @@ private fun AdvancedSettingsPane(settings: AppSettings, onChange: (SettingsEdit<
             ) { enabled ->
                 onChange { current -> current.copy(advanced = current.advanced.copy(proxyEnabled = enabled)) }
             }
+        }
+        if (proxyReviewRequired) item {
+            Text(strings.text(StringKey.RESTORE_DISABLED_THE_PROXY), color = MaterialTheme.colorScheme.error)
         }
         item {
             OutlinedTextField(
@@ -881,6 +891,12 @@ private fun CategoryManageRow(
     }
 }
 
+/**
+ * Changes when a restore, reset or import handed the ids out again. The shell provides it; a prompt
+ * about one category closes then.
+ */
+public val LocalLibraryReplacement: ProvidableCompositionLocal<Long> = compositionLocalOf { 0L }
+
 @Composable
 private fun CategoryManagementSetting(
     categories: List<Category>,
@@ -891,8 +907,9 @@ private fun CategoryManagementSetting(
 ) {
     val strings = LocalShinsouStrings.current
     var creating by remember { mutableStateOf(false) }
-    var editing by remember { mutableStateOf<Category?>(null) }
-    var deleting by remember { mutableStateOf<Category?>(null) }
+    val replacement = LocalLibraryReplacement.current
+    var editing by remember(replacement) { mutableStateOf<Category?>(null) }
+    var deleting by remember(replacement) { mutableStateOf<Category?>(null) }
     val draft = remember { CategoryNameDraft() }
     val scope = rememberCoroutineScope()
 

@@ -209,10 +209,13 @@ public class PluginSubsystem private constructor(
         CoroutineScope(pluginEventUiJob + defaultDispatcher),
     )
     private val networkConfiguration = PluginNetworkConfigurationProvider {
-        repository.currentSnapshot.settings.advanced.let { settings ->
+        val snapshot = repository.currentSnapshot
+        snapshot.settings.advanced.let { settings ->
+            // An address a restore brought is not used at all, per-source "on" included, until confirmed.
+            val unconfirmed = snapshot.backupState.proxyReviewRequired
             PluginNetworkConfiguration(
-                proxyEnabled = settings.proxyEnabled,
-                proxyWorkerUrl = settings.proxyWorkerUrl,
+                proxyEnabled = settings.proxyEnabled && !unconfirmed,
+                proxyWorkerUrl = if (unconfirmed) "" else settings.proxyWorkerUrl,
                 proxyApiKey = settings.proxyApiKey,
                 customUserAgent = settings.customUserAgent,
             )
@@ -496,28 +499,58 @@ public class PluginSubsystem private constructor(
      * the store in step with later edits on [backgroundScope].
      */
     public suspend fun hydrateProxySecret() {
-        val legacyValue = repository.currentSnapshot.settings.advanced.proxyApiKey
-        val secureValue = keyValueStore.getString(PROXY_API_KEY_STORAGE_KEY)
-        val effectiveValue = secureValue ?: legacyValue
-        if (secureValue == null && legacyValue.isNotEmpty()) {
-            keyValueStore.putString(PROXY_API_KEY_STORAGE_KEY, legacyValue)
-        }
-        if (legacyValue.isNotEmpty() || legacyValue != effectiveValue) {
-            repository.updateSettings { settings ->
-                settings.copy(advanced = settings.advanced.copy(proxyApiKey = effectiveValue))
-            }
-        }
+        restoreProxySecret()
         if (proxySecretPersistenceJob == null) {
             proxySecretPersistenceJob = backgroundScope.launch {
                 repository.snapshot
-                    .map { it.settings.advanced.proxyApiKey }
+                    .map { it.settings.advanced.proxyApiKey to it.settings.advanced.proxyWorkerUrl.trim().trimEnd('/') }
                     .distinctUntilChanged()
-                    .collect { value ->
-                        if (value.isEmpty()) keyValueStore.remove(PROXY_API_KEY_STORAGE_KEY)
-                        else keyValueStore.putString(PROXY_API_KEY_STORAGE_KEY, value)
+                    .collect { (value, url) ->
+                        if (value.isEmpty()) {
+                            keyValueStore.remove(PROXY_API_KEY_STORAGE_KEY)
+                            keyValueStore.remove(PROXY_API_KEY_URL_STORAGE_KEY)
+                        } else {
+                            keyValueStore.putString(PROXY_API_KEY_STORAGE_KEY, value)
+                            keyValueStore.putString(PROXY_API_KEY_URL_STORAGE_KEY, url)
+                        }
                     }
             }
         }
+    }
+
+    /**
+     * The key belongs to the address it was stored for. One stored for another address is dropped,
+     * and so is one an older version stored without its address once a restore brought an address
+     * that awaits confirmation, or left no address at all (whatever is entered next is not known to
+     * be the key's). A restore between reading and writing leaves the settings alone.
+     */
+    private suspend fun restoreProxySecret() {
+        val start = repository.currentSnapshot
+        val address = start.settings.advanced.proxyWorkerUrl.trim().trimEnd('/')
+        val legacyValue = start.settings.advanced.proxyApiKey
+        val recordedUrl = keyValueStore.getString(PROXY_API_KEY_URL_STORAGE_KEY)
+        val bound = recordedUrl == address
+        val unrecordedForeign = start.backupState.proxyReviewRequired || address.isEmpty()
+        val foreign = if (recordedUrl == null) unrecordedForeign else !bound
+        if (foreign) forgetProxySecret()
+        val secureValue = keyValueStore.getString(PROXY_API_KEY_STORAGE_KEY)
+        val effectiveValue = secureValue ?: legacyValue
+        if (effectiveValue.isEmpty()) return
+        // Stored before the settings are written: the snapshot on disk does not carry the key.
+        if (secureValue == null) keyValueStore.putString(PROXY_API_KEY_STORAGE_KEY, effectiveValue)
+        // A key that only the settings hold is theirs already.
+        val theirs = bound || secureValue == null
+        if (repository.adoptStoredProxyKey(address, effectiveValue, replacing = legacyValue, boundToAddress = theirs)) {
+            keyValueStore.putString(PROXY_API_KEY_URL_STORAGE_KEY, address)
+        } else {
+            // Not theirs any more; the collector below stores whatever the settings hold now.
+            forgetProxySecret()
+        }
+    }
+
+    private suspend fun forgetProxySecret() {
+        keyValueStore.remove(PROXY_API_KEY_STORAGE_KEY)
+        keyValueStore.remove(PROXY_API_KEY_URL_STORAGE_KEY)
     }
 
     /** Close: stops keeping the proxy key in step (with the other background jobs). */
@@ -573,6 +606,7 @@ public class PluginSubsystem private constructor(
 
     public companion object {
         private const val PROXY_API_KEY_STORAGE_KEY = "network.proxy.secret"
+        private const val PROXY_API_KEY_URL_STORAGE_KEY = "network.proxy.secret.url"
 
         /**
          * Builds the plugin graph from the [platform] inputs, the shared [contentFoundation] (null

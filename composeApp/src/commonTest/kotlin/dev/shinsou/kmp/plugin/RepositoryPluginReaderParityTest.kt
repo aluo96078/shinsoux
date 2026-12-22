@@ -407,6 +407,15 @@ class RepositoryPluginReaderParityTest {
                 """{"version":1,"pageCount":1,"pages":[{"index":0,"fileName":"page-0.jpg","transformFileName":null}]}"""
                     .encodeToByteArray(),
             )
+            // A marker from an older version is trusted only for a chapter the queue has as downloaded.
+            val item = fixture.repository.enqueueDownload(fixture.mangaId, fixture.chapterId, queuedAt = 100)
+            fixture.repository.setDownloadState(
+                id = item.id,
+                state = DownloadState.DOWNLOADED,
+                progress = 1.0,
+                downloadedPages = 1,
+                totalPages = 1,
+            )
 
             val chapter = fixture.coordinator.loadReaderChapter(fixture.mangaId, fixture.chapterId)
 
