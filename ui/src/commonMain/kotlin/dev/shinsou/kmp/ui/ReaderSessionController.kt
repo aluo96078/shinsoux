@@ -159,7 +159,11 @@ internal class ReaderSessionController(
     private val now: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) {
     private val mutableState = MutableStateFlow(ReaderState())
-    private val completedChapterIds = mutableSetOf<Long>()
+    /**
+     * The opening of the reader that last completed its chapter: once per reading, and again when a
+     * chapter marked unread since is opened and read through anew.
+     */
+    private var completedSession: ReaderSession? = null
 
     /** The last page the page reader reported, with the session it belongs to. */
     private var lastReportedPage: Pair<ReaderSession, Int>? = null
@@ -328,7 +332,8 @@ internal class ReaderSessionController(
         val completedNow = pageCount > 0 &&
             pageIndex == pageCount - 1 &&
             !chapter.read &&
-            completedChapterIds.add(chapter.id)
+            completedSession != session
+        if (completedNow) completedSession = session
         progress.enqueue(
             ReaderLocalProgressEvent(
                 chapterId = chapter.id,

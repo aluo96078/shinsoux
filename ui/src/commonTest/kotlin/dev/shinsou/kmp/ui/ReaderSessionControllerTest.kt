@@ -5,6 +5,7 @@ import dev.shinsou.kmp.contract.ReaderPage
 import dev.shinsou.kmp.contract.TypedReaderContentSession
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.domain.model.Chapter
+import dev.shinsou.kmp.domain.model.ChapterPatch
 import dev.shinsou.kmp.domain.model.Manga
 import dev.shinsou.kmp.ui.i18n.shinsouStringsFor
 import kotlinx.coroutines.CompletableDeferred
@@ -156,6 +157,23 @@ class ReaderSessionControllerTest {
         val stored = checkNotNull(f.repository.chapter(f.first.id))
         assertTrue(stored.read)
         assertEquals(2, stored.lastPageRead)
+    }
+
+    @Test
+    fun aChapterMarkedUnreadCompletesAgainWhenReadThroughAnew() = readerTest { f ->
+        suspend fun readThrough(): Boolean {
+            f.reader.open(f.manga.id, f.first.id, f.repository.currentSnapshot)
+            val session = checkNotNull(f.state.session)
+            val completed = f.reader.recordPagePosition(session, checkNotNull(f.repository.chapter(f.first.id)), 2, 3, incognito = false)
+            f.progress.flushLocal()
+            return completed
+        }
+        assertTrue(readThrough())
+        f.repository.patchChapter(f.first.id, ChapterPatch(read = false, lastPageRead = 0))
+        assertTrue(readThrough())
+        assertTrue(checkNotNull(f.repository.chapter(f.first.id)).read)
+        // Opened once more, the chapter is read already: nothing to complete.
+        assertFalse(readThrough())
     }
 
     @Test
