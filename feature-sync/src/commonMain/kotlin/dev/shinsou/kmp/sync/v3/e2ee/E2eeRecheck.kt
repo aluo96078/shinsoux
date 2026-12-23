@@ -23,31 +23,58 @@ internal class E2eeRecheck(
 ) {
     private val lock = SynchronousLock()
     private var watcher: Job? = null
-    private var retry: Job? = null
+    private var retry: Retry? = null
 
-    /** 狀態變成 Unknown 就開始重試；只啟動一次。 */
-    fun watch(): Unit = lock.withLock {
-        if (watcher?.isActive != true) watcher = scope.launch { e2ee.state.collect { if (it == E2eeState.Unknown) schedule() } }
+    /** 一個登入（[generation]）的重試；[retry] 是它時還在進行，之後的 [schedule] 由它負責。 */
+    private class Retry(val generation: Long) {
+        var job: Job? = null
     }
 
-    /** 安排重試（已在重試就什麼都不做）。 */
-    fun schedule(): Unit = lock.withLock {
-        if (retry?.isActive == true || !signedIn()) return@withLock
-        val generation = tokens.currentGeneration
-        retry = scope.launch {
-            var next = FIRST_MILLIS
-            while (signedIn() && tokens.currentGeneration == generation && e2ee.needsRecheck) {
-                wait(next)
-                if (tokens.currentGeneration != generation) break
-                runCatchingCancellable { e2ee.refresh() }
-                next = (next * 2).coerceAtMost(MAX_MILLIS)
-            }
+    /**
+     * 狀態變成 Unknown 就開始重試；只啟動一次。現在就需要的直接安排，不等通知：之後的登入再呼叫時狀態可能一直是 Unknown（沒有變化就不會通知），
+     * 啟動時狀態也可能在開始觀察之前就還原成已知、但仍要重讀的。
+     */
+    fun watch() {
+        lock.withLock {
+            if (watcher?.isActive != true) watcher = scope.launch { e2ee.state.collect { if (it == E2eeState.Unknown) schedule() } }
         }
+        if (e2ee.needsRecheck) schedule()
+    }
+
+    /** 安排重試（這個登入已在重試就什麼都不做；先前登入留下的由這次的取代）。 */
+    fun schedule(): Unit = lock.withLock {
+        val generation = tokens.currentGeneration
+        if (!signedIn() || retry?.takeIf { it.job?.isActive == true }?.generation == generation) return@withLock
+        retry?.job?.cancel()
+        val next = Retry(generation)
+        retry = next
+        next.job = scope.launch { run(next) }
+    }
+
+    private suspend fun run(own: Retry) {
+        var next = FIRST_MILLIS
+        while (goesOn(own)) {
+            wait(next)
+            // Another read (the one a sign-in makes, a sync) may have decided it during the wait.
+            if (!goesOn(own)) break
+            runCatchingCancellable { e2ee.refresh() }
+            next = (next * 2).coerceAtMost(MAX_MILLIS)
+        }
+    }
+
+    /**
+     * 還需要重試嗎。「不需要」和 [schedule] 在同一個鎖內決定：在這之前要求的，這裡看得到新的狀態而繼續；在這之後的，[retry] 已清空而另起一個。
+     */
+    private fun goesOn(own: Retry): Boolean = lock.withLock {
+        val needed = retry === own && signedIn() && tokens.currentGeneration == own.generation && e2ee.needsRecheck
+        if (!needed && retry === own) retry = null
+        needed
     }
 
     fun stop(): Unit = lock.withLock {
         watcher?.cancel()
-        retry?.cancel()
+        retry?.job?.cancel()
+        retry = null
     }
 
     private companion object {

@@ -8,6 +8,7 @@ import dev.shinsou.kmp.sync.v3.e2ee.E2eeTransitionPausedException
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeTransitionPhase
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -33,6 +34,77 @@ class SyncV3E2eeReviewFourTest {
         val device = TestDevice(server, "A", recheckWait = recheckWait)
         device.signIn(register = true, user = user)
         return device
+    }
+
+    // ---- the repeated read of an undecided state --------------------------------------------------------------------
+
+    /** The waits of the repeated reads, each held until the test ends it. */
+    private class HeldWaits {
+        val started = Channel<CompletableDeferred<Unit>>(Channel.UNLIMITED)
+        suspend fun wait() = CompletableDeferred<Unit>().also { started.send(it) }.await()
+        suspend fun next(): CompletableDeferred<Unit> = withTimeout(15_000) { started.receive() }
+    }
+
+    private fun FakeSyncServer.stateReads() = requests.count { it == "GET /api/v1/me/e2ee" }
+
+    /** Signed in while the state cannot be read: it stays undecided, and a repeated read waits for its time. */
+    private suspend fun undecidedDevice(server: FakeSyncServer, waits: HeldWaits): TestDevice {
+        server.failE2eeStatusReads = 1_000
+        val a = plainDevice(server, recheckWait = { waits.wait() })
+        withTimeout(15_000) { while (server.stateReads() == 0) delay(10) } // the sign-in's own read has failed
+        assertEquals(E2eeState.Unknown, a.state())
+        return a
+    }
+
+    @Test
+    fun aRepeatedReadIsNotMadeWhenTheStateIsKnownByThenAndTheNextUndecidedStateGetsItsOwn() = runBlocking<Unit> {
+        SodiumPrimitives.initialize()
+        val server = FakeSyncServer()
+        val waits = HeldWaits()
+        val a = undecidedDevice(server, waits)
+        try {
+            val first = waits.next()
+            server.failE2eeStatusReads = 0
+            assertEquals(E2eeState.Off, a.service.e2ee.refresh())
+            val before = server.stateReads()
+
+            first.complete(Unit)
+            delay(500)
+            assertEquals(before, server.stateReads(), "the state is known: nothing is asked again")
+
+            // Undecided again: the repeat that ended does not stand in the way of a new one.
+            server.rawE2eeStatusBody = "{}"
+            assertTrue(runCatching { a.service.e2ee.refresh() }.isFailure)
+            server.rawE2eeStatusBody = null
+            waits.next().complete(Unit)
+            withTimeout(15_000) { while (a.state() != E2eeState.Off) delay(10) }
+        } finally {
+            a.close()
+        }
+    }
+
+    @Test
+    fun anotherSignInWhileTheStateStaysUndecidedGetsItsOwnRepeatedRead() = runBlocking<Unit> {
+        SodiumPrimitives.initialize()
+        val server = FakeSyncServer()
+        val waits = HeldWaits()
+        val a = undecidedDevice(server, waits)
+        try {
+            val earlier = waits.next() // alice's
+
+            a.signIn(register = true, user = "bob")
+
+            val own = waits.next()
+            server.failE2eeStatusReads = 0
+            own.complete(Unit)
+            withTimeout(15_000) { while (a.state() != E2eeState.Off) delay(10) }
+            val before = server.stateReads()
+            earlier.complete(Unit)
+            delay(500)
+            assertEquals(before, server.stateReads(), "the one of the earlier sign-in is gone")
+        } finally {
+            a.close()
+        }
     }
 
     // ---- the session is one value --------------------------------------------------------------------------------
