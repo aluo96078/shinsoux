@@ -670,6 +670,10 @@ class PortableContentBackupV2RestoreCoordinatorTest {
             val restored = repository.currentSnapshot
             // The writer tried the JSON and failed: nothing of it reached the file.
             withContext(Dispatchers.Default) { withTimeout(10_000) { repository.persistenceFailure.first { it != null } } }
+            // The restore queued the snapshot for the background writer too. A dead process writes nothing more: that writer is stopped (its last
+            // attempt fails as well) before the next start, or it writes between the reads of the start below. This also closes its own connection
+            // to the database, before withRuntime deletes the file (an open file cannot be deleted on Windows).
+            assertTrue(runCatching { repository.closePersistence() }.isFailure)
             assertEquals(before, file.json)
 
             file.savesFail = false
@@ -683,16 +687,14 @@ class PortableContentBackupV2RestoreCoordinatorTest {
             val again = openSnapshotPersistence(AppSnapshotJson.decode(checkNotNull(file.json)), file, store)
             assertEquals(HotStateOpening.SQL_CURRENT, again.opening)
             assertEquals(reopened.snapshot, again.snapshot)
-            // The writer's own connection to the database file must be closed before withRuntime deletes the file (an open file cannot be deleted on Windows).
-            repository.closePersistence()
         }
     }
 
     private class MemorySnapshotFile : SnapshotFile {
-        var json: String? = null
+        @Volatile var json: String? = null
 
         /** Set: every save fails, as a dead process writes nothing. */
-        var savesFail = false
+        @Volatile var savesFail = false
 
         override fun save(json: String) {
             check(!savesFail) { "the process is gone" }
