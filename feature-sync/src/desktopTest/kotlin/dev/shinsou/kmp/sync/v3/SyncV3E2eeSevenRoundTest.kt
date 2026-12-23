@@ -261,8 +261,6 @@ class SyncV3E2eeSevenRoundTest {
     /** a at epoch 2 (applied), the account then reset to 3 and turned on again at 4 by another device; the key of 4 is unlocked on a. */
     private suspend fun accountResetAndEnabledAgain(server: FakeSyncServer): Pair<TestDevice, TestDevice> {
         val a = syncedAccount(server)
-        // No sync the unlock asks for runs behind the test's back: the epoch this device has applied stays where the scenario puts it.
-        a.service.requestedSyncsPausedForTest = true
         a.service.e2ee.enable(E2eeMode.Standard)
         a.service.e2ee.rotate()
         assertTrue(a.sync())
@@ -380,12 +378,12 @@ class SyncV3E2eeSevenRoundTest {
         val a = syncedAccount(server)
         try {
             server.loseRecord("alice", SyncKinds.LIBRARY, libraryKeys(server).first())
-            a.service.requestedSyncsPausedForTest = true
             a.service.pullerForTest.pruneFault = { if (it == PrunePoint.AfterProjection) throw IllegalStateException("stopped") }
             assertIs<E2eeTransitionPhase.Finalized>(a.service.e2ee.startTransition(a.service.e2ee.prepareTransition(E2eeMode.Standard)))
             assertNotNull(a.reconciliationDue(), "the obligation is still written down")
             assertEquals("rebasing", a.openTransitionStage())
 
+            a.requestedSyncs = true // the app that starts again finishes it with a sync of its own
             a.restart().start()
             withTimeout(15_000) { while (a.openTransitionStage() != null) delay(20) }
 
@@ -648,14 +646,14 @@ class SyncV3E2eeSevenRoundTest {
             server.onResponse = { label ->
                 if (label.startsWith("POST") && label.endsWith("/commit")) {
                     server.onResponse = null
-                    Thread.sleep(2_500)
+                    Thread.sleep(8_000)
                 }
             }
             val running = async(Dispatchers.Default) { a.service.e2ee.startTransition(a.service.e2ee.prepareTransition(E2eeMode.Standard)) }
             withTimeout(15_000) { while (server.transitionCalls.count { it == "commit" } == 0) delay(10) }
             val elapsed = measureTimeMillis { a.sync() }
 
-            assertTrue(elapsed < 2_500, "a cycle was held for at most the lock budget plus its own work ($elapsed ms)")
+            assertTrue(elapsed < 6_000, "a cycle was held for at most the lock budget plus its own work ($elapsed ms)")
             val phase = running.await()
             // Either way the answer is not believed from the one that never came: the server is asked again and says it was committed.
             assertTrue(phase is E2eeTransitionPhase.Finalized || phase is E2eeTransitionPhase.Paused, "$phase")

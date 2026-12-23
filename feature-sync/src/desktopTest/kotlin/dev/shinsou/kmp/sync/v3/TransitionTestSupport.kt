@@ -8,8 +8,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonPrimitive
 
 // What the transition tests of ADR-0015 §11.13 share: devices with a library, the journal and the keys as the tests look at them, and a
@@ -97,7 +99,16 @@ internal suspend fun plainDevice(
         device.repository.upsertChapters(device.fixtures.chapters(manga.id, "t$t", (1..2).map { "u$it" }))
     }
     device.signIn(register = register)
+    device.untilSignInHasReadTheState()
     return device
+}
+
+/**
+ * A sign-in reads the account's encryption state in the background. Waited for, or that read comes in the middle of what the test does
+ * next: it takes an answer the test arranged, or sees the account in a state it was only in for a moment.
+ */
+private suspend fun TestDevice.untilSignInHasReadTheState() {
+    withTimeout(20_000) { service.e2ee.state.first { it != E2eeState.Unknown } }
 }
 
 internal suspend fun TestDevice.favorite(index: Int) = repository.toggleMangaFavorite(repository.currentSnapshot.mangas[index].id)
@@ -133,9 +144,11 @@ internal suspend fun CoroutineScope.stopAppDuring(
 ) {
     val reached = CompletableDeferred<Unit>()
     val proceed = CompletableDeferred<Unit>()
+    val handled = CompletableDeferred<Unit>()
     server.onRequest = { label ->
         if (matches(label) && reached.complete(Unit)) {
             server.onRequest = null
+            server.onResponse = { answered -> if (answered == label) handled.complete(Unit) }
             if (!applied) server.failTransitionRequests = 1
             runBlocking { proceed.await() }
         }
@@ -145,6 +158,9 @@ internal suspend fun CoroutineScope.stopAppDuring(
     work.cancel()
     proceed.complete(Unit)
     work.join()
+    // The work does not wait for the request it gave up: what the server does with it is done before the app starts again.
+    withTimeout(20_000) { handled.await() }
+    server.onResponse = null
     server.onRequest = null
 }
 

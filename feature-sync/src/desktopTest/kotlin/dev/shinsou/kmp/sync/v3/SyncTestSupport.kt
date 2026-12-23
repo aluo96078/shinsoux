@@ -141,6 +141,12 @@ internal class TestDevice(
     /** The wait of the hand-off expiry timer (null: real time); read when the service is built. */
     @Volatile var handoffWait: (suspend (Long) -> Unit)? = null
 
+    /**
+     * Whether the service runs the syncs it asks for itself (after an encryption change, for one). Off: such a cycle comes at any moment
+     * after the call that asked for it, and on a slow machine that is in the middle of what a test does next. Read when the service is built.
+     */
+    @Volatile var requestedSyncs: Boolean = false
+
     /** Runs every time the service reads the clock; lets a test interleave work mid-cycle. */
     @Volatile var onClockRead: (() -> Unit)? = null
 
@@ -241,7 +247,7 @@ internal class TestDevice(
         monotonicMillis = monotonic,
         repositoriesSyncable = repositoriesSyncable ?: { urls -> urls.filterTo(HashSet()) { repositorySyncable(it) } },
         resolveRepositoryHost = { host -> resolveHost(host) },
-    )
+    ).also { it.requestedSyncsPausedForTest = !requestedSyncs }
 
     suspend fun signIn(register: Boolean = false, user: String = "alice", password: String = "password-123") {
         val address = SyncNetworkPolicy.parse(baseUrl)

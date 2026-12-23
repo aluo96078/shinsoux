@@ -6,10 +6,12 @@ import dev.shinsou.kmp.crypto.e2ee.Keyring
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeKeyStore
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeMode
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeState
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
@@ -109,14 +111,56 @@ class SyncV3E2eeReviewTwoTest {
             a.favorite(0)
             assertTrue(a.sync())
             a.service.e2ee.enable(E2eeMode.Standard)
-            var job: Job? = null
-            server.beforeReset = { server.beforeReset = null; job?.cancel() }
-            job = launch(Dispatchers.Default) { a.service.e2ee.resetNow() }
+            // Cancelled once the server has done it, before its answer is read.
+            val job = launch(Dispatchers.Default, CoroutineStart.LAZY) { a.service.e2ee.resetNow() }
+            server.onResponse = { label ->
+                if (label.endsWith("/me/e2ee/reset")) {
+                    server.onResponse = null
+                    job.cancel()
+                }
+            }
             job.join()
 
+            assertTrue(job.isCancelled)
             assertNotEquals(E2eeState.Unlocked(1, E2eeMode.Standard), a.state(), "the old state is not trusted after a cancelled reset")
             assertEquals(E2eeState.Off, a.service.e2ee.refresh(), "the next read shows what the server did")
         } finally {
+            a.close()
+        }
+    }
+
+    @Test
+    fun aCancelledResetThatTheServerDoesAfterTheNextReadIsConfirmedByTheUser() = runBlocking<Unit> {
+        SodiumPrimitives.initialize()
+        val server = FakeSyncServer()
+        val a = plainDevice(server)
+        val mayGoOn = CompletableDeferred<Unit>()
+        val done = CompletableDeferred<Unit>()
+        try {
+            a.favorite(0)
+            assertTrue(a.sync())
+            a.service.e2ee.enable(E2eeMode.Standard)
+            // Cancelled while the request waits at the server.
+            val job = launch(Dispatchers.Default, CoroutineStart.LAZY) { a.service.e2ee.resetNow() }
+            server.beforeReset = {
+                server.beforeReset = null
+                job.cancel()
+                runBlocking { mayGoOn.await() }
+            }
+            server.onResponse = { label -> if (label.endsWith("/me/e2ee/reset")) done.complete(Unit) }
+            job.join()
+
+            assertEquals(E2eeState.Unlocked(1, E2eeMode.Standard), a.service.e2ee.refresh(), "nothing was reset yet")
+            mayGoOn.complete(Unit)
+            withTimeout(20_000) { done.await() }
+
+            assertEquals("none", server.encryption("alice"))
+            // The read above said that nothing was reset, so the request no longer vouches for a weaker state (ADR-0015 §3.1): the user is asked.
+            val seen = assertIs<E2eeState.DowngradeSuspected>(a.service.e2ee.refresh())
+            assertEquals(E2eeState.Off, a.service.e2ee.confirmDowngrade(seen))
+            assertTrue(a.sync())
+        } finally {
+            mayGoOn.complete(Unit)
             a.close()
         }
     }
