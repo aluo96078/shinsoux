@@ -18,6 +18,7 @@ import dev.shinsou.kmp.domain.model.Manga
 import dev.shinsou.kmp.files.AppFileSystem
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -299,22 +300,22 @@ class DownloadLibraryChangeTest {
         assertNull(first.status(repository))
         first.close()
 
-        var fetches = 0
+        val fetches = AtomicInteger() // two chapters are fetched at once
         val release = CompletableDeferred<Unit>()
-        val second = manager(repository, files) { fetches++; release.await() }
+        val second = manager(repository, files) { fetches.incrementAndGet(); release.await() }
         second.enqueue(1, 2)
         assertTrue(second.paused.value)
         assertNull(second.status(repository))
         // A single entry retried while everything is paused waits too.
         second.retry(repository.currentSnapshot.downloadQueue.first().id)
         assertNull(second.status(repository))
-        assertEquals(0, fetches)
+        assertEquals(0, fetches.get())
 
         second.pauseAll(false)
         assertEquals(2, second.status(repository)?.total)
         release.complete(Unit)
         withTimeout(5_000) { second.awaitIdle() }
-        assertEquals(2, fetches)
+        assertEquals(2, fetches.get())
         second.close()
     }
 
