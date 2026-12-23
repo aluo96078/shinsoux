@@ -40,7 +40,7 @@ pcre2="$dir/inference/3rd_party/ssplit-cpp/src/3rd-party/pcre2-$PCRE2_VERSION"
 if [ ! -f "$pcre2/configure" ]; then
   archive="$(mktemp)"
   trap 'rm -f "$archive"' EXIT
-  curl --fail --silent --show-error --location --output "$archive" \
+  curl --fail --silent --show-error --location --retry 6 --retry-max-time 300 --output "$archive" \
     "https://github.com/PhilipHazel/pcre2/releases/download/pcre2-$PCRE2_VERSION/pcre2-$PCRE2_VERSION.tar.gz"
   if command -v sha256sum > /dev/null; then actual="$(sha256sum "$archive" | cut -d' ' -f1)"; else actual="$(shasum -a 256 "$archive" | cut -d' ' -f1)"; fi
   if [ "$actual" != "$PCRE2_SHA256" ]; then

@@ -4,6 +4,7 @@ import dev.shinsou.kmp.crypto.SodiumPrimitives
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeMode
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeState
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeTransitionPhase
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,12 +84,11 @@ class SyncV3E2eeIdentityTest {
         },
     )
 
-    /** At the first request [matches] says true, another sign-in happens; [operation] is the work that was running. */
+    /** At the first request [matches] says true, another account signs in; [operation] is the work that was running. */
     private suspend fun CoroutineScope.switchDuring(
         server: FakeSyncServer,
         a: TestDevice,
         case: Case,
-        sameAccount: Boolean,
         operation: suspend () -> Unit,
     ) {
         var signIn: Job? = null
@@ -96,12 +96,8 @@ class SyncV3E2eeIdentityTest {
             if (case.matches(server, label) && signIn == null) {
                 server.onRequest = null
                 signIn = launch(Dispatchers.Default) {
-                    if (sameAccount) {
-                        a.signIn(register = false)
-                    } else {
-                        a.service.logout()
-                        a.signIn(register = true, user = "bob")
-                    }
+                    a.service.logout()
+                    a.signIn(register = true, user = "bob")
                 }
                 // A request outside the user's lock is overtaken by the sign-in; one inside it by the sign-in that waits for the lock.
                 if (!case.underLock) runBlocking { signIn?.join() }
@@ -113,6 +109,47 @@ class SyncV3E2eeIdentityTest {
         withTimeout(20_000) { signIn?.join() }
     }
 
+    /** What the server handles first: the request of the transition, or the sign-in that ends the session the request was made in. */
+    private enum class First { Request, SignIn }
+
+    /**
+     * At the first request [matches] says true, the same account signs in again, and the server handles the two in the order [first]
+     * says. A sign-in made while the request holds the user's lock is answered by the server and then waits for the lock; any other
+     * one goes all the way before the request's answer arrives. Returns how [operation] ended.
+     */
+    private suspend fun CoroutineScope.signInAgainDuring(
+        server: FakeSyncServer,
+        a: TestDevice,
+        case: Case,
+        first: First,
+        operation: suspend () -> Unit,
+    ): Result<Unit> {
+        val answered = CompletableDeferred<Unit>()
+        var reached: String? = null
+        var signIn: Job? = null
+        fun signInAgain() {
+            val job = launch(Dispatchers.Default) { a.signIn(register = false) }
+            signIn = job
+            runBlocking { withTimeout(20_000) { if (case.underLock) answered.await() else job.join() } }
+        }
+        server.onRequest = { label ->
+            if (reached == null && case.matches(server, label)) {
+                reached = label
+                if (first == First.SignIn) signInAgain()
+            }
+        }
+        server.onResponse = { label ->
+            if (label == "POST /api/v1/auth/login") answered.complete(Unit)
+            if (label == reached && signIn == null) signInAgain()
+        }
+        val outcome = runCatching { operation() }
+        server.onRequest = null
+        server.onResponse = null
+        assertNotEquals(null, signIn, "${case.name}: the request was made")
+        withTimeout(20_000) { signIn?.join() }
+        return outcome
+    }
+
     @Test
     fun anotherAccountSigningInAtAnyRequestOfATransitionWritesNothingForIt() = runBlocking<Unit> {
         SodiumPrimitives.initialize()
@@ -121,7 +158,7 @@ class SyncV3E2eeIdentityTest {
             val a = syncedAccount(server)
             try {
                 val operation = case.prepare(server, a)
-                switchDuring(server, a, case, sameAccount = false, operation)
+                switchDuring(server, a, case, operation)
 
                 val bob = a.userId()
                 assertEquals("account-bob", bob, case.name)
@@ -142,21 +179,31 @@ class SyncV3E2eeIdentityTest {
     @Test
     fun theSameAccountSigningInAgainAtAnyRequestKeepsTheJournalAndGoesOnFromIt() = runBlocking<Unit> {
         SodiumPrimitives.initialize()
-        for (case in cases.filter { it.name != "reset" }) {
+        for (case in cases.filter { it.name != "reset" }) for (first in First.entries) {
+            val name = "${case.name}, ${first.name} first"
             val server = FakeSyncServer()
             val a = syncedAccount(server, InMemorySyncInstallationIdStore())
             try {
                 val operation = case.prepare(server, a)
-                switchDuring(server, a, case, sameAccount = true, operation)
+                val outcome = signInAgainDuring(server, a, case, first, operation)
 
-                // Whatever the in-flight request did on the server, the journal is the account's and the next resume finishes the job.
-                a.service.e2ee.resumeTransition()
-                withTimeout(10_000) { while (server.encryption("alice") == "none" && case.name != "abort") delay(20) }
+                if (case.name == "start" && first == First.SignIn) {
+                    // The server refused the start (its session had ended): it never happened, nothing of it is kept, and it can be made again.
+                    assertTrue(outcome.isFailure, name)
+                    assertTrue(server.transitions("alice").isEmpty(), name)
+                    assertTrue(a.journalRows().isEmpty(), name)
+                    assertTrue(a.pendingKeys().isEmpty(), name)
+                    a.service.e2ee.startTransition(a.service.e2ee.prepareTransition(E2eeMode.Standard))
+                } else {
+                    // Whatever the in-flight request did on the server, the journal is the account's and the next resume finishes the job.
+                    a.service.e2ee.resumeTransition()
+                }
                 if (case.name != "abort") {
-                    assertEquals(E2eeState.Unlocked(1, E2eeMode.Standard), a.service.e2ee.refresh(), case.name)
-                    assertTrue(server.transitions("alice").size <= 1, "${case.name}: still one transition")
-                    assertEquals(setOf(1L), a.activeEpochs(), case.name)
-                    assertTrue(a.pendingKeys().isEmpty(), "${case.name}: the pending key was adopted")
+                    assertEquals("e2ee", server.encryption("alice"), name)
+                    assertEquals(E2eeState.Unlocked(1, E2eeMode.Standard), a.service.e2ee.refresh(), name)
+                    assertTrue(server.transitions("alice").size <= 1, "$name: still one transition")
+                    assertEquals(setOf(1L), a.activeEpochs(), name)
+                    assertTrue(a.pendingKeys().isEmpty(), "$name: the pending key was adopted")
                 }
             } finally {
                 a.close()

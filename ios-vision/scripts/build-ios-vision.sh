@@ -20,8 +20,10 @@ fetch() { # url sha256 file [mirror-url...]
   local url="$1" sha="$2" file="$3"; shift 3
   if [ -f "$file" ] && [ "$(shasum -a 256 "$file" | cut -d' ' -f1)" = "$sha" ]; then return; fi
   # The pinned SHA-256 decides: the next source is tried when one fails or serves anything else.
+  # A busy server (429, 5xx) or a timeout is asked again first, waiting longer each time or as long as it says.
+  # curl 8.14.1 (macOS) then reports a 404 as success: only a file that is there was downloaded.
   for source in "$url" "$@"; do
-    if curl -fsSL -o "$file.part" "$source"; then
+    if curl -fsSL --retry 6 --retry-max-time 300 -o "$file.part" "$source" && [ -f "$file.part" ]; then
       if [ "$(shasum -a 256 "$file.part" | cut -d' ' -f1)" = "$sha" ]; then
         mv "$file.part" "$file"
         return
