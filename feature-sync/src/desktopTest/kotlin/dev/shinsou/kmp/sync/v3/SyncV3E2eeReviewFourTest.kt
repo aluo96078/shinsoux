@@ -92,9 +92,13 @@ class SyncV3E2eeReviewFourTest {
         try {
             val earlier = waits.next() // alice's
 
+            val beforeBob = server.stateReads()
+
             a.signIn(register = true, user = "bob")
 
             val own = waits.next()
+            // The read bob's sign-in makes itself comes in its own time; it is not one of the repeats counted below.
+            withTimeout(15_000) { while (server.stateReads() == beforeBob) delay(10) }
             server.failE2eeStatusReads = 0
             own.complete(Unit)
             withTimeout(15_000) { while (a.state() != E2eeState.Off) delay(10) }
