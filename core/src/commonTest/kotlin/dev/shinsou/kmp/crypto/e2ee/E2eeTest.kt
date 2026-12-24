@@ -31,7 +31,9 @@ class E2eeTest {
             E2ee.blindKey(E2ee.indexKey(amk), "library", "some-key"),
         )
         assertEquals("LtIT_x3_VUFklpap1q5qOA", E2ee.check(amk, userId, 3))
-        assertEquals("662181", E2ee.sas(ByteArray(32) { it.toByte() }))
+        val bytes = ByteArray(32) { it.toByte() }
+        assertEquals("BMCCyXic1vjPJyJl3-Un_IC5GBAki6LeDMTaJbiD4rs", E2ee.handoffCommitment("u", bytes, bytes))
+        assertEquals("192632", E2ee.handoffSas(bytes))
     }
 
     @Test
@@ -255,13 +257,26 @@ class E2eeTest {
         assertNull(E2ee.openSealedPrf(sealedPrf, other.publicKey, other.privateKey, credentialId))
 
         val device = E2ee.newDeviceKeyPair()
-        val sealed = E2ee.sealHandoff(userId, 3, amk, device.publicKey)
+        val old = E2ee.newDeviceKeyPair()
+        val rn = ByteArray(32) { 1 }
+        val ro = ByteArray(32) { 2 }
+        val commitment = E2ee.handoffCommitment(userId, device.publicKey, rn)
+        fun transcript(c: String = commitment, epoch: Long = 3) = E2ee.handoffTranscript(
+            HandoffTranscript("id", userId, epoch, c, device.publicKey, rn, old.publicKey, ro),
+        )
+        assertNull(transcript(c = E2ee.handoffCommitment(userId, old.publicKey, rn)), "no SAS without the commitment")
+        val t = requireNotNull(transcript())
+        assertEquals(6, E2ee.handoffSas(t).length)
+        val sealed = E2ee.sealHandoff(userId, 3, t, amk, device.publicKey, old.privateKey)
         val check = E2ee.check(amk, userId, 3)
-        assertContentEquals(amk, E2ee.openHandoff(sealed, device.publicKey, device.privateKey, HandoffBinding(userId, 3, check)))
-        assertNull(E2ee.openHandoff(sealed, device.publicKey, device.privateKey, HandoffBinding(userId, 4)))
-        assertNull(E2ee.openHandoff(sealed, device.publicKey, device.privateKey, HandoffBinding("other", 3)))
-        assertNull(E2ee.openHandoff(sealed, device.publicKey, device.privateKey, HandoffBinding(userId, 3, "AAAAAAAAAAAAAAAAAAAAAA")))
-        assertEquals(6, E2ee.sas(device.publicKey).length)
+        fun open(user: String = userId, epoch: Long = 3, bound: ByteArray = t, sender: ByteArray = old.publicKey, expected: String? = check) =
+            E2ee.openHandoff(sealed, user, epoch, bound, sender, device.privateKey, expected)
+        assertContentEquals(amk, open())
+        assertNull(open(epoch = 4))
+        assertNull(open(user = "other"))
+        assertNull(open(bound = requireNotNull(transcript(epoch = 4))))
+        assertNull(open(sender = device.publicKey))
+        assertNull(open(expected = "AAAAAAAAAAAAAAAAAAAAAA"))
     }
 
     @Test

@@ -16,6 +16,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.os.Build
+import android.os.PersistableBundle
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.biometric.BiometricManager
@@ -137,9 +138,17 @@ internal class AndroidAppServices(
         activity.startActivity(Intent.createChooser(intent, title))
     }
 
-    override fun copyText(label: String, text: String): Boolean = runCatching {
-        activity.getSystemService(ClipboardManager::class.java)
-            .setPrimaryClip(ClipData.newPlainText(label, text))
+    override fun copyText(label: String, text: String): Boolean = setClip(ClipData.newPlainText(label, text))
+
+    override fun copySecret(label: String, text: String): Boolean = setClip(
+        ClipData.newPlainText(label, text).apply {
+            // ClipDescription.EXTRA_IS_SENSITIVE is API 33; keyboards read the same key before it.
+            description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+        },
+    )
+
+    private fun setClip(clip: ClipData): Boolean = runCatching {
+        activity.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
         true
     }.onFailure { Log.warn("Platform", it) { "Copying text to the clipboard failed" } }.getOrDefault(false)
 

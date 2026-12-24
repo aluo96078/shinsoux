@@ -1,6 +1,15 @@
 package dev.shinsou.kmp.download
 
 import dev.shinsou.kmp.contract.ChapterPageProvider
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.CoroutineExceptionHandler
+import dev.shinsou.kmp.data.SnapshotChange
+import dev.shinsou.kmp.data.DownloadIdentities
+import dev.shinsou.kmp.data.DownloadChangeBarrier
+import dev.shinsou.kmp.data.AppSnapshot
+import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.contract.DownloadPageFetcher
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.domain.model.DownloadQueueItem
@@ -41,19 +50,68 @@ public class DownloadManager(
     private val now: () -> Long = { Clock.System.now().toEpochMilliseconds() },
 ) {
     private val scopeJob = SupervisorJob()
-    private val scope = CoroutineScope(scopeJob + defaultDispatcher)
+    /** The last line of defence: a failure nothing below caught is logged, not thrown at the process. */
+    private val scope = CoroutineScope(
+        scopeJob + defaultDispatcher + CoroutineExceptionHandler { _, error ->
+            Log.warn("Download", error) { "A download task failed unexpectedly" }
+        },
+    )
+    /** Held while the rows downloads hang on are replaced, so nothing else touches queue files meanwhile. */
+    private val changeMutex = Mutex()
+    /** Set (under [schedulerMutex]) while a change is committed: no worker may start. */
+    private var changing = false
     private val schedulerMutex = Mutex()
     private val progressMutex = Mutex()
     private val active = linkedMapOf<String, Job>()
     /** Entries being removed; the scheduler must not start them while their files are deleted. */
     private val removing = linkedMapOf<String, CompletableDeferred<Unit>>()
-    private var globallyPaused = false
+    private val globallyPaused = MutableStateFlow(false)
+    private var pauseLoaded = false
+
+    /** Whether the user paused the whole queue; it stays paused across restarts. */
+    public val paused: StateFlow<Boolean> = globallyPaused.asStateFlow()
+
+    private val barrier = object : DownloadChangeBarrier {
+        override suspend fun <T : Any> around(
+            requested: AppSnapshot?,
+            mangaId: Long?,
+            change: SnapshotChange,
+            commit: suspend () -> T?,
+        ): T? = changeAround(requested, mangaId, change, commit)
+
+        override suspend fun <T> holding(block: suspend () -> T): T = changeMutex.withLock { block() }
+
+        override suspend fun removeShown(itemId: String, identity: String): Unit =
+            removeEntry(itemId, keepIfDownloaded = false, expected = identity)
+    }
+
+    init {
+        repository.downloadBarrier = barrier
+        scope.launch { schedulerMutex.withLock { loadPauseLocked() } }
+    }
+
+    private suspend fun loadPauseLocked() {
+        if (pauseLoaded) return
+        runCatchingCancellable { fileSystem.exists(PAUSED_PATH) }
+            .onSuccess { globallyPaused.value = it; pauseLoaded = true }
+            .onFailure { Log.warn("Download", it) { "Reading whether downloads are paused failed" } }
+    }
+
+    private suspend fun savePause(paused: Boolean) {
+        runCatchingCancellable {
+            if (paused) fileSystem.write(PAUSED_PATH, byteArrayOf(1)) else fileSystem.delete(PAUSED_PATH)
+        }.onFailure { Log.warn("Download", it) { "Saving whether downloads are paused failed" } }
+    }
 
     public suspend fun restoreQueue() {
         try {
             repository.currentSnapshot.downloadQueue.forEach { item ->
                 try {
-                    restoreItem(item)
+                    // Read again under the lock: the queue may have been replaced since.
+                    changeMutex.withLock {
+                        repository.currentSnapshot.downloadQueue.firstOrNull { it.id == item.id }
+                            ?.let { restoreItem(it) }
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (logged: Exception) {
@@ -68,24 +126,24 @@ public class DownloadManager(
     }
 
     private suspend fun restoreItem(item: DownloadQueueItem) {
-        val completed = DownloadCompletionManifests.readPresent(fileSystem, item.mangaId, item.chapterId)
-            ?: if (
-                item.state == DownloadState.DOWNLOADED &&
-                item.totalPages > 0 &&
-                item.downloadedPages == item.totalPages
-            ) {
+        val identity = identityOf(item.mangaId, item.chapterId) ?: return
+        val trusted = item.state == DownloadState.DOWNLOADED
+        val completed = DownloadCompletionManifests
+            .readPresent(fileSystem, item.mangaId, item.chapterId, identity, trusted)
+            ?: if (trusted && item.totalPages > 0 && item.downloadedPages == item.totalPages) {
                 DownloadCompletionManifests.readValidOrMigrateLegacy(
                     fileSystem,
                     item.mangaId,
                     item.chapterId,
                     item.totalPages,
+                    identity,
                 )
             } else {
-                DownloadCompletionManifests.readValid(fileSystem, item.mangaId, item.chapterId)
+                DownloadCompletionManifests.readValid(fileSystem, item.mangaId, item.chapterId, identity, trusted)
             }
         when {
             completed != null && item.state != DownloadState.DOWNLOADED -> {
-                repository.setDownloadState(
+                repository.setDownloadStateIfPresent(
                     item.id,
                     DownloadState.DOWNLOADED,
                     progress = 1.0,
@@ -97,7 +155,7 @@ public class DownloadManager(
             completed == null && item.state == DownloadState.DOWNLOADED -> {
                 // A stale marker or a missing page must not leave the queue permanently
                 // claiming that unreadable bytes are available offline.
-                repository.setDownloadState(
+                repository.setDownloadStateIfPresent(
                     item.id,
                     DownloadState.QUEUED,
                     progress = 0.0,
@@ -107,7 +165,7 @@ public class DownloadManager(
                 )
             }
             item.state == DownloadState.DOWNLOADING -> {
-                repository.setDownloadState(item.id, DownloadState.QUEUED, updatedAt = now())
+                repository.setDownloadStateIfPresent(item.id, DownloadState.QUEUED, updatedAt = now())
             }
         }
     }
@@ -148,7 +206,9 @@ public class DownloadManager(
 
     public suspend fun pauseAll(paused: Boolean) {
         val running = schedulerMutex.withLock {
-            globallyPaused = paused
+            globallyPaused.value = paused
+            pauseLoaded = true
+            savePause(paused)
             if (paused) active.values.toList() else emptyList()
         }
         if (paused) {
@@ -156,12 +216,12 @@ public class DownloadManager(
             repository.currentSnapshot.downloadQueue
                 .filter { it.state == DownloadState.DOWNLOADING || it.state == DownloadState.QUEUED }
                 .forEach { item ->
-                    repository.setDownloadState(item.id, DownloadState.PAUSED, updatedAt = now())
+                    repository.setDownloadStateIfPresent(item.id, DownloadState.PAUSED, updatedAt = now())
             }
         } else {
             repository.currentSnapshot.downloadQueue
                 .filter { it.state == DownloadState.PAUSED }
-                .forEach { repository.setDownloadState(it.id, DownloadState.QUEUED, updatedAt = now()) }
+                .forEach { repository.setDownloadStateIfPresent(it.id, DownloadState.QUEUED, updatedAt = now()) }
             schedule()
         }
     }
@@ -175,21 +235,21 @@ public class DownloadManager(
         val running = schedulerMutex.withLock {
             repository.currentSnapshot.downloadQueue
                 .filter { it.id in ids && it.state == DownloadState.QUEUED && it.id !in active }
-                .forEach { repository.setDownloadState(it.id, DownloadState.PAUSED, updatedAt = now()) }
+                .forEach { repository.setDownloadStateIfPresent(it.id, DownloadState.PAUSED, updatedAt = now()) }
             ids.mapNotNull { active[it] }
         }
         // Running ones are stopped first; otherwise a progress update could overwrite PAUSED.
         running.forEach { it.cancelAndJoin() }
         repository.currentSnapshot.downloadQueue
             .filter { it.id in ids && (it.state == DownloadState.DOWNLOADING || it.state == DownloadState.QUEUED) }
-            .forEach { repository.setDownloadState(it.id, DownloadState.PAUSED, updatedAt = now()) }
+            .forEach { repository.setDownloadStateIfPresent(it.id, DownloadState.PAUSED, updatedAt = now()) }
     }
 
     /** Undoes [pauseForSystem] for [ids] (null: every paused entry); entries the user paused stay. */
     public suspend fun resumeAfterSystem(ids: Set<String>?) {
         repository.currentSnapshot.downloadQueue
             .filter { it.state == DownloadState.PAUSED && (ids == null || it.id in ids) }
-            .forEach { repository.setDownloadState(it.id, DownloadState.QUEUED, updatedAt = now()) }
+            .forEach { repository.setDownloadStateIfPresent(it.id, DownloadState.QUEUED, updatedAt = now()) }
         schedule()
     }
 
@@ -202,27 +262,37 @@ public class DownloadManager(
      */
     public suspend fun removeUnfinished(itemId: String): Unit = removeEntry(itemId, keepIfDownloaded = true)
 
-    private suspend fun removeEntry(itemId: String, keepIfDownloaded: Boolean) {
+    /** With [expected], only the entry that is still that chapter is touched (its worker included). */
+    private suspend fun removeEntry(itemId: String, keepIfDownloaded: Boolean, expected: String? = null) {
         val done = CompletableDeferred<Unit>()
         // A second removal of the same entry waits for the first (and shares its outcome)
         // instead of racing it.
         val (owner, running) = schedulerMutex.withLock {
             removing[itemId]?.let { return@withLock it to null }
+            // Another chapter has these ids now: its worker is not ours to stop.
+            if (!stillNames(itemId, expected)) return@withLock null to null
             removing[itemId] = done
             done to active[itemId]
         }
         if (owner !== done) {
-            owner.await()
+            owner?.await()
+            // The other removal may have meant another chapter: look again.
+            if (owner != null && expected != null) removeEntry(itemId, keepIfDownloaded, expected)
             return
         }
         var failure: Throwable? = null
         // Rethrows unchanged; the catch only records the failure for the finally block.
         @Suppress("SuspendFunSwallowedCancellation") try {
             running?.cancelAndJoin()
-            val item = repository.currentSnapshot.downloadQueue.firstOrNull { it.id == itemId } ?: return
-            if (keepIfDownloaded && item.state == DownloadState.DOWNLOADED) return
-            fileSystem.deleteTree(directory(item.mangaId, item.chapterId))
-            repository.removeDownload(itemId)
+            changeMutex.withLock {
+                val item = repository.currentSnapshot.downloadQueue.firstOrNull { it.id == itemId }
+                    ?: return@withLock
+                if (keepIfDownloaded && item.state == DownloadState.DOWNLOADED) return@withLock
+                // Held with the lock a replacement needs: the ids cannot change hands until the files are gone.
+                if (!stillNames(itemId, expected)) return@withLock
+                deleteFiles(item)
+                repository.removeDownload(itemId)
+            }
         } catch (error: Throwable) {
             failure = error
             throw error
@@ -232,11 +302,37 @@ public class DownloadManager(
                 // A cancelled caller stops joining early; the worker must be gone before another
                 // removal or download may touch this chapter's files.
                 running?.join()
+                // The entry stayed (its files could not be deleted, or it is another chapter by
+                // now) and its worker was stopped: it must not be left "downloading".
+                if (running != null) requeueStopped(itemId)
                 schedulerMutex.withLock { removing.remove(itemId) }
                 failure?.let(done::completeExceptionally) ?: done.complete(Unit)
                 schedule()
             }
         }
+    }
+
+    /** Whether the entry [itemId] is still the chapter [expected]; always true without an expectation. */
+    private fun stillNames(itemId: String, expected: String?): Boolean {
+        if (expected == null) return true
+        return repository.currentSnapshot.downloadQueue
+            .any { it.id == itemId && identities().of(it.mangaId, it.chapterId) == expected }
+    }
+
+    private suspend fun deleteFiles(item: DownloadQueueItem) {
+        val directory = directory(item.mangaId, item.chapterId)
+        // Android and iOS report a failure by the result; "false" also means there was nothing to delete.
+        check(fileSystem.deleteTree(directory) || fileSystem.list(directory).isEmpty()) {
+            "Downloaded files could not be deleted"
+        }
+    }
+
+    private suspend fun requeueStopped(itemId: String) {
+        runCatchingCancellable {
+            if (repository.currentSnapshot.downloadQueue.any { it.id == itemId && it.state == DownloadState.DOWNLOADING }) {
+                repository.setDownloadStateIfPresent(itemId, DownloadState.QUEUED, updatedAt = now())
+            }
+        }.onFailure { Log.warn("Download", it) { "Requeueing a download that was not removed failed" } }
     }
 
     /**
@@ -262,12 +358,36 @@ public class DownloadManager(
         schedule()
     }
 
-    public suspend fun downloadedPages(mangaId: Long, chapterId: Long): List<String> =
-        DownloadCompletionManifests.readValid(fileSystem, mangaId, chapterId)
+    public suspend fun downloadedPages(mangaId: Long, chapterId: Long): List<String> {
+        val identity = identityOf(mangaId, chapterId) ?: return emptyList()
+        val trusted = repository.currentSnapshot.downloadQueue.any {
+            it.mangaId == mangaId && it.chapterId == chapterId && it.state == DownloadState.DOWNLOADED
+        }
+        return DownloadCompletionManifests.readValid(fileSystem, mangaId, chapterId, identity, trusted)
             ?.pages
             ?.sortedBy { it.index }
             ?.map { fileSystem.uri("${directory(mangaId, chapterId)}/${it.fileName}") }
             .orEmpty()
+    }
+
+    /** Indexed once per library version: queue updates leave the title and chapter lists as they are. */
+    @kotlin.concurrent.Volatile
+    private var indexed: IndexedLibrary? = null
+
+    private class IndexedLibrary(val snapshot: AppSnapshot) {
+        val identities = DownloadIdentities(snapshot)
+    }
+
+    private fun identities(): DownloadIdentities {
+        val snapshot = repository.currentSnapshot
+        val library = indexed?.takeIf {
+            it.snapshot.mangas === snapshot.mangas && it.snapshot.chapters === snapshot.chapters
+        } ?: IndexedLibrary(snapshot).also { indexed = it }
+        return library.identities
+    }
+
+    private fun identityOf(mangaId: Long, chapterId: Long): String? =
+        DownloadCompletionManifests.identity(identities(), mangaId, chapterId)
 
     /**
      * Suspends until every currently queued download has reached a terminal or paused state.
@@ -275,6 +395,8 @@ public class DownloadManager(
      */
     public suspend fun awaitIdle() {
         while (true) {
+            // Nothing starts while the library is being replaced: wait that out instead of spinning.
+            if (schedulerMutex.withLock { changing }) changeMutex.withLock {}
             val jobs = schedulerMutex.withLock { active.values.toList() }
             if (jobs.isNotEmpty()) {
                 jobs.joinAll()
@@ -286,16 +408,79 @@ public class DownloadManager(
             val hasQueuedWork = repository.currentSnapshot.downloadQueue.any {
                 it.state == DownloadState.QUEUED && it.id !in beingRemoved
             }
-            if (globallyPaused || !hasQueuedWork) return
+            if (globallyPaused.value || !hasQueuedWork) return
             schedule()
         }
     }
 
-    public suspend fun close(): Unit = scopeJob.cancelAndJoin()
+    public suspend fun close() {
+        if (repository.downloadBarrier === barrier) repository.downloadBarrier = null
+        scopeJob.cancelAndJoin()
+    }
+
+    /**
+     * Stops the workers [commit] pulls the rows out from under, commits, and only after it succeeded
+     * tidies the files. Workers never take [changeMutex], so joining them under it cannot deadlock.
+     */
+    private suspend fun <T : Any> changeAround(
+        requested: AppSnapshot?,
+        mangaId: Long?,
+        change: SnapshotChange,
+        commit: suspend () -> T?,
+    ): T? = changeMutex.withLock {
+        val previous = repository.currentSnapshot
+        val whole = change == SnapshotChange.WHOLE_REPLACEMENT
+        var stopped = emptySet<String>()
+        try {
+            val running = schedulerMutex.withLock {
+                changing = true
+                val before = DownloadIdentities(previous)
+                val after = requested?.let(::DownloadIdentities)
+                val affected = previous.downloadQueue.filter { item ->
+                    when {
+                        whole -> true
+                        after == null -> item.mangaId == mangaId
+                        else -> before.of(item.mangaId, item.chapterId) != after.of(item.mangaId, item.chapterId)
+                    }
+                }.mapTo(mutableSetOf()) { it.id }
+                // A whole replacement also stops a worker whose entry is already gone.
+                active.filterKeys { whole || it in affected }.toMap()
+            }
+            stopped = running.keys
+            running.values.forEach { it.cancelAndJoin() }
+            val result = commit()
+            if (result != null) {
+                withContext(NonCancellable) {
+                    runCatchingCancellable { reconcileDownloadFiles(fileSystem, previous, repository.currentSnapshot, whole) }
+                        .onFailure { Log.warn("Download", it) { "Tidying downloads after a library change failed" } }
+                }
+            }
+            result
+        } finally {
+            withContext(NonCancellable) {
+                // The stopped workers left their entries "downloading"; so can a replacement that
+                // was planned while one was still running.
+                val interrupted = schedulerMutex.withLock {
+                    repository.currentSnapshot.downloadQueue.filter {
+                        it.state == DownloadState.DOWNLOADING && (whole || it.id in stopped) && it.id !in active
+                    }
+                }
+                // A failed write must not leave the queue closed; the next launch requeues such entries.
+                runCatchingCancellable {
+                    interrupted.forEach {
+                        repository.setDownloadStateIfPresent(it.id, DownloadState.QUEUED, updatedAt = now())
+                    }
+                }.onFailure { Log.warn("Download", it) { "Requeueing interrupted downloads failed" } }
+                schedulerMutex.withLock { changing = false }
+                schedule()
+            }
+        }
+    }
 
     private suspend fun schedule(): Unit {
         schedulerMutex.withLock {
-            if (globallyPaused) return
+            loadPauseLocked()
+            if (globallyPaused.value || changing) return
             val limit = repository.currentSnapshot.settings.downloads.parallelDownloads.coerceIn(1, 10)
             val available = limit - active.size
             if (available <= 0) return
@@ -314,7 +499,7 @@ public class DownloadManager(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Throwable) {
-                        repository.setDownloadState(
+                        repository.setDownloadStateIfPresent(
                             item.id,
                             DownloadState.ERROR,
                             updatedAt = now(),
@@ -333,7 +518,12 @@ public class DownloadManager(
     }
 
     private suspend fun download(item: DownloadQueueItem) {
-        repository.setDownloadState(item.id, DownloadState.DOWNLOADING, updatedAt = now())
+        // No such chapter any more: its entry is gone with it.
+        identityOf(item.mangaId, item.chapterId)?.let { download(item, it) }
+    }
+
+    private suspend fun download(item: DownloadQueueItem, identity: String) {
+        repository.setDownloadStateIfPresent(item.id, DownloadState.DOWNLOADING, updatedAt = now()) ?: return
         val pages = pageProvider.pages(item.mangaId, item.chapterId).sortedBy { it.index }
         require(pages.isNotEmpty()) { "Chapter returned no pages" }
         require(pages.map { it.index }.toSet().size == pages.size) { "Chapter returned duplicate page indexes" }
@@ -341,7 +531,7 @@ public class DownloadManager(
         // Downloads restart from a clean directory. Otherwise a failed older attempt can leave
         // enough page files for the reader to mistake a partial or changed chapter for complete.
         fileSystem.deleteTree(directory(item.mangaId, item.chapterId))
-        repository.setDownloadState(
+        repository.setDownloadStateIfPresent(
             item.id,
             DownloadState.DOWNLOADING,
             totalPages = pages.size,
@@ -378,7 +568,7 @@ public class DownloadManager(
                             plaintextDigest = Sha256.hex(downloaded.bytes),
                         )
                         completed += 1
-                        repository.setDownloadState(
+                        repository.setDownloadStateIfPresent(
                             item.id,
                             DownloadState.DOWNLOADING,
                             progress = completed.toDouble() / pages.size,
@@ -392,13 +582,19 @@ public class DownloadManager(
             }.awaitAll()
         }
 
+        // Removed or re-pointed without a replacement (a deleted title): what was fetched is not it.
+        if (identityOf(item.mangaId, item.chapterId) != identity) {
+            repository.setDownloadStateIfPresent(item.id, DownloadState.QUEUED, updatedAt = now())
+            return
+        }
         DownloadCompletionManifests.publish(
             fileSystem = fileSystem,
             mangaId = item.mangaId,
             chapterId = item.chapterId,
             pages = completedPages,
+            identity = identity,
         )
-        repository.setDownloadState(
+        repository.setDownloadStateIfPresent(
             item.id,
             DownloadState.DOWNLOADED,
             progress = 1.0,
@@ -422,5 +618,9 @@ public class DownloadManager(
             else -> url.substringBefore('?').substringAfterLast('.', "jpg")
                 .lowercase().takeIf { it in setOf("jpg", "jpeg", "png", "webp", "gif", "avif") } ?: "jpg"
         }
+    }
+
+    private companion object {
+        const val PAUSED_PATH = "downloads/queue-paused"
     }
 }

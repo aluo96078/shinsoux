@@ -377,6 +377,37 @@ class ExtensionDownloadQueueV2Test {
     }
 
     @Test
+    fun aUsersPauseSurvivesARestartAndNewWorkWaits() = runBlocking {
+        val store = object : ExtensionDownloadQueueStoreV2 {
+            var saved: List<ExtensionDownloadRecordV2> = emptyList()
+            var savedPaused = false
+            override suspend fun load() = saved
+            override suspend fun save(records: List<ExtensionDownloadRecordV2>) { saved = records }
+            override suspend fun loadPaused() = savedPaused
+            override suspend fun savePaused(paused: Boolean) { savedPaused = paused }
+        }
+        val firstScope = CoroutineScope(SupervisorJob())
+        val first = ExtensionDownloadQueueV2(materialize = { }, scope = firstScope, store = store)
+        first.setPaused(true)
+        first.close()
+
+        val secondScope = CoroutineScope(SupervisorJob())
+        val fetched = mutableListOf<String>()
+        val second = ExtensionDownloadQueueV2(materialize = { fetched += it.unit.remoteId }, scope = secondScope, store = store)
+        second.restore { null }
+        second.enqueue(listOf(selection("a")))
+        kotlinx.coroutines.delay(100)
+        assertTrue(second.paused.value)
+        assertEquals(emptyList(), fetched)
+
+        second.setPaused(false)
+        second.awaitSettled()
+        assertEquals(listOf("a"), fetched)
+        firstScope.cancel()
+        secondScope.cancel()
+    }
+
+    @Test
     fun aClosedQueueHoldsWorkUntilOpened() = runBlocking {
         val scope = CoroutineScope(SupervisorJob())
         val fetched = mutableListOf<String>()

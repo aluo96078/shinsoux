@@ -32,6 +32,7 @@ internal class E2eeStatusReader(
     private val tokens: SyncSessionTokens,
     private val keyStore: E2eeKeyStore,
     private val secureStorage: SecureStorageCapability,
+    private val pin: E2eeLevelPin,
 ) {
     private val store = context.store
     private val api = context.api
@@ -84,11 +85,16 @@ internal class E2eeStatusReader(
 
     private suspend fun legacyStatus(url: String, userId: String, missing: SyncApiException): WireE2eeStatus {
         if (api.instance(url).features.e2ee != null) throw missing
-        if (keyStore.hasAny(url, userId) || store.meta(E2eeRuntime.META_ENC) != null) {
+        // 確認過是加密帳號：照「伺服器回報沒加密」處理，由呼叫端擋下並請使用者確認（epoch 沿用本機的，不算回退）。
+        val encrypted = pin.recorded(url, userId) != null
+        // Accepted "none" (the user confirmed it here) is an answer, not an absent record: the keys it leaves behind are tidied as the state is adopted.
+        val held = keyStore.hasAny(url, userId) || store.meta(E2eeRuntime.META_ENC) != null
+        if (!encrypted && !pin.acceptedNone(url, userId) && held) {
             Log.warn("Sync") { "The server no longer offers end-to-end encryption but this device held an encrypted state; sync stays paused" }
             throw E2eeSyncPausedException(E2eeState.Unknown)
         }
-        return WireE2eeStatus(encryption = "none", epoch = 0, keyring = null, keyringVersion = 0, policy = WireE2eePolicy(mode = "disabled"))
+        val known = runtime.account?.epoch ?: store.meta(E2eeRuntime.META_ENC_EPOCH)?.toLongOrNull() ?: 0L
+        return WireE2eeStatus(encryption = "none", epoch = known, keyring = null, keyringVersion = 0, policy = WireE2eePolicy(mode = "disabled"))
     }
 
     /**

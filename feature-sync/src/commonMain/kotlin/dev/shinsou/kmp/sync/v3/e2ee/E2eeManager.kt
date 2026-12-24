@@ -4,7 +4,6 @@ import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.crypto.SodiumPrimitives
 import dev.shinsou.kmp.crypto.e2ee.Base64Url
 import dev.shinsou.kmp.crypto.e2ee.E2ee
-import dev.shinsou.kmp.crypto.e2ee.HandoffBinding
 import dev.shinsou.kmp.crypto.e2ee.Keyring
 import dev.shinsou.kmp.crypto.e2ee.KeyringKdf
 import dev.shinsou.kmp.crypto.e2ee.KeyringWrap
@@ -32,6 +31,7 @@ import dev.shinsou.kmp.sync.v3.WireDisclosure
 import dev.shinsou.kmp.sync.v3.WireE2eeStatus
 import dev.shinsou.kmp.sync.v3.WireTransitionResult
 import dev.shinsou.kmp.sync.v3.WireWork
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
@@ -68,6 +68,9 @@ internal interface E2eeHooks {
     /** 把最新狀態發佈給 UI。 */
     fun publishState()
 
+    /** Runs [block] without the caller waiting for it (the screen that asked is already gone). */
+    fun launchDetached(block: suspend () -> Unit)
+
     /** A cycle is wanted at [atMillis] (the retry time of a deferred reconciliation), bound to the sign-in of the call; a later call replaces an earlier one. */
     fun scheduleAt(atMillis: Long) {}
 
@@ -83,6 +86,8 @@ internal class E2eeOptions(
     val kdfParams: PassphraseKdfParams = PassphraseKdfParams.Default,
     val journal: TransitionJournal? = null,
     val timings: TransitionTimings = TransitionTimings(),
+    /** 裝置轉移到期排程的等待。 */
+    val handoffWait: suspend (Long) -> Unit = { delay(it) },
 )
 
 /** [E2eeManager.prepareTransition] 的結果：金鑰與 keyring 都已備妥，尚未動到伺服器。 */
@@ -92,6 +97,8 @@ public class E2eeEnrollment internal constructor(
     public val recoveryKey: String,
     /** 轉換編號（UUID）、起點與新金鑰：編號與新金鑰在開始之前就持久化，回應遺失時用編號查詢結果。 */
     internal val plan: TransitionPlan,
+    /** 「直接啟用加密」：草稿是在這個暫停狀態下做的（null：一般的變更）。開始時在鎖內重新核對它。 */
+    internal val suspectedStart: E2eeState.DowngradeSuspected? = null,
 ) {
     internal val fromEpoch: Long get() = plan.fromEpoch
 
@@ -114,28 +121,6 @@ public class E2eeRecoveryDraft internal constructor(
     @kotlin.concurrent.Volatile internal var discarded: Boolean = false
 }
 
-/** 新裝置發出的裝置轉移請求。[sas] 是兩台裝置要比對的 6 位數。 */
-public class E2eeHandoffRequest internal constructor(
-    public val id: String,
-    public val sas: String,
-    public val expiresAt: String?,
-    internal val publicKey: ByteArray,
-    internal val privateKey: ByteArray,
-) {
-    /** 放棄這次請求（使用者關掉畫面）：清掉一次性私鑰。可重複呼叫。 */
-    public fun close() {
-        SodiumPrimitives.destroy(privateKey)
-    }
-}
-
-public sealed interface E2eeHandoffStatus {
-    public data object Pending : E2eeHandoffStatus
-    public data object Expired : E2eeHandoffStatus
-
-    /** 收到並驗證了 AMK，這台裝置已解鎖。 */
-    public data object Unlocked : E2eeHandoffStatus
-}
-
 /** keyring 裡一個 wrap 的顯示資料（不含密文）：給 UI 列出目前有哪些解鎖方式。 */
 public data class E2eeWrapInfo(
     /** [E2ee.WRAP_TYPE_RECOVERY]、[E2ee.WRAP_TYPE_PASSPHRASE] 或 [E2ee.WRAP_TYPE_PRF]。 */
@@ -144,17 +129,6 @@ public data class E2eeWrapInfo(
     val id: String,
     val label: String?,
     val createdAt: String,
-)
-
-/** 舊裝置看到的待處理請求。[sas] 由 [publicKey] 本機重算，不採用伺服器給的值。 */
-public data class E2eeHandoffOffer(
-    val id: String,
-    /** 新裝置的一次性公鑰（base64url）。 */
-    val publicKey: String,
-    val deviceName: String,
-    val sas: String,
-    val createdAt: String?,
-    val expiresAt: String?,
 )
 
 /** 帳號對盲化記錄的社群寫入該怎麼處理（ADR §5.7）。 */
@@ -179,15 +153,20 @@ public class E2eeManager internal constructor(
     private val runtime = context.e2ee
     private val journal = options.journal ?: TransitionJournal(context.store, tokens, context.nowMillis)
     private val wrapMaker = E2eeWraps(context.nowMillis, options.kdfParams)
-    private val reader = E2eeStatusReader(context, tokens, keyStore, secureStorage)
-    private val runner = E2eeTransitionRunner(context, tokens, keyStore, hooks, journal, RunnerLinks(options.timings, ::reconcileTo, { target, observations, own -> reconciler.request(target, observations, own) }) { refreshLocked() })
+    private val pin = E2eeLevelPin(context.store, keyStore)
+    private val reader = E2eeStatusReader(context, tokens, keyStore, secureStorage, pin)
+    private val runner = E2eeTransitionRunner(context, tokens, keyStore, hooks, journal, pin, RunnerLinks(options.timings, ::reconcileTo, { target, observations, own -> reconciler.request(target, observations, own) }) { refreshLocked() })
 
     /** 持久的對帳義務（ADR-0015 §11.14.3）。 */
     private val reconciler = SyncReconciler(
         context, hooks.reconcileOps,
         protectedKeys = journal::protectedLocalKeys, finishOwn = journal::finishOwn, isReadable = ::isReadable, scheduleAt = hooks::scheduleAt,
     )
-    private val disclosureStore = E2eeDisclosures(context, tokens)
+    private val disclosureStore = E2eeDisclosures(context, tokens) { generation -> requireSocialAllowed(generation) }
+
+    /** 最近一次讀到、被擋下（疑似降級）的伺服器狀態：只給「直接啟用加密」用，不發布。週期鎖內讀寫。 */
+    private var suspectedReading: E2eeReading? = null
+    private val handoffs = DeviceHandoffs(context, tokens, hooks, HandoffLinks({ refreshLocked() }, ::completeUnlock), options.handoffWait)
 
     /** 一次 epoch 改變無法確定是提交還是重設（伺服器沒給 `lastResetEpoch`），本機資料保持原樣：UI 告知使用者。 */
     public val epochChangeUnverified: StateFlow<Boolean> get() = runtime.epochChangeUnverified
@@ -214,7 +193,9 @@ public class E2eeManager internal constructor(
     public val hasPendingTransition: Boolean get() = runner.pendingId.value != null
 
     /** 狀態還沒確定、或最近一次讀取失敗：同步暫停，需要再向伺服器讀一次。 */
-    internal val needsRecheck: Boolean get() = runtime.stale || runtime.state.value == E2eeState.Unknown
+    internal val needsRecheck: Boolean
+        // A suspected downgrade waits for the user, not for another read: no retry loop.
+        get() = runtime.state.value.let { it !is E2eeState.DowngradeSuspected && (runtime.stale || it == E2eeState.Unknown) }
 
     /** 實例的 E2EE 政策；還沒向伺服器問過時為 null。 */
     public val policy: StateFlow<E2eePolicy?> get() = runtime.policy
@@ -223,6 +204,64 @@ public class E2eeManager internal constructor(
 
     /** 向伺服器重新讀取帳號的加密狀態（`GET /me/e2ee`）並更新 [state]。 */
     public suspend fun refresh(): E2eeState = locked { refreshLocked() }
+
+    /**
+     * 使用者確認「是我在別的裝置關閉（或降低）了加密」。[seen] 是他看到並確認的那個狀態：鎖內重讀一次，伺服器回報的
+     * 等級、epoch 或登入已經不同就丟例外（新的狀態已發布，要重新確認），什麼都不改。接受之後才更新記錄、清金鑰並繼續同步。
+     */
+    public suspend fun confirmDowngrade(seen: E2eeState.DowngradeSuspected): E2eeState = locked {
+        requireSignIn(seen.signIn)
+        val now = refreshLocked()
+        if (now != seen) throw E2eeStateException(now, "The account's state changed; confirm again")
+        val encryption = seen.reported?.wire ?: "none"
+        pin.accept(context.baseUrl, requireUserId(), encryption)
+        // What "this device held an encrypted state" was judged from, for a server without the endpoint.
+        if (seen.reported == null) store.setMeta(E2eeRuntime.META_ENC, null)
+        refreshLocked().also { hooks.requestSync() }
+    }
+
+    // ---- 直接啟用加密（新帳號沿用了別的帳號的保護時） ---------------------------------------------
+
+    /**
+     * 暫停狀態 [seen] 下可以「直接啟用加密」的等級：只限帳號自己沒有記錄、伺服器回報沒加密的情況，而且政策允許、安全儲存可用、
+     * 等級不低於沿用的那一個。空集合代表不提供。
+     */
+    public suspend fun encryptedStartModes(seen: E2eeState.DowngradeSuspected): Set<E2eeMode> = locked {
+        requireSignIn(seen.signIn)
+        if (refreshLocked() == seen) startModes(seen) else emptySet()
+    }
+
+    /**
+     * 同 [prepareTransition]，起點是暫停狀態 [seen] 讀到的模式、epoch 與政策。整個過程維持暫停：不確認降級、不寫 `none`、
+     * 不發布 [E2eeState.Off]，取消或失敗都回到原本的畫面；新金鑰採用後同步才放行。
+     */
+    public suspend fun prepareEncryptedStart(seen: E2eeState.DowngradeSuspected, mode: E2eeMode, passphrase: String? = null): E2eeEnrollment =
+        locked {
+            val reading = requireEncryptedStart(seen, mode)
+            SodiumPrimitives.initialize()
+            buildEnrollment(mode, passphrase, DraftSource(reading.status.encryption, reading.status.epoch, seen))
+        }
+
+    /** 鎖內：重讀一次，仍是 [seen] 且 [mode] 可選才回傳這次讀到的內容。 */
+    private suspend fun requireEncryptedStart(seen: E2eeState.DowngradeSuspected, mode: E2eeMode): E2eeReading {
+        requireSignIn(seen.signIn)
+        val now = refreshLocked()
+        if (now != seen) throw E2eeStateException(now, "The account's state changed; start again")
+        requireStorage(now)
+        if (mode !in startModes(seen)) throw E2eePolicyException("Encryption cannot be started here at $mode")
+        return checkNotNull(suspectedReading)
+    }
+
+    private suspend fun startModes(seen: E2eeState.DowngradeSuspected): Set<E2eeMode> {
+        val policy = suspectedReading?.policy
+        val offered = seen.fromOtherAccount && seen.reported == null && secureStorage.status() == SecureStorageStatus.Supported
+        return if (offered && policy != null) policy.allowedModes.filterTo(LinkedHashSet()) { it.ordinal >= seen.recorded.ordinal } else emptySet()
+    }
+
+    /** 清掉同步資料表之前（登出、換帳號）與啟動時：把目前帳號的加密等級寫進不會被清掉的記錄。 */
+    internal suspend fun rememberLevel() {
+        pin.remember()
+    }
 
     /**
      * 重新啟動後先用本機資料還原狀態，不連線；之後第一次同步或 [refresh] 才會向伺服器確認
@@ -258,6 +297,7 @@ public class E2eeManager internal constructor(
             if (serverUrl != null && userId != null) keyStore.removeAccount(serverUrl, userId)
         } finally {
             // The cipher in memory goes whatever the secure store did: the account is signed out.
+            handoffs.closeAll()
             runtime.reset()
             runner.reset()
             reconciler.reset()
@@ -268,6 +308,7 @@ public class E2eeManager internal constructor(
 
     /** 換帳號登入：不留任何上一個帳號的記憶體狀態。 */
     internal fun onSignedIn() {
+        handoffs.closeAll()
         runtime.reset()
         runner.reset()
         reconciler.reset()
@@ -295,6 +336,17 @@ public class E2eeManager internal constructor(
             runtime.stale = true
             throw failure
         }
+        // Before anything that adopts, deletes or writes: a level weaker than the confirmed one that this device did not ask for stops here.
+        suspectedDowngrade(url, userId, reading.status, generation)?.let { suspected ->
+            // The published account and cipher stay as they were; only the state changes, and the next cycle asks again.
+            runtime.stale = true
+            suspectedReading = reading
+            // The instance's policy is not the account's state: the setup offered from here needs it.
+            runtime.publishPolicy(reading.policy)
+            runtime.publish(suspected)
+            hooks.publishState()
+            return suspected
+        }
         // A transition this device sent may have been committed whose answer got lost (its row says `committing`): settled here, under the lock,
         // by the journal and the state just read, before anything reconciles or prunes (§11.14.2(b)).
         if (runner.settleCommittingLocked(reading.status, generation)) {
@@ -310,6 +362,7 @@ public class E2eeManager internal constructor(
         if (reading.state != E2eeState.Unknown) {
             writeIfChanged(E2eeRuntime.META_ENC, status.encryption, "none")
             writeIfChanged(E2eeRuntime.META_ENC_EPOCH, status.epoch.toString(), "0")
+            pin.record(url, userId, status.encryption)
         }
         runtime.publishPolicy(reading.policy)
         runtime.publish(reading.state, E2eeAccount(status.encryption, status.epoch, status.keyring, status.keyringVersion, status.lastResetEpoch), reading.cipher)
@@ -321,6 +374,26 @@ public class E2eeManager internal constructor(
             .onFailure { Log.warn("Sync", it) { "Judging an earlier epoch change failed; the next cycle retries" } }
         hooks.publishState()
         return reading.state
+    }
+
+    @Suppress("ReturnCount") // Not weaker, this device's own reset, its own change: each answers "no" in turn.
+    private suspend fun suspectedDowngrade(
+        url: String,
+        userId: String,
+        status: WireE2eeStatus,
+        generation: Long,
+    ): E2eeState.DowngradeSuspected? {
+        val own = pin.resetCovers(url, userId, status)
+        val reported = E2eeLevelPin.rank(status.encryption)
+        val recorded = pin.recorded(url, userId)
+        if (reported == null || recorded == null || reported > recorded.mode.ordinal) return null
+        if (own) {
+            pin.accept(url, userId, status.encryption)
+            return null
+        }
+        if (runner.coversDowngrade(status)) return null
+        requireSameSignIn(generation)
+        return E2eeState.DowngradeSuspected(recorded.mode, E2eeMode.fromWire(status.encryption), status.epoch, generation, recorded.inherited)
     }
 
     /**
@@ -529,8 +602,7 @@ public class E2eeManager internal constructor(
     public suspend fun startTransition(enrollment: E2eeEnrollment): E2eeTransitionPhase = try {
         val binding = locked {
             requireDraftSignIn(enrollment.plan)
-            refreshLocked()
-            requireDraftCurrent(enrollment.plan)
+            requireStartStillHolds(enrollment)
             runner.beginLocked(enrollment.plan)
         }
         runner.run(binding)
@@ -589,10 +661,24 @@ public class E2eeManager internal constructor(
         }
     }
 
+    /** 開始前的鎖內核對：一般草稿看已發布的帳號；「直接啟用加密」重新核對同一個暫停狀態與政策。 */
+    private suspend fun requireStartStillHolds(enrollment: E2eeEnrollment) {
+        val suspectedStart = enrollment.suspectedStart
+        if (suspectedStart != null) {
+            val status = requireEncryptedStart(suspectedStart, enrollment.mode).status
+            requireDraftCurrent(enrollment.plan, status.encryption, status.epoch)
+            return
+        }
+        val current = refreshLocked()
+        // Suspected: the published account is still the old one, so the draft's starting point alone would not stop it.
+        if (current is E2eeState.DowngradeSuspected) throw E2eeStateException(current, "Cannot change encryption while $current")
+        requireDraftCurrent(enrollment.plan, runtime.encryption, runtime.serverEpoch)
+    }
+
     /** 帳號仍在草稿的起點（模式與 epoch）嗎：不是（別台改過）就不存金鑰也不呼叫伺服器。 */
-    private fun requireDraftCurrent(plan: TransitionPlan) {
-        if (runtime.encryption != plan.from || runtime.serverEpoch != plan.fromEpoch) {
-            throw EpochConflictException("The account moved to epoch ${runtime.serverEpoch}; start the change again", runtime.serverEpoch)
+    private fun requireDraftCurrent(plan: TransitionPlan, encryption: String, epoch: Long) {
+        if (encryption != plan.from || epoch != plan.fromEpoch) {
+            throw EpochConflictException("The account moved to epoch $epoch; start the change again", epoch)
         }
     }
 
@@ -667,6 +753,8 @@ public class E2eeManager internal constructor(
     /** 重設的請求；結果不明（取消、網路、伺服器錯誤、讀不懂的回應）時，不信任原來的狀態：暫停並重讀。 */
     private suspend fun resetOnServer(binding: SyncBinding, fromEpoch: Long): WireTransitionResult {
         var settled = false
+        // Written before it is sent: a lost answer is still recognised as this device's own reset.
+        pin.noteReset(binding.serverUrl, binding.userId, fromEpoch)
         try {
             val result = tokens.authed(binding.generation) { api.e2eeReset(binding.serverUrl, it, fromEpoch) }
             requireResetAnswer(result, binding, fromEpoch)
@@ -675,6 +763,7 @@ public class E2eeManager internal constructor(
         } catch (failure: SyncApiException) {
             // A definite refusal (4xx) changed nothing; anything else may have been applied.
             settled = !outcomeUnknown(failure)
+            if (settled) pin.clearReset()
             throw failure
         } finally {
             if (!settled) leaveUnknown()
@@ -694,6 +783,7 @@ public class E2eeManager internal constructor(
     private suspend fun forgetAfterReset(binding: SyncBinding, result: WireTransitionResult) {
         var done = false
         try {
+            pin.accept(binding.serverUrl, binding.userId, result.encryption)
             keyStore.removeActiveUpTo(binding.serverUrl, binding.userId, result.epoch)
             runner.onReset(binding.serverUrl, binding.userId)
             refreshLocked()
@@ -717,9 +807,12 @@ public class E2eeManager internal constructor(
     @OptIn(ExperimentalUuidApi::class)
     private fun newTransitionId(): String = Uuid.random().toString()
 
-    private fun buildEnrollment(mode: E2eeMode, passphrase: String?): E2eeEnrollment {
+    /** 草稿的起點：帳號目前的模式與 epoch。 */
+    private class DraftSource(val encryption: String, val epoch: Long, val suspectedStart: E2eeState.DowngradeSuspected? = null)
+
+    private fun buildEnrollment(mode: E2eeMode, passphrase: String?, source: DraftSource = DraftSource(runtime.encryption, runtime.serverEpoch)): E2eeEnrollment {
         val userId = requireUserId()
-        val fromEpoch = runtime.serverEpoch
+        val fromEpoch = source.epoch
         val epoch = fromEpoch + 1
         val amk = SodiumPrimitives.randomBytes(E2ee.KEY_BYTES)
         val rk = RecoveryKey.generate()
@@ -730,8 +823,8 @@ public class E2eeManager internal constructor(
             wraps += wrapMaker.wrapWith(kWrap, amk, userId, epoch, E2ee.WRAP_TYPE_RECOVERY, wrapMaker.newWrapId(), null, null)
             if (!passphrase.isNullOrEmpty()) wraps += wrapMaker.passphraseWrap(passphrase, amk, userId, epoch)
             val keyring = Keyring(epoch = epoch, mode = mode.wire, check = E2ee.check(amk, userId, epoch), wraps = wraps)
-            val plan = TransitionPlan(newTransitionId(), TransitionStep(runtime.encryption, fromEpoch, mode.wire), keyring, amk, SyncBinding.capture(context, tokens))
-            return E2eeEnrollment(mode, RecoveryKey.encode(rk), plan).also { handedOver = true }
+            val plan = TransitionPlan(newTransitionId(), TransitionStep(source.encryption, fromEpoch, mode.wire), keyring, amk, SyncBinding.capture(context, tokens))
+            return E2eeEnrollment(mode, RecoveryKey.encode(rk), plan, source.suspectedStart).also { handedOver = true }
         } finally {
             SodiumPrimitives.destroy(rk)
             SodiumPrimitives.destroy(kWrap)
@@ -795,17 +888,6 @@ public class E2eeManager internal constructor(
                 ?: throw E2eeUnlockException(E2eeUnlockFailure.NoSuchWrap)
             val amk = E2ee.unlock(kPrf, wrap, userId, keyring) ?: throw E2eeUnlockException(E2eeUnlockFailure.WrongKey)
             completeUnlock(amk)
-        }
-    }
-
-    /** 裝置轉移取得的 AMK：以 keyring 的驗證碼確認無誤後解鎖。 */
-    public suspend fun unlockWithAmkFromHandoff(amk: ByteArray) {
-        locked {
-            val (keyring, userId) = lockedKeyring()
-            if (amk.size != E2ee.KEY_BYTES || E2ee.check(amk, userId, keyring.epoch) != keyring.check) {
-                throw E2eeUnlockException(E2eeUnlockFailure.InvalidHandoff)
-            }
-            completeUnlock(amk.copyOf())
         }
     }
 
@@ -996,66 +1078,31 @@ public class E2eeManager internal constructor(
 
     // ---- 裝置轉移 -------------------------------------------------------------------------------
 
-    /** 新裝置：產生一次性金鑰對並把公鑰放進 handoff 信箱。把 [E2eeHandoffRequest.sas] 顯示給使用者比對。 */
-    public suspend fun requestHandoff(): E2eeHandoffRequest {
-        SodiumPrimitives.initialize()
-        val keys = E2ee.newDeviceKeyPair()
-        // The private key belongs to the caller only once the request is handed over: any failure or cancellation before wipes it.
-        var handedOver = false
-        try {
-            val created = tokens.withSession { url, token -> api.createHandoff(url, token, Base64Url.encode(keys.publicKey)) }
-            // 伺服器給的 sas 只供預覽，用戶端自己重算。
-            return E2eeHandoffRequest(created.id, E2ee.sas(keys.publicKey), created.expiresAt?.content, keys.publicKey, keys.privateKey)
-                .also { handedOver = true }
-        } finally {
-            if (!handedOver) SodiumPrimitives.destroy(keys.privateKey)
-        }
+    /** 新裝置：建立轉移請求（只送承諾）。之後輪詢 [checkHandoff]。 */
+    public suspend fun requestHandoff(): E2eeHandoffSession = handoffs.request()
+
+    /** 舊裝置：列出還沒有人回應的請求。 */
+    public suspend fun pendingHandoffs(): List<E2eeHandoffOffer> = handoffs.pending()
+
+    /** 舊裝置：使用者選了一個請求。之後輪詢 [checkHandoff]。 */
+    public suspend fun respondHandoff(offer: E2eeHandoffOffer): E2eeHandoffSession = handoffs.respond(offer)
+
+    /** 兩端：問一次信箱並往前走一步。回傳 [E2eeHandoffStatus.Compare] 時顯示 6 位數。 */
+    public suspend fun checkHandoff(session: E2eeHandoffSession): E2eeHandoffStatus = handoffs.check(session)
+
+    /**
+     * 兩端：使用者按了「數字一致」。舊裝置此時才送出 AMK；新裝置此時（或之後收到時）才解開它並解鎖。
+     */
+    public suspend fun confirmHandoff(session: E2eeHandoffSession): E2eeHandoffStatus = handoffs.confirm(session)
+
+    /** 兩端：使用者按了「不一致」或取消。 */
+    public suspend fun cancelHandoff(session: E2eeHandoffSession) {
+        handoffs.cancel(session)
     }
 
-    /** 新裝置：問一次信箱。舊裝置交付後，這裡解開、驗證 AMK 並解鎖。 */
-    public suspend fun checkHandoff(request: E2eeHandoffRequest): E2eeHandoffStatus {
-        val poll = tokens.withSession { url, token -> api.pollHandoff(url, token, request.id) }
-        val sealed = poll.sealed
-        return when {
-            poll.status == "expired" -> {
-                SodiumPrimitives.destroy(request.privateKey)
-                E2eeHandoffStatus.Expired
-            }
-            poll.status != "delivered" || sealed == null -> E2eeHandoffStatus.Pending
-            else -> {
-                locked {
-                    try {
-                        val (keyring, userId) = lockedKeyring()
-                        val amk = E2ee.openHandoff(sealed, request.publicKey, request.privateKey, HandoffBinding(userId, keyring.epoch, keyring.check))
-                            ?: throw E2eeUnlockException(E2eeUnlockFailure.InvalidHandoff)
-                        completeUnlock(amk)
-                    } finally {
-                        SodiumPrimitives.destroy(request.privateKey)
-                    }
-                }
-                E2eeHandoffStatus.Unlocked
-            }
-        }
-    }
-
-    /** 舊裝置：列出待處理的請求。 */
-    public suspend fun pendingHandoffs(): List<E2eeHandoffOffer> {
-        SodiumPrimitives.initialize()
-        return tokens.withSession { url, token -> api.listHandoffs(url, token) }.mapNotNull { offer ->
-            val key = Base64Url.decode(offer.publicKey)?.takeIf { it.size == E2ee.KEY_BYTES } ?: return@mapNotNull null
-            E2eeHandoffOffer(offer.id, offer.publicKey, offer.deviceName, E2ee.sas(key), offer.createdAt?.content, offer.expiresAt?.content)
-        }
-    }
-
-    /** 舊裝置：使用者確認 SAS 一致後，把 AMK 封給新裝置。 */
-    public suspend fun approveHandoff(offer: E2eeHandoffOffer) {
-        SodiumPrimitives.initialize()
-        val cipher = runtime.cipher?.takeIf { runtime.state.value is E2eeState.Unlocked }
-            ?: throw E2eeStateException(runtime.state.value, "Handing the key over needs an unlocked account")
-        val npk = Base64Url.decode(offer.publicKey)?.takeIf { it.size == E2ee.KEY_BYTES }
-            ?: throw E2eeUnlockException(E2eeUnlockFailure.InvalidHandoff)
-        val sealed = withAmk(cipher) { amk -> E2ee.sealHandoff(cipher.userId, cipher.epoch, amk, npk) }
-        tokens.withSession { url, token -> api.deliverHandoff(url, token, offer.id, sealed) }
+    /** 兩端：畫面關掉了。 */
+    public fun abandonHandoff(session: E2eeHandoffSession) {
+        handoffs.abandon(session)
     }
 
     // ---- 揭露（盲化帳號的社群功能） ---------------------------------------------------------------
@@ -1100,8 +1147,15 @@ public class E2eeManager internal constructor(
             }
         }
         requireSignIn(generation)
+        // A suspected downgrade sends nothing, the social writes (which name the work) included.
+        (runtime.state.value as? E2eeState.DowngradeSuspected)?.let { throw E2eeSyncPausedException(it) }
         if (runtime.encryption != E2eeMode.Blinded.wire) return SocialRequirement.None
         return if (policy.value?.social == E2eePolicy.SocialPolicy.Disabled) SocialRequirement.Disabled else SocialRequirement.Disclose
+    }
+
+    /** [socialRequirement] for a send that is itself the disclosure: only a paused account or an instance with social off stops it. */
+    private suspend fun requireSocialAllowed(generation: Long) {
+        if (socialRequirement(generation) == SocialRequirement.Disabled) throw E2eeSocialDisabledException(SOCIAL_DISABLED)
     }
 
     /** 盲化帳號分享或評論前：作品已揭露就放行，否則要有使用者確認（[confirm]）才揭露，沒有就丟 [DisclosureRequiredException]。 */
@@ -1133,6 +1187,7 @@ public class E2eeManager internal constructor(
 
     private companion object {
         const val MAX_LABEL = 64
+        const val SOCIAL_DISABLED = "This instance turned sharing and reviews off for encrypted accounts"
         val HTTP_SUCCESS = 200..299
         const val HTTP_OK_STATUS = 200
         const val HTTP_REQUEST_TIMEOUT = 408

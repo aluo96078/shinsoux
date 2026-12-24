@@ -1,5 +1,7 @@
 package dev.shinsou.kmp.plugin.browse
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.contract.diagnosticUrl
 import dev.shinsou.kmp.domain.model.decodeExtensionLibraryPublicationUrl
@@ -63,7 +65,15 @@ public class RepositoryPluginCoordinator(
     ChapterPageProvider,
     DownloadPageFetcher {
 
+    /** Serialises what writes library rows; never held across a source request. */
     private val mutationMutex = Mutex()
+
+    /**
+     * One lock per title, held over its source requests and their commit: two updates of one title
+     * run one after the other, other titles do not wait. Order: title, [mutationMutex], repository.
+     */
+    private val titleLocks = mutableMapOf<Long, Mutex>()
+    private val titleLocksGuard = Mutex()
     private var downloads: ChapterDownloads? = null
 
     public fun attachDownloads(value: ChapterDownloads) {
@@ -110,7 +120,7 @@ public class RepositoryPluginCoordinator(
     }
 
     override suspend fun refreshManga(mangaId: Long): Unit = withContext(defaultDispatcher) {
-        mutationMutex.withLock {
+        withTitleLock(mangaId) {
             val manga = repository.currentSnapshot.mangas.firstOrNull { it.id == mangaId }
                 ?: throw IllegalArgumentException("Unknown manga: $mangaId")
             val source = loadedSource(manga.source)
@@ -119,9 +129,18 @@ public class RepositoryPluginCoordinator(
             // unnecessary half-loaded UI, this prevents cancellation between details and chapters
             // from leaving an initialized title with an empty chapter list.
             val remoteChapters = source.getChapterList(details)
-            refreshMangaLocked(mangaId, source, details, remoteChapters)
+            mutationMutex.withLock {
+                // The package may have been removed or updated while it was being asked.
+                check(manager.source(manga.source) === source) {
+                    "The source changed while the title was being refreshed; nothing was written"
+                }
+                commitRefresh(manga, source, details, remoteChapters)
+            }
         }
     }
+
+    private suspend fun <T> withTitleLock(mangaId: Long, block: suspend () -> T): T =
+        titleLocksGuard.withLock { titleLocks.getOrPut(mangaId, ::Mutex) }.withLock { block() }
 
     /**
      * The source [sourceId] once it is loaded: a title or chapter restored at launch can be asked
@@ -201,6 +220,9 @@ public class RepositoryPluginCoordinator(
         repository.clearCompletedDownloads()
     }
 
+    private val noPause = MutableStateFlow(false)
+    override val downloadsPaused: StateFlow<Boolean> get() = downloads?.paused ?: noPause
+
     override suspend fun pauseDownloads(paused: Boolean) {
         requireDownloads().pauseAll(paused)
     }
@@ -267,7 +289,7 @@ public class RepositoryPluginCoordinator(
         target: BrowseManga,
         guardCommit: suspend (commit: suspend () -> Unit) -> Unit,
     ): Unit =
-        mutationMutex.withLock {
+        withTitleLock(mangaId) {
             val snapshot = repository.currentSnapshot
             val manga = snapshot.mangas.firstOrNull { it.id == mangaId }
                 ?: throw IllegalArgumentException("Unknown manga: $mangaId")
@@ -283,36 +305,42 @@ public class RepositoryPluginCoordinator(
             val remoteChapters = targetSource.getMigrationChapterList(details)
             check(remoteChapters.isNotEmpty()) { "The target source returned no chapters" }
 
-            val oldChapters = snapshot.chapters.filter { it.mangaId == mangaId }
-            val claimedIds = mutableSetOf<Long>()
-            val migrated = remoteChapters.mapIndexed { order, remote ->
-                val match = oldChapters.firstOrNull { old ->
-                    old.id !in claimedIds && when {
-                        remote.chapterNumber >= 0 && old.chapterNumber >= 0 ->
-                            remote.chapterNumber == old.chapterNumber && remote.scanlator == old.scanlator
-                        else -> remote.name.equals(old.name, ignoreCase = true)
-                    }
-                }
-                match?.id?.let(claimedIds::add)
-                remote.toDomain(mangaId, newestFirstSourceOrder(order, remoteChapters.size), now(), match)
-            }
-
             // The target may have been disabled (or removed) while its chapters were read: the guard
             // re-checks that and keeps it from changing until the single-transaction commit is done.
-            // Lock order: mutationMutex -> (guard's) operationMutex -> repository mutex.
+            // Lock order: title lock -> mutationMutex -> (guard's) operationMutex -> repository mutex.
             // Also: the target must still be the same loaded source (not uninstalled, not replaced
             // by another package) when the write happens; the enabled flag alone can outlive it.
-            guardCommit {
-                check(manager.source(target.sourceId) === targetSource) {
-                    "The target source is no longer installed; nothing was changed"
+            mutationMutex.withLock {
+                guardCommit {
+                    check(manager.source(target.sourceId) === targetSource) {
+                        "The target source is no longer installed; nothing was changed"
+                    }
+                    // Planned from the rows as they are now, not as they were before the source was asked.
+                    val latest = repository.currentSnapshot
+                    check(latest.mangas.any { it.id == mangaId && it.source == manga.source && it.url == manga.url }) {
+                        "The title changed while it was being migrated; nothing was changed"
+                    }
+                    val oldChapters = latest.chapters.filter { it.mangaId == mangaId }
+                    val claimedIds = mutableSetOf<Long>()
+                    val migrated = remoteChapters.mapIndexed { order, remote ->
+                        val match = oldChapters.firstOrNull { old ->
+                            old.id !in claimedIds && when {
+                                remote.chapterNumber >= 0 && old.chapterNumber >= 0 ->
+                                    remote.chapterNumber == old.chapterNumber && remote.scanlator == old.scanlator
+                                else -> remote.name.equals(old.name, ignoreCase = true)
+                            }
+                        }
+                        match?.id?.let(claimedIds::add)
+                        remote.toDomain(mangaId, newestFirstSourceOrder(order, remoteChapters.size), now(), match)
+                    }
+                    repository.replaceMangaWithChapters(
+                        mangaId = mangaId,
+                        expectedSource = manga.source,
+                        transform = { current -> details.merging(current, targetSource.id, now()) },
+                        chapters = migrated,
+                        removedChapterIds = oldChapters.filterNot { it.id in claimedIds }.map { it.id },
+                    )
                 }
-                repository.replaceMangaWithChapters(
-                    mangaId = mangaId,
-                    expectedSource = manga.source,
-                    transform = { latest -> details.merging(latest, targetSource.id, now()) },
-                    chapters = migrated,
-                    removedChapterIds = oldChapters.filterNot { it.id in claimedIds }.map { it.id },
-                )
             }
         }
 
@@ -339,30 +367,33 @@ public class RepositoryPluginCoordinator(
         }
     }
 
-    private suspend fun refreshMangaLocked(
-        mangaId: Long,
+    private suspend fun commitRefresh(
+        requested: Manga,
         source: CatalogueSource,
         details: SManga,
         remoteChapters: List<SChapter>,
     ) {
-        val before = repository.currentSnapshot
-        if (before.mangas.none { it.id == mangaId }) {
-            throw IllegalArgumentException("Unknown manga: $mangaId")
-        }
-        val knownUrls = before.chapters.filter { it.mangaId == mangaId }.associateBy(Chapter::url)
         val fetchedAt = now()
-        val refreshedManga = repository.updateManga(mangaId) { latest ->
-            details.merging(latest, source.id, fetchedAt).copy(
-                dateAdded = latest.dateAdded.takeIf { it > 0 } ?: fetchedAt,
-            )
+        var knownUrls = emptySet<String>()
+        val (refreshedManga, saved) = repository.mergeFetchedManga(
+            mangaId = requested.id,
+            expectedSource = requested.source,
+            expectedUrl = requested.url,
+            transform = { latest ->
+                details.merging(latest, source.id, fetchedAt).copy(
+                    dateAdded = latest.dateAdded.takeIf { it > 0 } ?: fetchedAt,
+                )
+            },
+        ) { current ->
+            val known = current.associateBy(Chapter::url)
+            knownUrls = known.keys
+            remoteChapters.mapIndexed { order, remote ->
+                remote.toDomain(requested.id, newestFirstSourceOrder(order, remoteChapters.size), fetchedAt, known[remote.url])
+            }
         }
-        val chapters = remoteChapters.mapIndexed { order, remote ->
-            remote.toDomain(mangaId, newestFirstSourceOrder(order, remoteChapters.size), fetchedAt, knownUrls[remote.url])
-        }
-        val saved = repository.upsertChapters(chapters)
         if (refreshedManga.favorite) {
             saved.filter { it.url !in knownUrls }.forEach { chapter ->
-                repository.upsertUpdate(LibraryUpdate(mangaId, chapter.id, fetchedAt))
+                repository.upsertUpdate(LibraryUpdate(requested.id, chapter.id, fetchedAt))
             }
         }
     }

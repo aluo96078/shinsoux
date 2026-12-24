@@ -38,9 +38,15 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -76,6 +82,32 @@ public class ShinsouRepository(
 
     private val replacements = kotlin.concurrent.atomics.AtomicLong(0L)
 
+    private val wholeReplacement = MutableStateFlow(0L)
+
+    /**
+     * The revision the last restore, reset or import was published at (0: none). Set just before that
+     * snapshot is published: whatever was derived from an older one may name rows that now are others.
+     */
+    public val wholeReplacementRevision: StateFlow<Long> = wholeReplacement.asStateFlow()
+
+    private class LibraryMemo(val inputs: LibraryInputs, val items: List<LibraryItem>, val revision: Long)
+
+    private val libraryMemo = kotlin.concurrent.atomics.AtomicReference<LibraryMemo?>(null)
+
+    /** Set by the download manager; every change that can re-point or drop downloads goes through it. */
+    @kotlin.concurrent.Volatile
+    public var downloadBarrier: DownloadChangeBarrier? = null
+
+    private suspend fun <T : Any> guardingDownloads(
+        requested: AppSnapshot?,
+        mangaId: Long?,
+        change: SnapshotChange,
+        commit: suspend () -> T?,
+    ): T? {
+        val barrier = downloadBarrier ?: return commit()
+        return barrier.around(requested, mangaId, change, commit)
+    }
+
     /**
      * How many times the whole snapshot was replaced (a backup restore, a sync catch-up). A
      * replacement can give a row's id and URL to another title, so a caller that remembers a row
@@ -101,11 +133,13 @@ public class ShinsouRepository(
 
     public fun exportSnapshot(): String = AppSnapshotJson.encode(snapshot.value)
 
-    public suspend fun importSnapshot(encoded: String): AppSnapshot = replaceSnapshot(decodeSnapshot(encoded))
+    /** Restores a plain snapshot file; what belongs to this device stays ([keepingDeviceState]). */
+    public suspend fun importSnapshot(encoded: String): AppSnapshot =
+        replaceSnapshot(decodeSnapshot(encoded).keepingDeviceState(currentSnapshot))
 
     /** Explicit bulk replacement whose synced portion must be published to every v2 device. */
     internal suspend fun importSnapshotAcrossSyncedDevices(encoded: String): AppSnapshot =
-        replaceSnapshotAcrossSyncedDevices(decodeSnapshot(encoded))
+        replaceSnapshotAcrossSyncedDevices(decodeSnapshot(encoded).keepingDeviceState(currentSnapshot))
 
     public suspend fun replaceSnapshot(imported: AppSnapshot): AppSnapshot = replaceSnapshot(
         imported = imported,
@@ -167,6 +201,15 @@ public class ShinsouRepository(
         notifyMutationObserver: Boolean,
         origin: SnapshotReplacementOrigin,
         change: SnapshotChange,
+    ): AppSnapshot = checkNotNull(
+        guardingDownloads(imported, null, change) { publishReplacement(imported, notifyMutationObserver, origin, change) },
+    )
+
+    private suspend fun publishReplacement(
+        imported: AppSnapshot,
+        notifyMutationObserver: Boolean,
+        origin: SnapshotReplacementOrigin,
+        change: SnapshotChange,
     ): AppSnapshot = mutex.withLock {
         ensurePersistenceOpen()
         val current = mutableSnapshot.value
@@ -180,6 +223,7 @@ public class ShinsouRepository(
             .validate()
         if (notifyMutationObserver) mutationObserver?.beforeCommit(current, next, change)
         replacements.addAndFetch(1L)
+        announceWholeReplacement(next, change)
         mutableSnapshot.value = next
         persistence?.enqueue(next)
         if (notifyMutationObserver) mutationObserver?.afterCommit(current, next, change)
@@ -240,6 +284,16 @@ public class ShinsouRepository(
         origin: SnapshotReplacementOrigin,
         change: SnapshotChange,
         onPublish: suspend () -> Unit = {},
+    ): AppSnapshot? = guardingDownloads(imported, null, change) {
+        publishReplacementIfRevision(expectedRevision, imported, origin, change, onPublish)
+    }
+
+    private suspend fun publishReplacementIfRevision(
+        expectedRevision: Long,
+        imported: AppSnapshot,
+        origin: SnapshotReplacementOrigin,
+        change: SnapshotChange,
+        onPublish: suspend () -> Unit,
     ): AppSnapshot? = mutex.withLock {
         ensurePersistenceOpen()
         val current = mutableSnapshot.value
@@ -257,6 +311,7 @@ public class ShinsouRepository(
         if (notifyMutationObserver) mutationObserver?.beforeCommit(current, next, change)
         onPublish()
         replacements.addAndFetch(1L)
+        announceWholeReplacement(next, change)
         mutableSnapshot.value = next
         persistence?.enqueue(next)
         if (notifyMutationObserver) mutationObserver?.afterCommit(current, next, change)
@@ -265,6 +320,10 @@ public class ShinsouRepository(
         }
         if (notifyMutationObserver) durableWithoutStorage(next)
         next
+    }
+
+    private fun announceWholeReplacement(next: AppSnapshot, change: SnapshotChange) {
+        if (change == SnapshotChange.WHOLE_REPLACEMENT) wholeReplacement.value = next.revision
     }
 
     public suspend fun reset(): AppSnapshot = replaceSnapshot(AppSnapshot())
@@ -300,7 +359,20 @@ public class ShinsouRepository(
         }
     }
 
-    public suspend fun upsertManga(manga: Manga): Manga = mutate { state -> upsertMangaIn(state, manga) }
+    public suspend fun upsertManga(manga: Manga): Manga {
+        val existing = currentSnapshot.mangas.firstOrNull { it.id == manga.id }
+        return if (existing != null && existing.movesTo(manga)) {
+            changingTitle(manga.id) { state -> upsertMangaIn(state, manga) }
+        } else {
+            mutate { state -> upsertMangaIn(state, manga) }
+        }
+    }
+
+    /** Whether [next] names another source or URL, which is what downloaded files are matched by. */
+    private fun Manga.movesTo(next: Manga): Boolean = source != next.source || url != next.url
+
+    private suspend fun <T : Any> changingTitle(mangaId: Long, block: (AppSnapshot) -> Mutation<T>): T =
+        checkNotNull(guardingDownloads(null, mangaId, SnapshotChange.EDIT) { mutate(block) })
 
     private fun upsertMangaIn(state: AppSnapshot, manga: Manga): Mutation<Manga> {
         val existingIndex = when {
@@ -560,11 +632,15 @@ public class ShinsouRepository(
     }
 
     /** Apply a read-modify-write manga update while holding the repository mutex. */
-    public suspend fun updateManga(mangaId: Long, transform: (Manga) -> Manga): Manga = mutate { state ->
-        val index = state.mangas.indexOfFirst { it.id == mangaId }
-        if (index < 0) missing("Manga", mangaId)
-        val current = state.mangas[index]
-        replaceMangaAt(state, index, transform(current).copy(id = current.id))
+    public suspend fun updateManga(mangaId: Long, transform: (Manga) -> Manga): Manga {
+        val block = { state: AppSnapshot ->
+            val index = state.mangas.indexOfFirst { it.id == mangaId }
+            if (index < 0) missing("Manga", mangaId)
+            val current = state.mangas[index]
+            replaceMangaAt(state, index, transform(current).copy(id = current.id))
+        }
+        val before = currentSnapshot.mangas.firstOrNull { it.id == mangaId }
+        return if (before != null && before.movesTo(transform(before))) changingTitle(mangaId, block) else mutate(block)
     }
 
     /**
@@ -645,7 +721,7 @@ public class ShinsouRepository(
         transform: (Manga) -> Manga,
         chapters: List<Chapter>,
         removedChapterIds: Collection<Long>,
-    ): Manga = mutate { state ->
+    ): Manga = changingTitle(mangaId) { state ->
         val index = state.mangas.indexOfFirst { it.id == mangaId }
         if (index < 0) missing("Manga", mangaId)
         val current = state.mangas[index]
@@ -691,6 +767,35 @@ public class ShinsouRepository(
             ),
             rebound.result,
         )
+    }
+
+    /**
+     * Writes what a source answered for a title, in one commit over the rows as they are now:
+     * [transform] rewrites the title's row and [chapters] is given its current chapters, so reading
+     * progress, bookmarks and library membership changed while the source was being asked are kept.
+     * Refused when the title is gone or no longer has [expectedSource] and [expectedUrl].
+     */
+    public suspend fun mergeFetchedManga(
+        mangaId: Long,
+        expectedSource: Long,
+        expectedUrl: String,
+        transform: (Manga) -> Manga,
+        chapters: (current: List<Chapter>) -> List<Chapter>,
+    ): Pair<Manga, List<Chapter>> {
+        val block = { state: AppSnapshot ->
+            val index = state.mangas.indexOfFirst { it.id == mangaId }
+            if (index < 0) missing("Manga", mangaId)
+            val current = state.mangas[index]
+            if (current.source != expectedSource || current.url != expectedUrl) {
+                throw RepositoryConstraintException("Manga $mangaId changed while it was being refreshed")
+            }
+            val rebound = replaceMangaAt(state, index, transform(current).copy(id = current.id))
+            val upserted = upsertChaptersIn(rebound.snapshot, chapters(state.chapters.filter { it.mangaId == mangaId }))
+            Mutation(upserted.snapshot, rebound.result to upserted.result)
+        }
+        // An answer that moves the title to another URL takes its downloads along, as in [updateManga].
+        val before = currentSnapshot.mangas.firstOrNull { it.id == mangaId }
+        return if (before != null && before.movesTo(transform(before))) changingTitle(mangaId, block) else mutate(block)
     }
 
     private fun upsertChaptersIn(state: AppSnapshot, chapters: List<Chapter>): Mutation<List<Chapter>> {
@@ -879,15 +984,94 @@ public class ShinsouRepository(
             val known = state.categories.mapTo(mutableSetOf()) { it.id }
             val unknown = normalizedIds.firstOrNull { it !in known }
             if (unknown != null) missing("Category", unknown)
-            val categoryOrder = state.categories
-                .sortedWith(compareBy<Category> { it.sort }.thenBy { it.id })
-                .mapIndexed { index, category -> category.id to index }
-                .toMap()
-            val resolvedIds = normalizedIds.sortedWith(
-                compareBy<Long> { categoryOrder[it] ?: Int.MAX_VALUE }.thenBy { it },
+            Mutation(state.withCategoriesOf(setOf(mangaId), normalizedIds), Unit)
+        }
+    }
+
+    /** Puts every title of [mangaIds] on the shelves [categoryIds], in the shelves' display order. */
+    private fun AppSnapshot.withCategoriesOf(mangaIds: Set<Long>, categoryIds: Collection<Long>): AppSnapshot {
+        val categoryOrder = categories
+            .sortedWith(compareBy<Category> { it.sort }.thenBy { it.id })
+            .mapIndexed { index, category -> category.id to index }
+            .toMap()
+        val resolvedIds = categoryIds.sortedWith(compareBy<Long> { categoryOrder[it] ?: Int.MAX_VALUE }.thenBy { it })
+        val retained = mangaCategories.filterNot { it.mangaId in mangaIds }
+        val added = mangaIds.flatMap { mangaId -> resolvedIds.map { MangaCategory(mangaId, it) } }
+        return copy(mangaCategories = retained + added)
+    }
+
+    // What a list shown on screen asks for. Its rows may be of an older state, and ids are handed
+    // out again after a replacement: each call acts only on the rows that still are the titles shown
+    // ([rowsStillShowing]), decided in the same commit, and skips the others without failing.
+
+    /** [setMangaCategories] for [displayed]; nothing changes when one of [categoryIds] is gone. */
+    public suspend fun setCategoriesOfShownTitles(displayed: Collection<Manga>, categoryIds: Collection<Long>) {
+        mutateIf { state ->
+            val ids = state.rowsStillShowing(displayed).mapTo(linkedSetOf()) { it.id }
+            val wanted = normalizeMangaCategorySelection(categoryIds)
+            val known = state.categories.mapTo(mutableSetOf()) { it.id }
+            if (ids.isEmpty() || !known.containsAll(wanted)) return@mutateIf null
+            Mutation(state.withCategoriesOf(ids, wanted), Unit)
+        }
+    }
+
+    /**
+     * Takes [displayed] out of the library; the rows it acted on, as they were before. With
+     * [keepDownloaded], a title that has a queued or finished download stays in it.
+     */
+    public suspend fun unfavoriteShownTitles(
+        displayed: Collection<Manga>,
+        modifiedAt: Long = Clock.System.now().toEpochMilliseconds(),
+        keepDownloaded: Boolean = false,
+    ): List<Manga> = mutateIf { state ->
+        val downloaded = if (keepDownloaded) state.downloadQueue.mapTo(mutableSetOf()) { it.mangaId } else emptySet<Long>()
+        val shown = state.rowsStillShowing(displayed).filterNot { it.id in downloaded }
+        if (shown.isEmpty()) return@mutateIf null
+        val next = shown.fold(state) { acc, current ->
+            val updated = if (current.favorite) {
+                current.copy(favorite = false).withFavoriteMutationMetadata(current, modifiedAt)
+            } else {
+                current
+            }
+            replaceMangaAt(acc, acc.mangas.indexOfFirst { it.id == current.id }, updated).snapshot
+        }
+        Mutation(next, shown)
+    }.orEmpty()
+
+    /** Marks every chapter of [displayed] read; the ids of those chapters. */
+    public suspend fun markShownTitlesRead(displayed: Collection<Manga>): Set<Long> = mutateIf { state ->
+        val mangaIds = state.rowsStillShowing(displayed).mapTo(mutableSetOf()) { it.id }
+        val patch = ChapterPatch(read = true)
+        val changed = state.chapters.filter { it.mangaId in mangaIds }.associate { it.id to it.applying(patch) }
+        if (changed.isEmpty()) return@mutateIf null
+        changed.values.forEach(::validateChapter)
+        val next = state.copy(
+            chapters = state.chapters.map { changed[it.id] ?: it },
+            histories = state.histories.fittingPages(changed.mapValues { it.value.lastPageRead }),
+        )
+        Mutation(next, changed.keys.toSet())
+    }.orEmpty()
+
+    /** Patches those of [shown] that are still the rows shown, each by what it showed; their ids. */
+    public suspend fun patchShownChapters(shown: Collection<ShownChapter>, patch: (Chapter) -> ChapterPatch): Set<Long> =
+        mutateIf { state ->
+            val patches = state.chaptersStillShowing(shown).associate { it.chapter.id to patch(it.chapter) }
+            val changed = state.chapters.mapNotNull { chapter -> patches[chapter.id]?.let { chapter.applying(it) } }
+                .associateBy { it.id }
+            if (changed.isEmpty()) return@mutateIf null
+            changed.values.forEach(::validateChapter)
+            val next = state.copy(
+                chapters = state.chapters.map { changed[it.id] ?: it },
+                histories = state.histories.fittingPages(changed.mapValues { it.value.lastPageRead }),
             )
-            val retained = state.mangaCategories.filterNot { it.mangaId == mangaId }
-            Mutation(state.copy(mangaCategories = retained + resolvedIds.map { MangaCategory(mangaId, it) }), Unit)
+            Mutation(next, changed.keys.toSet())
+        }.orEmpty()
+
+    /** [deleteHistory] of [shown], unless its id names another chapter by now. */
+    public suspend fun deleteShownHistory(shown: ShownChapter) {
+        mutateIf { state ->
+            if (state.chaptersStillShowing(listOf(shown)).isEmpty()) return@mutateIf null
+            Mutation(state.copy(histories = state.histories.filterNot { it.chapterId == shown.chapter.id }), Unit)
         }
     }
 
@@ -1067,6 +1251,38 @@ public class ShinsouRepository(
         updatedAt: Long = 0,
         errorMessage: String? = null,
     ): DownloadQueueItem = mutate { snapshot ->
+        downloadStateMutation(snapshot, id, state, progress, downloadedPages, totalPages, updatedAt, errorMessage)
+    }
+
+    /**
+     * [setDownloadState] for work that outlived its entry (a download worker): an entry that is
+     * gone (reset, restored over, removed) is left alone and null is returned.
+     */
+    @Suppress("LongParameterList") // The parameters of [setDownloadState].
+    public suspend fun setDownloadStateIfPresent(
+        id: String,
+        state: DownloadState,
+        progress: Double? = null,
+        downloadedPages: Int? = null,
+        totalPages: Int? = null,
+        updatedAt: Long = 0,
+        errorMessage: String? = null,
+    ): DownloadQueueItem? = mutateIf { snapshot ->
+        if (snapshot.downloadQueue.none { it.id == id }) return@mutateIf null
+        downloadStateMutation(snapshot, id, state, progress, downloadedPages, totalPages, updatedAt, errorMessage)
+    }
+
+    @Suppress("LongParameterList") // The parameters of [setDownloadState].
+    private fun downloadStateMutation(
+        snapshot: AppSnapshot,
+        id: String,
+        state: DownloadState,
+        progress: Double?,
+        downloadedPages: Int?,
+        totalPages: Int?,
+        updatedAt: Long,
+        errorMessage: String?,
+    ): Mutation<DownloadQueueItem> {
         val index = snapshot.downloadQueue.indexOfFirst { it.id == id }
         if (index < 0) throw RepositoryConstraintException("Download $id does not exist")
         val current = snapshot.downloadQueue[index]
@@ -1079,11 +1295,36 @@ public class ShinsouRepository(
             errorMessage = if (state == DownloadState.ERROR) errorMessage else null,
         )
         validateDownload(updated)
-        Mutation(snapshot.copy(downloadQueue = snapshot.downloadQueue.toMutableList().apply { this[index] = updated }), updated)
+        return Mutation(snapshot.copy(downloadQueue = snapshot.downloadQueue.toMutableList().apply { this[index] = updated }), updated)
     }
 
     public suspend fun removeDownload(id: String) {
         mutate { state -> Mutation(state.copy(downloadQueue = state.downloadQueue.filterNot { it.id == id }), Unit) }
+    }
+
+    /** Runs [block] while no restore, reset or import can hand the ids out again; [block] must not do so itself. */
+    public suspend fun <T> holdingRows(block: suspend () -> T): T {
+        val barrier = downloadBarrier ?: return block()
+        return barrier.holding(block)
+    }
+
+    /**
+     * Removes [download], files included, only while its entry is still that chapter. Without a
+     * download manager there are no files, and the entry is checked and dropped in one commit.
+     */
+    public suspend fun removeShownDownload(download: ShownDownload) {
+        val barrier = downloadBarrier
+        if (barrier != null) {
+            barrier.removeShown(download.itemId, download.identity)
+            return
+        }
+        mutateIf { state ->
+            val identities = DownloadIdentities(state)
+            val item = state.downloadQueue.firstOrNull {
+                it.id == download.itemId && identities.of(it.mangaId, it.chapterId) == download.identity
+            } ?: return@mutateIf null
+            Mutation(state.copy(downloadQueue = state.downloadQueue - item), Unit)
+        }
     }
 
     public suspend fun reorderDownloads(orderedIds: List<String>) {
@@ -1174,8 +1415,28 @@ public class ShinsouRepository(
     public suspend fun updateSettings(transform: (AppSettings) -> AppSettings): AppSettings = mutate { state ->
         val updated = transform(state.settings)
         validateSettings(updated)
-        Mutation(state.copy(settings = updated), updated)
+        // Turning the proxy on or giving it another address confirms what a restore brought.
+        val confirmed = updated.advanced.proxyEnabled != state.settings.advanced.proxyEnabled ||
+            updated.advanced.proxyWorkerUrl != state.settings.advanced.proxyWorkerUrl
+        val backupState = if (confirmed) state.backupState.copy(proxyReviewRequired = false) else state.backupState
+        Mutation(state.copy(settings = updated, backupState = backupState), updated)
     }
+
+    /**
+     * Puts the proxy key kept in the protected store back into the settings, only while the settings
+     * still name the Worker [address] and hold [replacing] (both as read before the store was), and,
+     * for a key not recorded as that address's ([boundToAddress]), no restored address awaits
+     * confirmation. False when a change in between made the key not theirs.
+     */
+    public suspend fun adoptStoredProxyKey(address: String, key: String, replacing: String, boundToAddress: Boolean): Boolean =
+        mutateIf { state ->
+            val advanced = state.settings.advanced
+            val unchanged = advanced.proxyWorkerUrl.proxyAddress() == address && advanced.proxyApiKey == replacing
+            if (!unchanged || (!boundToAddress && state.backupState.proxyReviewRequired)) return@mutateIf null
+            val settings = state.settings.copy(advanced = advanced.copy(proxyApiKey = key))
+            validateSettings(settings)
+            Mutation(state.copy(settings = settings), true)
+        } ?: false
 
     public suspend fun setBackupState(backupState: BackupState): BackupState = mutate { state ->
         validateBackupState(backupState)
@@ -1210,41 +1471,40 @@ public class ShinsouRepository(
         .filter { it.mangaId == mangaId }
         .sortedBy { it.position }
 
-    public fun library(): List<LibraryManga> {
-        val state = snapshot.value
-        return state.mangas.asSequence().filter { it.favorite }.flatMap { manga ->
-            val chapters = state.chapters.filter { it.mangaId == manga.id }
-            val historyByChapter = state.histories.associateBy { it.chapterId }
-            val categoryIds = state.mangaCategories.filter { it.mangaId == manga.id }.map { it.categoryId }
-                .ifEmpty { listOf(Category.Default.id) }
-            categoryIds.asSequence().map { categoryId ->
-                LibraryManga(
-                    manga = manga,
-                    totalChapters = chapters.size,
-                    readCount = chapters.count { it.read },
-                    bookmarkCount = chapters.count { it.bookmark },
-                    latestUpload = chapters.maxOfOrNull { it.dateUpload } ?: 0,
-                    chapterFetchedAt = chapters.maxOfOrNull { it.dateFetch } ?: 0,
-                    lastRead = chapters.maxOfOrNull { historyByChapter[it.id]?.lastRead ?: 0 } ?: 0,
-                    category = categoryId,
-                )
-            }
-        }.toList()
+    public fun library(): List<LibraryManga> = snapshot.value.libraryRows()
+
+    /**
+     * The library list of [of]. The last result is kept: asked again for the same titles, chapters,
+     * history, categories, trackers and downloaded chapters it is returned as is, so a change of
+     * anything else costs nothing. Linear in the size of the snapshot; a screen calls it off the UI
+     * thread ([libraryItemsUpdates]).
+     */
+    public fun libraryItems(of: AppSnapshot = snapshot.value): List<LibraryItem> {
+        val inputs = LibraryInputs(of)
+        libraryMemo.load()?.takeIf { it.inputs.sameAs(inputs) }?.let { memo ->
+            if (of.revision > memo.revision) libraryMemo.store(LibraryMemo(inputs, memo.items, of.revision))
+            return memo.items
+        }
+        return of.buildLibraryItems(inputs.downloads).also { libraryMemo.store(LibraryMemo(inputs, it, of.revision)) }
     }
 
-    public fun libraryItems(): List<LibraryItem> {
-        val state = snapshot.value
-        val downloads = state.downloadQueue.filter { it.state == DownloadState.DOWNLOADED }.groupingBy { it.mangaId }.eachCount()
-        val trackers = state.tracks.groupBy { it.mangaId }
-        return library().map { item ->
-            LibraryItem(
-                libraryManga = item,
-                downloadCount = downloads[item.manga.id]?.toLong() ?: 0,
-                isLocal = item.manga.source == 0L,
-                trackerIds = trackers[item.manga.id].orEmpty().mapTo(linkedSetOf()) { it.trackerId },
-            )
-        }
+    /**
+     * What a screen may show before [libraryItemsUpdates] answers, without computing: the last
+     * list, unless it is an empty one of an older state (an empty library must not flash) or one from
+     * before the last restore, reset or import.
+     */
+    public fun readyLibraryItems(): List<LibraryItem>? {
+        val memo = libraryMemo.load()?.takeIf { it.revision >= wholeReplacement.value } ?: return null
+        return memo.items.takeIf { it.isNotEmpty() || memo.inputs.sameAs(LibraryInputs(snapshot.value)) }
     }
+
+    /**
+     * The library list as it changes, computed on [dispatcher] one snapshot at a time (those that
+     * arrive meanwhile are skipped but the latest), so an older result never follows a newer one.
+     */
+    public fun libraryItemsUpdates(dispatcher: CoroutineDispatcher = Dispatchers.Default): Flow<List<LibraryItem>> =
+        snapshot.filter { it.revision >= wholeReplacement.value }.map { libraryItems(it) }.distinctUntilChanged { old, new -> old === new }
+            .flowOn(dispatcher).conflate()
 
     public fun history(query: String = ""): List<HistoryItem> {
         val state = snapshot.value
@@ -1299,6 +1559,19 @@ public class ShinsouRepository(
             next: AppSnapshot,
             commitSyncJournal: suspend () -> Unit,
         ) -> T,
+    ): AtomicSnapshotMutationResult<T> = checkNotNull(
+        guardingDownloads(requested, null, change) { publishHostCommit(requested, origin, change, hostCommit) },
+    )
+
+    private suspend fun <T> publishHostCommit(
+        requested: AppSnapshot,
+        origin: SnapshotReplacementOrigin,
+        change: SnapshotChange,
+        hostCommit: suspend (
+            previous: AppSnapshot,
+            next: AppSnapshot,
+            commitSyncJournal: suspend () -> Unit,
+        ) -> T,
     ): AtomicSnapshotMutationResult<T> = mutex.withLock {
         ensurePersistenceOpen()
         val previous = mutableSnapshot.value
@@ -1336,6 +1609,7 @@ public class ShinsouRepository(
         }
         check(journalCommitted) { "The host transaction did not commit the sync journal boundary" }
         replacements.addAndFetch(1L)
+        announceWholeReplacement(next, change)
         mutableSnapshot.value = next
         persistence?.enqueue(next)
         mutationObserver?.afterCommit(previous, next, change)
@@ -1375,7 +1649,7 @@ public class ShinsouRepository(
         rewrittenChapters: List<Chapter>,
         removedChapterIds: Collection<Long>,
         isTargetDuplicate: (Manga) -> Boolean = { false },
-    ): Manga = mutate { state ->
+    ): Manga = changingTitle(mangaId) { state ->
         val index = state.mangas.indexOfFirst { it.id == mangaId }
         if (index < 0) missing("Manga", mangaId)
         val current = state.mangas[index]

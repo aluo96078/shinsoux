@@ -147,27 +147,48 @@ class E2eeVectorTest {
     }
 
     @Test
-    fun sasAndHandoff() = runTest {
+    fun handoffMatchesByteForByteAndRejectsEveryNegativeCase() = runTest {
         SodiumPrimitives.initialize()
         withVectors { v ->
-            val inputs = v.getValue("inputs").jsonObject
-            val sas = v.getValue("sas").jsonObject
-            val npk = b64(sas.str("npk"))
-            assertContentEquals(inputs.hexBytes("newDevicePublicKeyHex"), npk)
-            assertEquals(sas.str("sas"), E2ee.sas(npk))
-
+            val amk = v.getValue("inputs").jsonObject.hexBytes("amkHex")
             val handoff = v.getValue("handoff").jsonObject
             val userId = handoff.str("userId")
             val epoch = handoff.lng("epoch")
-            val amk = inputs.hexBytes("amkHex")
-            val nsk = inputs.hexBytes("newDeviceSecretKeyHex")
-            assertContentEquals(
-                amk,
-                E2ee.openHandoff(handoff.str("sealed"), npk, nsk, HandoffBinding(userId, epoch, E2ee.check(amk, userId, epoch))),
+            val npk = b64(handoff.str("npk"))
+            val rn = b64(handoff.str("rn"))
+            val opk = b64(handoff.str("opk"))
+            val ro = b64(handoff.str("ro"))
+            val nsk = handoff.hexBytes("nskHex")
+            val commitment = handoff.str("commitment")
+            assertEquals(commitment, E2ee.handoffCommitment(userId, npk, rn))
+            val transcript = requireNotNull(
+                E2ee.handoffTranscript(HandoffTranscript(handoff.str("handoffId"), userId, epoch, commitment, npk, rn, opk, ro)),
             )
-            assertNull(E2ee.openHandoff(handoff.str("sealed"), npk, nsk, HandoffBinding(userId, epoch + 1)))
-            assertNull(E2ee.openHandoff(handoff.str("sealed"), npk, nsk, HandoffBinding("x$userId", epoch)))
-            assertNull(E2ee.openHandoff(handoff.str("sealed"), inputs.hexBytes("recipientPublicKeyHex"), inputs.hexBytes("recipientSecretKeyHex"), HandoffBinding(userId, epoch)))
+            assertEquals(handoff.str("transcript"), Base64Url.encode(transcript))
+            assertEquals(handoff.str("sas"), E2ee.handoffSas(transcript))
+            val sealed = E2ee.sealHandoff(userId, epoch, transcript, amk, npk, handoff.hexBytes("oskHex"), handoff.hexBytes("nonceHex"))
+            assertEquals(handoff.str("sealed"), sealed)
+            assertContentEquals(amk, E2ee.openHandoff(sealed, userId, epoch, transcript, opk, nsk, E2ee.check(amk, userId, epoch)))
+            assertNull(E2ee.openHandoff(sealed, userId, epoch, transcript, opk, nsk, "AAAAAAAAAAAAAAAAAAAAAA"))
+
+            val commitmentFail = handoff.arr("commitmentFail").map { it.jsonObject }
+            assertEquals(5, commitmentFail.size)
+            for (case in commitmentFail) {
+                val input = HandoffTranscript(
+                    handoff.str("handoffId"), case.str("userId"), epoch, case.str("commitment"),
+                    b64(case.str("npk")), b64(case.str("rn")), opk, ro,
+                )
+                assertNull(E2ee.handoffTranscript(input), case.str("name"))
+            }
+            val openFail = handoff.arr("openFail").map { it.jsonObject }
+            assertEquals(12, openFail.size)
+            for (case in openFail) {
+                val opened = E2ee.openHandoff(
+                    case.str("sealed"), case.str("userId"), case.lng("epoch"), b64(case.str("transcript")),
+                    b64(case.str("opk")), nsk, null,
+                )
+                assertNull(opened, case.str("name"))
+            }
         }
     }
 

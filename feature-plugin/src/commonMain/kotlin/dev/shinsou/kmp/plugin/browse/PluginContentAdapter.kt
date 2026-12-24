@@ -41,6 +41,7 @@ internal class PluginContentAdapter(
     override suspend fun reorderDownloads(orderedIds: List<String>) = delegate.reorderDownloads(orderedIds)
     override suspend fun clearCompletedDownloads() = delegate.clearCompletedDownloads()
     override suspend fun pauseDownloads(paused: Boolean) = delegate.pauseDownloads(paused)
+    override val downloadsPaused: kotlinx.coroutines.flow.StateFlow<Boolean> get() = delegate.downloadsPaused
 
     override suspend fun loadReaderChapter(mangaId: Long, chapterId: Long): ReaderChapter {
         val reference = chapterResolver.resolve(mangaId, chapterId)

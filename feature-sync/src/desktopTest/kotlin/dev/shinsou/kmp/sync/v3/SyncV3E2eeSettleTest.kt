@@ -311,7 +311,7 @@ class SyncV3E2eeSettleTest {
             unlockWith(b, recovery2)
             b.service.e2ee.rotate() // epoch 3
             server.resetByOtherDevice("alice") // epoch 4, none
-            b.service.e2ee.refresh()
+            b.confirmDowngrade()
             val recovery5 = b.service.e2ee.enable(E2eeMode.Standard) // epoch 5, empty
             assertEquals(5L, server.epoch("alice"))
 
@@ -444,6 +444,8 @@ class SyncV3E2eeSettleTest {
             server.omitLastResetEpoch = false
             server.resetByOtherDevice("alice") // the server now says: a reset, after the last epoch this device decided
 
+            assertFalse(b.sync())
+            b.confirmDowngrade()
             assertTrue(b.sync())
 
             assertNull(b.store.unverified())

@@ -115,6 +115,22 @@ internal class ShinsouAppState(
     val volumeKeyPressTracker = ReaderVolumeKeyPressTracker()
     val downloadsPaused = MutableStateFlow(start.downloadsPaused)
 
+    /** The last replacement the selections were cleared for: a shell shown again does not clear them anew. */
+    private var handledReplacement = repository.wholeReplacementRevision.value
+
+    /**
+     * Runs while the shell is shown: a restore, reset or import hands the ids out again, so what was
+     * selected names nothing now.
+     */
+    suspend fun clearSelectionsOnReplacement() {
+        repository.wholeReplacementRevision.collect {
+            if (it != handledReplacement) {
+                handledReplacement = it
+                selection.resetForReplacement()
+            }
+        }
+    }
+
     /** Ends a text input on touch devices; the app keeps the keyboard focus for its shortcuts. */
     fun dismissMobileInput() = dismissInput()
 
@@ -455,20 +471,17 @@ internal class ShinsouAppState(
 
     /** The reader's favorite button: leaving the library closes the title and its reader. */
     suspend fun toggleFavoriteInReader(manga: Manga) {
-        val updated = actions.stores { repository.toggleMangaFavorite(manga.id) }
-        if (!updated.favorite) {
-            // The writes below are for [manga]; the pages close only if they still show it.
+        if (repository.currentSnapshot.mangas.any { it.id == manga.id && it.favorite }) {
+            // Downloads first: a title whose downloads stay is still in the library, to try again.
+            val removal = actions.stores { removeFromLibraryWithDownloads(repository, listOf(manga)) }
+            removal.failure?.let { throw it }
+            if (removal.removed.isEmpty()) return
+            // The writes above are for [manga]; the pages close only if they still show it.
             if (reader.state.value.categoryPickerMangaId == manga.id) reader.dismissCategoryPicker()
             navigator.closeDetailOf(manga.id)
-            withContext(environment.workDispatcher) {
-                removeDownloadsForMangas(
-                    content = appServices.content,
-                    queue = repository.currentSnapshot.downloadQueue,
-                    mangaIds = setOf(manga.id),
-                )
-            }
             if (reader.state.value.session?.mangaId == manga.id) reader.transition()
         } else {
+            actions.stores { repository.toggleMangaFavorite(manga.id) }
             val current = repository.currentSnapshot
             if (
                 shouldAskForCategoriesOnFavorite(

@@ -36,21 +36,28 @@ public data class BackgroundDownloadWork(
     val chapter: String?,
 )
 
-/** Null when no chapter is queued or downloading, so nothing needs the process kept alive. */
+/**
+ * Null when no chapter is queued or downloading, so nothing needs the process kept alive. What
+ * waits in a queue that is paused as a whole ([mangaPaused], [novelsPaused]) is not queued work:
+ * it starts only when the user resumes that queue.
+ */
 public fun backgroundDownloadStatus(
     snapshot: AppSnapshot,
     novels: List<ExtensionDownloadEntryV2>,
+    mangaPaused: Boolean = false,
+    novelsPaused: Boolean = false,
 ): BackgroundDownloadStatus? {
-    val manga = snapshot.downloadQueue.filter { it.visibleInQueue }
-    val pending = manga.count { it.state.pending() } + novels.count { it.state.pending() }
+    val manga = snapshot.downloadQueue.filter { it.visibleInQueue && !(mangaPaused && it.state == DownloadState.QUEUED) }
+    val waitingNovels = novels.filterNot { novelsPaused && it.state == DownloadState.QUEUED }
+    val pending = manga.count { it.state.pending() } + waitingNovels.count { it.state.pending() }
     if (pending == 0) return null
     val done = manga.count { it.state == DownloadState.DOWNLOADED } +
-        novels.count { it.state == DownloadState.DOWNLOADED }
+        waitingNovels.count { it.state == DownloadState.DOWNLOADED }
     val current = manga.firstOrNull { it.state == DownloadState.DOWNLOADING }?.let { item ->
         val title = snapshot.mangas.firstOrNull { it.id == item.mangaId }?.title
         val chapter = snapshot.chapters.firstOrNull { it.id == item.chapterId }?.name
         listOfNotNull(title, chapter).joinToString(" · ").ifEmpty { null }
-    } ?: novels.firstOrNull { it.state == DownloadState.DOWNLOADING }
+    } ?: waitingNovels.firstOrNull { it.state == DownloadState.DOWNLOADING }
         ?.let { "${it.publicationTitle} · ${it.unitTitle}" }
 
     // Only what the queue names: the library can be far larger than the queue.
@@ -73,7 +80,7 @@ public fun backgroundDownloadStatus(
                 ),
             )
         }
-        novels.groupBy { it.sourceKey to it.remotePublicationId }.forEach { (_, items) ->
+        waitingNovels.groupBy { it.sourceKey to it.remotePublicationId }.forEach { (_, items) ->
             add(
                 WorkTally(
                     title = items.first().publicationTitle,
@@ -115,6 +122,8 @@ private class WorkTally(val title: String, val states: List<DownloadState>, val 
 
 private fun DownloadState.pending() = this == DownloadState.QUEUED || this == DownloadState.DOWNLOADING
 
+private fun DownloadState.pendingIn(queuePaused: Boolean) = pending() && !(queuePaused && this == DownloadState.QUEUED)
+
 /**
  * Both download queues as one piece of background work, shared by every platform. A platform
  * keeps the process alive while [status] is non-null and calls [suspendForSystem] when the OS is
@@ -128,6 +137,8 @@ private fun DownloadState.pending() = this == DownloadState.QUEUED || this == Do
 public class BackgroundDownloadCoordinator(
     private val snapshot: StateFlow<AppSnapshot>,
     private val novels: StateFlow<List<ExtensionDownloadEntryV2>>,
+    private val mangaPaused: StateFlow<Boolean>,
+    private val novelsPaused: StateFlow<Boolean>,
     private val pauseManga: suspend (Set<String>) -> Unit,
     private val resumeManga: suspend (Set<String>?) -> Unit,
     private val pauseNovels: suspend (Set<String>) -> Unit,
@@ -152,14 +163,15 @@ public class BackgroundDownloadCoordinator(
      * [resumeAfterSystem] its first value already reflects the resumed work.
      */
     public val liveStatus: Flow<BackgroundDownloadStatus?> =
-        combine(snapshot, novels, ::backgroundDownloadStatus).distinctUntilChanged()
+        combine(snapshot, novels, mangaPaused, novelsPaused, ::backgroundDownloadStatus).distinctUntilChanged()
 
     /** Read straight from the queues now; for decisions that must not see a stale [status]. */
-    public fun currentStatus(): BackgroundDownloadStatus? = backgroundDownloadStatus(snapshot.value, novels.value)
+    public fun currentStatus(): BackgroundDownloadStatus? =
+        backgroundDownloadStatus(snapshot.value, novels.value, mangaPaused.value, novelsPaused.value)
 
     public val status: StateFlow<BackgroundDownloadStatus?> =
-        combine(snapshot, novels, ::backgroundDownloadStatus)
-            .stateIn(scope, SharingStarted.Eagerly, backgroundDownloadStatus(snapshot.value, novels.value))
+        combine(snapshot, novels, mangaPaused, novelsPaused, ::backgroundDownloadStatus)
+            .stateIn(scope, SharingStarted.Eagerly, currentStatus())
 
     /**
      * Pauses the queues that still have work because the system is about to stop the app.
@@ -188,8 +200,10 @@ public class BackgroundDownloadCoordinator(
 
     private suspend fun pauseRunningLocked() {
         val current = loadPausedBySystem() ?: return
-        val manga = snapshot.value.downloadQueue.filter { it.visibleInQueue && it.state.pending() }.mapTo(mutableSetOf()) { it.id }
-        val novel = novels.value.filter { it.state.pending() }.mapTo(mutableSetOf()) { it.id }
+        val manga = snapshot.value.downloadQueue
+            .filter { it.visibleInQueue && it.state.pendingIn(mangaPaused.value) }
+            .mapTo(mutableSetOf()) { it.id }
+        val novel = novels.value.filter { it.state.pendingIn(novelsPaused.value) }.mapTo(mutableSetOf()) { it.id }
         if (manga.isEmpty() && novel.isEmpty()) return
         val marked = current.copy(manga = current.manga + manga, novels = current.novels + novel)
         // Saved before pausing, and only these entries are paused: whatever is paused is always

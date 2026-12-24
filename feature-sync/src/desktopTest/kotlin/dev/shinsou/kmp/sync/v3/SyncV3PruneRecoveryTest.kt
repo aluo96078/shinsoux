@@ -34,7 +34,7 @@ class SyncV3PruneRecoveryTest {
 
     /** "The app stops" the first time the prune reaches [point] (only once: a later cycle of the same, old, service must not stop again). */
     private fun TestDevice.stopAt(point: PrunePoint) {
-        service.requestedSyncsPausedForTest = true // the old app is gone: no sync it asked for runs behind the restart
+        requestedSyncs = true // the app that starts again finishes the job with a sync of its own; the one that stopped asks for none
         var stopped = false
         service.pullerForTest.pruneFault = {
             if (it == point && !stopped) {
@@ -135,6 +135,8 @@ class SyncV3PruneRecoveryTest {
             server.resetByOtherDevice("alice") // while this device was stopped: the server's data is gone
 
             a.restart().start()
+            assertFalse(a.sync())
+            a.confirmDowngrade()
             assertTrue(a.sync())
 
             val sent = server.accountRecords("alice")[SyncKinds.LIBRARY to forgotten]

@@ -1,7 +1,7 @@
 {
   "spec": "docs/spec/e2ee.md",
   "version": 1,
-  "notes": "所有 hex 欄位為小寫十六進位；wire 字串（envelope、nonce、ct、sealed…）為 base64url 無補位。crypto_box_seal 每次加密都會用隨機臨時金鑰，因此 sealedPrf 與 handoff 只提供一筆已知密文加上收件者私鑰，其他語言只需驗證『解開』得到預期明文，不必重現密文。passphrase 欄位為 NFD 輸入（e + U+0301），實作必須先做 NFC 再進 Argon2id；passphraseNFC 是預期的正規化結果。向量使用小參數 t=2 m=65536，正式預設是 t=3 m=262144。openFieldFail 與 unwrapFail 內的每一筆都必須解密失敗；malformedEnvelopes 都必須被格式檢查拒絕。",
+  "notes": "所有 hex 欄位為小寫十六進位；wire 字串（envelope、nonce、ct、sealed…）為 base64url 無補位。crypto_box_seal 每次加密都會用隨機臨時金鑰，因此 sealedPrf 只提供一筆已知密文加上收件者私鑰，其他語言只需驗證『解開』得到預期明文，不必重現密文。handoff（v2）的 nonce 固定，密文也必須重現。passphrase 欄位為 NFD 輸入（e + U+0301），實作必須先做 NFC 再進 Argon2id；passphraseNFC 是預期的正規化結果。向量使用小參數 t=2 m=65536，正式預設是 t=3 m=262144。openFieldFail 與 unwrapFail 內的每一筆都必須解密失敗；malformedEnvelopes 都必須被格式檢查拒絕。",
   "inputs": {
     "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
     "epoch": 3,
@@ -346,15 +346,156 @@
     "credentialId": "wMHCw8TFxsfIycrLzM3Oz9DR0tM",
     "sealedPrf": "c2hF1U6H3gnWuxFKpwQsUKSgFb2ZAdGgAm9ZVlM6FRkghDCQEApHxv71i1n5E9sHmLRjw2jjqkXBoG2jlZFdxEBaSJTjNeC2E-yHzwhJmjSDacPuaCAmmnA69gyvPKuaXhQHurRDTt6sC5rJNqRxR3NsD9XAimtmWDMZAfSS3UFo1w"
   },
-  "sas": {
-    "npk": "ST6C_HRGSlkmiBdiPSBTxeuOLMSpiLT-4XnsawENUx0",
-    "sas": "888225"
-  },
   "handoff": {
+    "handoffId": "5d2c8f10-7a4b-4c1e-9f3a-2b6d8e0c4a71",
     "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
     "epoch": 3,
+    "nskHex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
     "npk": "ST6C_HRGSlkmiBdiPSBTxeuOLMSpiLT-4XnsawENUx0",
-    "sealed": "PnPOFignoy_5I3j89PNkZNjPCoETY4aQp3Xytpmr1m6rzokEhl9eakDgGfak11JU0T4vhOFsDVBdurmgbdu77wnKtzwQhrFGJsNIl9skHrVHe-aZUhsxqIdXMngUSRFuJszGl8I9lQqqHJxuydvuVdTLLj6_iXwTCqQAeuH7Cq6apGlT78alHyO1ZmzDpz7EEQ"
+    "rn": "kJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq8",
+    "oskHex": "3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50",
+    "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+    "ro": "sLGys7S1tre4ubq7vL2-v8DBwsPExcbHyMnKy8zNzs8",
+    "commitment": "PyU5szomFeCp8MHqGP0j4fgqXNckwKjJWNrrocaXRws",
+    "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+    "sas": "382144",
+    "nonceHex": "707172737475767778797a7b7c7d7e7f8081828384858687",
+    "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaH4sw0ZR7FMgNb7iRuef81OqoZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHtaxKpz3p5HcPxQAMxlwF30PNmnf0iiZj0gnNWTdVvnTDiqHA6Zj3sMDAEydyrza8YQlby2ephLi-eomwwsgoaAsMB-f7xz_O7hKQl9uHqIh7r0IGB7GWQ",
+    "commitmentFail": [
+      {
+        "name": "npk 被換掉",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "npk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "rn": "kJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq8",
+        "commitment": "PyU5szomFeCp8MHqGP0j4fgqXNckwKjJWNrrocaXRws"
+      },
+      {
+        "name": "rn 被換掉",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "npk": "ST6C_HRGSlkmiBdiPSBTxeuOLMSpiLT-4XnsawENUx0",
+        "rn": "sLGys7S1tre4ubq7vL2-v8DBwsPExcbHyMnKy8zNzs8",
+        "commitment": "PyU5szomFeCp8MHqGP0j4fgqXNckwKjJWNrrocaXRws"
+      },
+      {
+        "name": "userId 不符",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40517",
+        "npk": "ST6C_HRGSlkmiBdiPSBTxeuOLMSpiLT-4XnsawENUx0",
+        "rn": "kJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq8",
+        "commitment": "PyU5szomFeCp8MHqGP0j4fgqXNckwKjJWNrrocaXRws"
+      },
+      {
+        "name": "commitment 非正規 base64（尾端位元非零）",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "npk": "ST6C_HRGSlkmiBdiPSBTxeuOLMSpiLT-4XnsawENUx0",
+        "rn": "kJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq8",
+        "commitment": "PyU5szomFeCp8MHqGP0j4fgqXNckwKjJWNrrocaXRwt"
+      },
+      {
+        "name": "commitment 帶補位",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "npk": "ST6C_HRGSlkmiBdiPSBTxeuOLMSpiLT-4XnsawENUx0",
+        "rn": "kJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq8",
+        "commitment": "PyU5szomFeCp8MHqGP0j4fgqXNckwKjJWNrrocaXRws="
+      }
+    ],
+    "openFail": [
+      {
+        "name": "T 不符（handoffId 不同）",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "transcript": "1ZHGFG83wfeB5qlZKctGifZ4XLTsflh1zO6nfknc-i0",
+        "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaH4sw0ZR7FMgNb7iRuef81OqoZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHtaxKpz3p5HcPxQAMxlwF30PNmnf0iiZj0gnNWTdVvnTDiqHA6Zj3sMDAEydyrza8YQlby2ephLi-eomwwsgoaAsMB-f7xz_O7hKQl9uHqIh7r0IGB7GWQ"
+      },
+      {
+        "name": "userId 不符",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40517",
+        "epoch": 3,
+        "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+        "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaH4sw0ZR7FMgNb7iRuef81OqoZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHtaxKpz3p5HcPxQAMxlwF30PNmnf0iiZj0gnNWTdVvnTDiqHA6Zj3sMDAEydyrza8YQlby2ephLi-eomwwsgoaAsMB-f7xz_O7hKQl9uHqIh7r0IGB7GWQ"
+      },
+      {
+        "name": "epoch 不符",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 4,
+        "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+        "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaH4sw0ZR7FMgNb7iRuef81OqoZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHtaxKpz3p5HcPxQAMxlwF30PNmnf0iiZj0gnNWTdVvnTDiqHA6Zj3sMDAEydyrza8YQlby2ephLi-eomwwsgoaAsMB-f7xz_O7hKQl9uHqIh7r0IGB7GWQ"
+      },
+      {
+        "name": "opk 不符",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+        "opk": "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaH4sw0ZR7FMgNb7iRuef81OqoZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHtaxKpz3p5HcPxQAMxlwF30PNmnf0iiZj0gnNWTdVvnTDiqHA6Zj3sMDAEydyrza8YQlby2ephLi-eomwwsgoaAsMB-f7xz_O7hKQl9uHqIh7r0IGB7GWQ"
+      },
+      {
+        "name": "sealed 非正規 base64（尾端位元非零）",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+        "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaH4sw0ZR7FMgNb7iRuef81OqoZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHtaxKpz3p5HcPxQAMxlwF30PNmnf0iiZj0gnNWTdVvnTDiqHA6Zj3sMDAEydyrza8YQlby2ephLi-eomwwsgoaAsMB-f7xz_O7hKQl9uHqIh7r0IGB7GWR"
+      },
+      {
+        "name": "sealed 帶補位",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+        "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaH4sw0ZR7FMgNb7iRuef81OqoZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHtaxKpz3p5HcPxQAMxlwF30PNmnf0iiZj0gnNWTdVvnTDiqHA6Zj3sMDAEydyrza8YQlby2ephLi-eomwwsgoaAsMB-f7xz_O7hKQl9uHqIh7r0IGB7GWQ=="
+      },
+      {
+        "name": "只有 4 段",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+        "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaHkgsuJGkd8IZhtR6dKcvLe6oZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHs2-X5fUl6fJDkc7JRAXInwRMS_49Qjuq0cnNEbTY-i-ECe1DYMv8OkhXz0"
+      },
+      {
+        "name": "有 6 段",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+        "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaHINybhojviiRtAqta6LzAu6oZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHtaxKpz3p5HcPxQAMxlwF30PNmnf0iiZj0gnNWTdVvnTDiqHA6Zj3sMDAEydyrza8YQlby2ephLi-eomwwsgoaAsMB-f7xz_O7hKQl9uHqIh7r0IGB7GWW0"
+      },
+      {
+        "name": "前綴是 v1",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+        "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaHHqDsxeQH6zGZsN819HXbeKoZDiLszQRL40Dr_G6OcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHtaxKpz3p5HcPxQAMxlwF30PNmnf0iiZj0gnNWTdVvnTDiqHA6Zj3sMDAEydyrza8YQlby2ephLi-eomwwsgoaAsMB-f7xz_O7hKQl9uHqIh7r0IGB7GWQ"
+      },
+      {
+        "name": "epoch 前導零",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+        "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaHguRHB_WWQFBTHjK2i6CcGqoZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUUUfClVOTdgrHoH1NsNAwMe2oYKlnB2RP3z3QFEV_iedauYjyRNas1s9QnXTKo97ze94YTSTqagxbI8_gY4AMl0N8nDCaM-DHaI6teSV5xG4sryIIHCzLmCSk"
+      },
+      {
+        "name": "T 段非正規 base64",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+        "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaHxXfpX4vl8Qvpgt9nIoQCl6oZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHtaxKpz3p5HcPxQAMxlwF30PNmnf0iiZj0gnNWTdVvnTDiqHA6Zj3sMDAE-dyrza8YQlby2ephLi-eomwwsgoaAsMB-f7xz_O7hKQl9uHqIh7r0IGB7GWQ"
+      },
+      {
+        "name": "AMK 段非正規 base64",
+        "userId": "0b7c1a52-3d4e-4f60-8a9b-c1d2e3f40516",
+        "epoch": 3,
+        "transcript": "ZN0HbGgSs4X_J6ZMZFvhcX6vJhLwHgH5YOYob4YNj7I",
+        "opk": "Xwm3-XpAtQIgaXBktDsnQRsHpKof4FNwsnUZgmmD0w0",
+        "sealed": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaHKQShUtIjFfXa0UFcLqdiOKoZDiLszQRL40Dr_G6NcxYe2rU4Rp4dgjpkHI6REDdkVkoqRIZhC8D3U902ypqoMIzopHUXHtaxKpz3p5HcPxQAMxlwF30PNmnf0iiZj0gnNWTdVvnTDiqHA6Zj3sMDAEydyrza8YQlby2ephLi-eomwwsgoaAsMB-f7xz_O7hKQl9uHqIh7r0IGB7GWA"
+      }
+    ]
   },
   "negative": {
     "openFieldFail": [
@@ -490,6 +631,6 @@
         "ct": "M3_fJiDUzuFYl_pvjDn2VBtrlWqbGDpRNo2oEnqRDuTUxI_yDcpHRisM8VbjKVAC"
       }
     ],
-    "notes": "sealedPrf 與 handoff 以錯誤的收件者私鑰解開時必須失敗（測試端自行以 newDeviceSecretKey 解 sealedPrf 驗證）"
+    "notes": "sealedPrf 與 handoff 以錯誤的收件者私鑰解開時必須失敗；handoff.commitmentFail 與 handoff.openFail 的每一筆都必須被拒絕（測試端自行以 newDeviceSecretKey 解 sealedPrf 驗證）"
   }
 }

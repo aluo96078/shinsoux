@@ -41,6 +41,12 @@ public class LibrarySelectionState {
 
     public fun clearAll(): Unit = mutableState.update { it.copy(libraryIds = emptySet(), chapterIds = emptySet()) }
 
+    /**
+     * A restore, reset or import handed the ids out again: nothing selected names what it did,
+     * the library tab included.
+     */
+    public fun resetForReplacement(): Unit = mutableState.update { LibrarySelection() }
+
     public fun selectCategory(categoryId: Long): Unit = mutableState.update { it.copy(categoryId = categoryId) }
 
     /** Falls back to every title when the selected category was deleted or became a system one. */

@@ -35,6 +35,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -436,19 +437,19 @@ internal fun NovelReaderSurface(
             NovelPageGeometry(textMeasurer, textStyle, widthPixels, heightPixels)
         }
         val interaction = remember { NovelReaderInteraction() }
-        val offsetRequest = rememberNovelRequestMerge(pageRequestSerial, offsetRequestSerial)
-            .shownOffset(requestedOffsetUtf16, display)
+        val requests = rememberNovelRequestMerge(pageRequestSerial, offsetRequestSerial)
+        val offsetRequest = requests.shownOffset(requestedOffsetUtf16, display)
+        // A jump asked for before this text's first pages exist is where the reader opens: the
+        // layout begins at the section of the position it finds here, also when it is made in this
+        // very composition. A jump acted on before (under another text) is not asked for again.
+        if (requests.opensAt(shownText)) offsetRequest?.let { currentSourcePosition.offsetUtf16 = it }
         val activeRich = rich.takeIf { display == null }
         val richPaging = rememberRichPaging(activeRich, geometry, density)
         val verticalPaging = rememberVerticalPaging(vertical, textMeasurer, textStyle, settings.novelLineHeightMultiplier, widthPixels, heightPixels, density)
         // A long text has nothing to show for the moment its sections are being found.
         val shown = rememberNovelShownPages(shownText, geometry, currentSourcePosition, interaction, richPaging, verticalPaging)
-        if (shown == null) {
-            // A jump asked for before the first pages exist is where the reader opens: the layout
-            // begins at the section of the position it finds here.
-            offsetRequest?.let { currentSourcePosition.offsetUtf16 = it }
-            return@BoxWithConstraints
-        }
+        if (shown == null) return@BoxWithConstraints
+        requests.pagesShown(shownText)
         val pages = shown.pages
         val locatorPage = novelPageIndexForOffset(pages, currentSourcePosition.offsetUtf16)
         // Consume a saved visual page only for this first pagination. Reflows recreate the keyed
@@ -504,7 +505,10 @@ internal fun NovelReaderSurface(
                 remoteAssetScope = remoteAssetScope,
                 onScrollingChanged = { interaction.scrolling = it },
                 onPageChanged = onPageChanged,
-                onLocatorChanged = onLocatorChanged,
+                onLocatorChanged = { locator, page, count ->
+                    requests.offsetWaits = false
+                    onLocatorChanged(locator, page, count)
+                },
                 onNavigationBoundary = onNavigationBoundary,
                 onTapAction = onTapAction,
             )
@@ -631,7 +635,18 @@ private fun rememberRichPaging(rich: RichNovelContent?, geometry: NovelPageGeome
  * Which kind of request, a page's or a text position's, was made last. The two counters of the
  * shell are independent, and the pagers see one request stream.
  */
-private class NovelRequestMerge(var pageSerial: Long, var offsetSerial: Long, var offsetIsLatest: Boolean = false)
+private class NovelRequestMerge(var pageSerial: Long, var offsetSerial: Long, var offsetIsLatest: Boolean = false) {
+    /** No position was reported since the jump asked for last: the reader has not arrived there yet. */
+    var offsetWaits: Boolean = false
+    private var textWithPages: String? = null
+
+    /** Whether the first pages of [text] are to begin at the waiting jump; once they exist, the pagers act on requests. */
+    fun opensAt(text: String): Boolean = offsetWaits && textWithPages != text
+
+    fun pagesShown(text: String) {
+        textWithPages = text
+    }
+}
 
 @Composable
 private fun rememberNovelRequestMerge(pageSerial: Long, offsetSerial: Long): NovelRequestMerge {
@@ -643,6 +658,7 @@ private fun rememberNovelRequestMerge(pageSerial: Long, offsetSerial: Long): Nov
     if (offsetSerial != merge.offsetSerial) {
         merge.offsetSerial = offsetSerial
         merge.offsetIsLatest = true
+        merge.offsetWaits = true
     }
     return merge
 }
@@ -766,6 +782,9 @@ private fun rememberNovelShownPages(
     return pagination?.let { NovelShownPages(it.pages, it) }
 }
 
+/** Finds the sections of a long text instead of the usual dispatcher: a test holds them back to choose what comes first. */
+internal val LocalNovelWorkDispatcher = staticCompositionLocalOf<CoroutineDispatcher?> { null }
+
 @Composable
 private fun rememberNovelSectionedPagination(
     shownText: String,
@@ -774,9 +793,10 @@ private fun rememberNovelSectionedPagination(
     interaction: NovelReaderInteraction,
     rich: RichPaging?,
     vertical: VerticalPaging?,
-    workDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ): NovelSectionedPagination? {
     // Finding the chapters reads the whole text: off the main thread, which only measures.
+    val workDispatcher = LocalNovelWorkDispatcher.current ?: defaultDispatcher
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
     var sections by remember(shownText) { mutableStateOf<NovelTextSections?>(null) }

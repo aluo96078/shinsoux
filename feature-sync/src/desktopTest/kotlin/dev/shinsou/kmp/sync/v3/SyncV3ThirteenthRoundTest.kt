@@ -162,7 +162,7 @@ class SyncV3ThirteenthRoundTest {
 
             now += 600_001
             assertTrue(api.listHandoffs(server.baseUrl, aToken).isEmpty(), "expired: not listed")
-            assertEquals("expired", api.pollHandoff(server.baseUrl, bToken, created.id).status)
+            assertEquals("expired", api.getHandoff(server.baseUrl, bToken, created.id).status)
             val late = runCatching { api.deliverHandoff(server.baseUrl, aToken, created.id, Base64Url.encode(ByteArray(60))) }.exceptionOrNull()
             assertEquals(404, (late as SyncApiException).status)
             // An expired mailbox does not count against the quota of three.

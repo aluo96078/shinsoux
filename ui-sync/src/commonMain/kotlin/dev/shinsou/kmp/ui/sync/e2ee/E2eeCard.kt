@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -40,7 +41,7 @@ import kotlinx.coroutines.delay
 
 /** 卡片開啟時要打開的對話框。 */
 private sealed interface E2eeDialog {
-    data class Wizard(val purpose: WizardPurpose, val target: E2eeMode? = null) : E2eeDialog
+    data class Wizard(val purpose: WizardPurpose, val target: E2eeMode? = null, val encryptedStart: EncryptedStart? = null) : E2eeDialog
     data object RecoveryUnlock : E2eeDialog
     data object PassphraseUnlock : E2eeDialog
     data object PasskeyUnlock : E2eeDialog
@@ -60,7 +61,7 @@ private const val APPROVAL_POLL_MILLIS = 10_000L
 
 /** More → Sync → 端對端加密：依 [SyncEncryption.e2eeState] 顯示說明、解鎖方式與管理動作（ADR §6.6）。 */
 @Composable
-internal fun E2eeCard(encryption: SyncEncryption, copyText: (label: String, text: String) -> Boolean) {
+internal fun E2eeCard(encryption: SyncEncryption, copySecret: (label: String, text: String) -> Boolean) {
     val strings = LocalShinsouStrings.current
     val manager = encryption.e2ee
     val state by encryption.e2eeState.collectAsState()
@@ -102,6 +103,9 @@ internal fun E2eeCard(encryption: SyncEncryption, copyText: (label: String, text
             )
             E2eeCardModel.Unknown -> UnknownBody()
             is E2eeCardModel.Unsupported -> UnsupportedBody(model.reason)
+            is E2eeCardModel.DowngradeSuspected -> DowngradeSuspectedBody(manager, model.seen, pendingId != null) {
+                dialog = E2eeDialog.Wizard(WizardPurpose.Enable, encryptedStart = it)
+            }
         }
     }
 
@@ -113,7 +117,7 @@ internal fun E2eeCard(encryption: SyncEncryption, copyText: (label: String, text
             policy = policy,
             passkey = passkey,
             prompter = prompter,
-            copyText = copyText,
+            copySecret = copySecret,
             onClose = { dialog = null },
             onKeyringChanged = { wrapsTick++ },
             onApprovals = { pendingApprovals = it },
@@ -160,15 +164,15 @@ private fun WizardHost(
     policy: E2eePolicy?,
     currentMode: E2eeMode?,
     prompter: ReauthPrompter,
-    copyText: (label: String, text: String) -> Boolean,
+    copySecret: (label: String, text: String) -> Boolean,
     onDismiss: () -> Unit,
 ) {
     val options = when (open.purpose) {
-        WizardPurpose.Enable -> enableOptions(policy)
+        WizardPurpose.Enable -> open.encryptedStart?.let { encryptedStartOptions(it.modes) } ?: enableOptions(policy)
         WizardPurpose.Rotate -> enableOptions(policy).copy(modes = emptyList())
         WizardPurpose.SwitchMode -> E2eeEnableOptions(listOfNotNull(open.target), open.target)
     }
-    E2eeWizardDialog(open.purpose, manager, options, currentMode, prompter, copyText, onDismiss)
+    E2eeWizardDialog(open.purpose, manager, options, currentMode, prompter, copySecret, open.encryptedStart?.seen, onDismiss)
 }
 
 @Composable
@@ -178,7 +182,7 @@ private fun E2eeDialogHost(
     policy: E2eePolicy?,
     passkey: E2eePasskeyHooks?,
     prompter: ReauthPrompter,
-    copyText: (label: String, text: String) -> Boolean,
+    copySecret: (label: String, text: String) -> Boolean,
     onClose: () -> Unit,
     onKeyringChanged: () -> Unit,
     onApprovals: (Int) -> Unit,
@@ -186,7 +190,7 @@ private fun E2eeDialogHost(
     val manager = encryption.e2ee
     val state by encryption.e2eeState.collectAsState()
     when (open) {
-        is E2eeDialog.Wizard -> WizardHost(open, manager, policy, (state as? E2eeState.Unlocked)?.mode, prompter, copyText) {
+        is E2eeDialog.Wizard -> WizardHost(open, manager, policy, (state as? E2eeState.Unlocked)?.mode, prompter, copySecret) {
             onClose()
             onKeyringChanged()
         }
@@ -197,7 +201,7 @@ private fun E2eeDialogHost(
         E2eeDialog.Handoff -> HandoffRequestDialog(manager, onClose)
         is E2eeDialog.SetPassphrase -> SetPassphraseDialog(manager, prompter, open.replacing, onChanged = onKeyringChanged, onDismiss = onClose)
         E2eeDialog.RemovePassphrase -> RemovePassphraseDialog(manager, prompter, onChanged = onKeyringChanged, onDismiss = onClose)
-        E2eeDialog.RegenerateRecoveryKey -> RegenerateRecoveryKeyDialog(manager, prompter, copyText, onChanged = onKeyringChanged, onDismiss = onClose)
+        E2eeDialog.RegenerateRecoveryKey -> RegenerateRecoveryKeyDialog(manager, prompter, copySecret, onChanged = onKeyringChanged, onDismiss = onClose)
         E2eeDialog.Approvals -> HandoffApprovalsDialog(manager, onChanged = onApprovals, onDismiss = onClose)
         E2eeDialog.Disclosures -> DisclosuresDialog(manager, onClose)
         E2eeDialog.Disable -> DisableDialog(manager, prompter, onClose)
@@ -369,6 +373,92 @@ private fun UnsupportedBody(reason: String) {
     )
     Hint(strings.text(StringKey.E2EE_UNSUPPORTED_REASON_X, reason))
     Hint(strings.text(StringKey.E2EE_UNSUPPORTED_ELSEWHERE))
+}
+
+/** 「直接啟用加密」：暫停狀態與可選的等級。 */
+private data class EncryptedStart(val seen: E2eeState.DowngradeSuspected, val modes: Set<E2eeMode>)
+
+/**
+ * 主要動作是維持暫停；接受較弱的保護是次要動作，而且要再確認一次。可以直接為這個帳號啟用加密時（[E2eeManager.encryptedStartModes]），
+ * 那才是主要動作（仍維持暫停直到新金鑰採用）。
+ */
+@Composable
+private fun DowngradeSuspectedBody(
+    manager: E2eeManager,
+    seen: E2eeState.DowngradeSuspected,
+    changePending: Boolean,
+    onEncrypt: (EncryptedStart) -> Unit,
+) {
+    val strings = LocalShinsouStrings.current
+    val task = rememberE2eeTask()
+    var kept by remember(seen) { mutableStateOf(false) }
+    // 綁定使用者打開確認框時看到的狀態：之後變了，確認會被拒絕。
+    var confirming by remember { mutableStateOf<E2eeState.DowngradeSuspected?>(null) }
+    DowngradeCallout(seen)
+    var modes by remember(seen) { mutableStateOf(emptySet<E2eeMode>()) }
+    LaunchedEffect(manager, seen) { runCatchingCancellable { manager.encryptedStartModes(seen) }.onSuccess { modes = it } }
+    // A change this device already started is finished or dropped from the notice above, not started again.
+    val canEncrypt = modes.isNotEmpty() && !changePending
+    if (canEncrypt) {
+        Button(onClick = { onEncrypt(EncryptedStart(seen, modes)) }) { Text(strings.text(StringKey.E2EE_OTHER_ACCOUNT_ENCRYPT)) }
+        OutlinedButton(onClick = { kept = true }) { Text(strings.text(StringKey.E2EE_DOWNGRADE_KEEP)) }
+    } else {
+        Button(onClick = { kept = true }) { Text(strings.text(StringKey.E2EE_DOWNGRADE_KEEP)) }
+    }
+    if (kept) Hint(strings.text(StringKey.E2EE_DOWNGRADE_KEPT))
+    TextButton(enabled = !task.busy, onClick = { confirming = seen }) {
+        val accept = when {
+            canEncrypt -> StringKey.E2EE_OTHER_ACCOUNT_PLAIN
+            seen.fromOtherAccount -> StringKey.E2EE_OTHER_ACCOUNT_ACCEPT
+            else -> StringKey.E2EE_DOWNGRADE_ACCEPT
+        }
+        Text(strings.text(accept), color = MaterialTheme.colorScheme.error)
+    }
+    TaskStatus(task)
+    confirming?.let { shown ->
+        ConfirmDowngradeDialog(
+            shown,
+            onDismiss = { confirming = null },
+            onConfirm = {
+                confirming = null
+                task.launch { manager.confirmDowngrade(shown) }
+            },
+        )
+    }
+}
+
+/** 發生了什麼：自己帳號的降級，或沿用了同伺服器其他帳號的保護。 */
+@Composable
+private fun DowngradeCallout(seen: E2eeState.DowngradeSuspected) {
+    val strings = LocalShinsouStrings.current
+    val recorded = modeLabel(strings, seen.recorded)
+    val reported = seen.reported?.let { modeLabel(strings, it) } ?: strings.text(StringKey.E2EE_DOWNGRADE_NONE)
+    Callout(
+        when {
+            !seen.fromOtherAccount -> strings.text(StringKey.E2EE_DOWNGRADE_BODY_X_X, recorded, reported)
+            seen.reported == null -> strings.text(StringKey.E2EE_OTHER_ACCOUNT_BODY)
+            else -> strings.text(StringKey.E2EE_OTHER_ACCOUNT_WEAKER_BODY_X_X, recorded, reported)
+        },
+        danger = true,
+        title = strings.text(if (seen.fromOtherAccount) StringKey.E2EE_OTHER_ACCOUNT_TITLE else StringKey.E2EE_DOWNGRADE_TITLE),
+    )
+}
+
+@Composable
+private fun ConfirmDowngradeDialog(shown: E2eeState.DowngradeSuspected, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    val strings = LocalShinsouStrings.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(strings.text(StringKey.E2EE_DOWNGRADE_CONFIRM_TITLE)) },
+        text = {
+            val body = if (shown.fromOtherAccount) StringKey.E2EE_OTHER_ACCOUNT_CONFIRM_BODY_X else StringKey.E2EE_DOWNGRADE_CONFIRM_BODY_X
+            Text(strings.text(body, shown.reported?.let { modeLabel(strings, it) } ?: strings.text(StringKey.E2EE_DOWNGRADE_NONE)))
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) { Text(strings.text(StringKey.E2EE_DOWNGRADE_CONFIRM), color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(strings.cancel) } },
+    )
 }
 
 @Composable

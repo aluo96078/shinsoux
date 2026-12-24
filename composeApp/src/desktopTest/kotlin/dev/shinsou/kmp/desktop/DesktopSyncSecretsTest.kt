@@ -20,6 +20,11 @@ import kotlin.test.assertTrue
 
 /** ADR-0015 §11.15.1, §11.15.2 and §11.15.6 on the desktop. */
 class DesktopSyncSecretsTest {
+    /** Whether files here have an owner and permissions as on Linux, the only platform that gets a [PlainFileSyncSecretStore]. */
+    private val ownerOnlyFiles = "posix" in java.nio.file.FileSystems.getDefault().supportedFileAttributeViews()
+
+    private fun assumeOwnerOnlyFiles() = org.junit.Assume.assumeTrue("no POSIX permissions here", ownerOnlyFiles)
+
     @Test
     fun forDirectoryReturnsOneInstancePerNormalizedPath() {
         val directory = Files.createTempDirectory("one-store")
@@ -67,6 +72,8 @@ class DesktopSyncSecretsTest {
         repeat(5) { store.putString("plain.$it", "x") }
 
         Files.list(directory).use { entries -> assertTrue(entries.noneMatch { it.fileName.toString().endsWith(".tmp") }) }
+        // Windows has no such permissions; what is secret there is encrypted with a key that DPAPI protects.
+        if (!ownerOnlyFiles) return@runBlocking
         val permissions = PosixFilePermissions.toString(Files.getPosixFilePermissions(directory.resolve("plugin-state.json")))
         assertEquals("rw-------", permissions)
     }
@@ -75,6 +82,7 @@ class DesktopSyncSecretsTest {
 
     @Test
     fun plainFileStoreCreatesItsDirectory0700AndFile0600AndIsMarkedPlain() = runBlocking<Unit> {
+        assumeOwnerOnlyFiles()
         val directory = Files.createTempDirectory("plain").resolve("sync-credentials")
         val store = PlainFileSyncSecretStore.forDirectory(directory)
         assertEquals(SecretProtection.PlainFile, store.protection)
@@ -91,6 +99,7 @@ class DesktopSyncSecretsTest {
 
     @Test
     fun plainFileStoreRefusesASymlinkedDirectory() = runBlocking<Unit> {
+        assumeOwnerOnlyFiles()
         val parent = Files.createTempDirectory("linked")
         val target = Files.createDirectory(parent.resolve("elsewhere"))
         val link = Files.createSymbolicLink(parent.resolve("sync-credentials"), target)
@@ -104,6 +113,7 @@ class DesktopSyncSecretsTest {
 
     @Test
     fun plainFileStoreWidenedPermissionsAreNarrowedBeforeReading() = runBlocking<Unit> {
+        assumeOwnerOnlyFiles()
         val directory = Files.createTempDirectory("widened").resolve("sync-credentials")
         val store = PlainFileSyncSecretStore.forDirectory(directory)
         store.write("k", "v")
@@ -116,6 +126,7 @@ class DesktopSyncSecretsTest {
 
     @Test
     fun aCorruptCredentialFileReadsAsCorruptAndIsReplacedByTheNextWrite() = runBlocking<Unit> {
+        assumeOwnerOnlyFiles()
         val directory = Files.createTempDirectory("corrupt").resolve("sync-credentials")
         val store = PlainFileSyncSecretStore.forDirectory(directory)
         store.write("k", "v")
@@ -162,6 +173,7 @@ class DesktopSyncSecretsTest {
 
     @Test
     fun anUnreadableFileIsUnavailableAndIsNeverOverwritten() = runBlocking<Unit> {
+        assumeOwnerOnlyFiles()
         val directory = Files.createTempDirectory("unreadable").resolve("sync-credentials")
         val store = PlainFileSyncSecretStore.forDirectory(directory)
         store.write("k", "v")
@@ -179,6 +191,7 @@ class DesktopSyncSecretsTest {
 
     @Test
     fun aSymlinkedCredentialFileIsRefusedForReadsAndWritesAndAMissingOneIsMissing() = runBlocking<Unit> {
+        assumeOwnerOnlyFiles()
         val directory = Files.createTempDirectory("linked-file").resolve("sync-credentials")
         val store = PlainFileSyncSecretStore.forDirectory(directory)
         assertIs<SecureRead.Missing>(store.read("k"), "only a file that is not there is missing")
@@ -195,6 +208,7 @@ class DesktopSyncSecretsTest {
 
     @Test
     fun aCancelledWaitForALockedCredentialFileEndsAtOnceAndNotAfterTheLockWait() = runBlocking<Unit> {
+        assumeOwnerOnlyFiles()
         val directory = Files.createTempDirectory("held-lock").resolve("sync-credentials")
         val store = PlainFileSyncSecretStore.forDirectory(directory)
         store.write("k", "v")
@@ -213,6 +227,7 @@ class DesktopSyncSecretsTest {
 
     @Test
     fun bytesThatAreNotUtf8AreCorruptAndOnlyThenReplaced() = runBlocking<Unit> {
+        assumeOwnerOnlyFiles()
         val directory = Files.createTempDirectory("not-utf8").resolve("sync-credentials")
         val store = PlainFileSyncSecretStore.forDirectory(directory)
         store.write("k", "v")
@@ -225,6 +240,7 @@ class DesktopSyncSecretsTest {
 
     @Test
     fun aDirectoryOfAnotherKindOrALockFileThatAlreadyExistsIsRevalidatedNotTrusted() = runBlocking<Unit> {
+        assumeOwnerOnlyFiles()
         val parent = Files.createTempDirectory("revalidate")
         val directory = parent.resolve("sync-credentials")
         // Made by another process meanwhile, with permissions too wide: it is the same directory after validation, narrowed to 0700.

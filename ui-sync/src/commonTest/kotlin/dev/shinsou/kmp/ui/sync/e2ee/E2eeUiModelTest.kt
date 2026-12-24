@@ -1,5 +1,7 @@
 package dev.shinsou.kmp.ui.sync.e2ee
 
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeHandoffAbort
+import dev.shinsou.kmp.sync.v3.e2ee.E2eeHandoffStatus
 import dev.shinsou.kmp.sync.v3.SyncApiException
 import dev.shinsou.kmp.sync.v3.SyncUiState
 import dev.shinsou.kmp.sync.v3.e2ee.E2eeMode
@@ -33,6 +35,14 @@ class E2eeUiModelTest {
     // ---- 啟用選項（政策） ----
 
     @Test
+    fun aSuspectedDowngradeIsItsOwnCardAndPausesSync() {
+        val state = E2eeState.DowngradeSuspected(recorded = E2eeMode.Blinded, reported = null, epoch = 2, signIn = 1)
+        assertEquals(E2eeCardModel.DowngradeSuspected(state), cardModel(state, E2eePolicy(), passkeyAvailable = true))
+        assertTrue(isSyncPaused(state))
+        assertTrue(socialDisabled(state, E2eePolicy(social = E2eePolicy.SocialPolicy.Disabled)))
+    }
+
+    @Test
     fun defaultPolicyOffersBothLevelsAndPreselectsBlinded() {
         val options = enableOptions(E2eePolicy())
         assertEquals(listOf(E2eeMode.Standard, E2eeMode.Blinded), options.modes)
@@ -59,6 +69,16 @@ class E2eeUiModelTest {
         val options = enableOptions(E2eePolicy(mode = PolicyMode.Disabled))
         assertTrue(options.modes.isEmpty())
         assertNull(options.default)
+    }
+
+    @Test
+    fun theDirectStartOffersOnlyWhatTheManagerAllowsAndNeverALowerDefault() {
+        val blinded = encryptedStartOptions(setOf(E2eeMode.Blinded))
+        assertEquals(listOf(E2eeMode.Blinded), blinded.modes)
+        assertEquals(E2eeMode.Blinded, blinded.default)
+        assertTrue(blinded.forced)
+        assertEquals(listOf(E2eeMode.Standard), encryptedStartOptions(setOf(E2eeMode.Standard)).modes)
+        assertEquals(null, encryptedStartOptions(emptySet()).default)
     }
 
     @Test
@@ -301,5 +321,16 @@ class E2eeUiModelTest {
         )
         assertEquals(RejectionCounts(records = 2, fields = 2, undecryptable = 2, tooLarge = 1, other = 0), rejectionCounts(report))
         assertEquals("· unit b… (x, y)", itemLabel(report.items[1]))
+    }
+
+    @Test
+    fun aHandoffIsPolledUntilItEndsAndEveryEndButUnlockingSaysWhatHappened() {
+        val running = listOf(E2eeHandoffStatus.Waiting, E2eeHandoffStatus.Compare("123456"), E2eeHandoffStatus.Confirmed("123456"))
+        running.forEach { assertTrue(!it.ended() && handoffEndText(it) == null, it.toString()) }
+        val told = listOf(E2eeHandoffStatus.Delivered, E2eeHandoffStatus.Expired, E2eeHandoffStatus.Cancelled) +
+            E2eeHandoffAbort.entries.map { E2eeHandoffStatus.Aborted(it) }
+        told.forEach { assertTrue(it.ended() && handoffEndText(it) != null, it.toString()) }
+        assertEquals(told.size, told.map(::handoffEndText).toSet().size)
+        assertTrue(E2eeHandoffStatus.Unlocked.ended())
     }
 }

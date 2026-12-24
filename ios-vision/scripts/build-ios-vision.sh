@@ -17,20 +17,23 @@ OPENCV_SHA256=ee8fb9b30eb60850431b4656447080e3737b56e45719c92b67f245950609f86e
 DEPLOYMENT_TARGET=16.0
 
 fetch() { # url sha256 file [mirror-url...]
-  local url="$1" sha="$2" file="$3"; shift 3
+  local url="$1" sha="$2" file="$3" pause source; shift 3
   if [ -f "$file" ] && [ "$(shasum -a 256 "$file" | cut -d' ' -f1)" = "$sha" ]; then return; fi
-  # The pinned SHA-256 decides: the next source is tried when one fails or serves anything else.
-  for source in "$url" "$@"; do
-    if curl -fsSL -o "$file.part" "$source"; then
-      if [ "$(shasum -a 256 "$file.part" | cut -d' ' -f1)" = "$sha" ]; then
+  # The pinned SHA-256 decides: the next source is tried when one fails or serves anything else, and all of them again after a
+  # pause. Not curl's --retry: GitHub's 429 (too many requests) ends curl with 56, which it does not count as worth a retry.
+  for pause in ${FETCH_PAUSES:-0 10 20 40 80 120}; do
+    sleep "$pause"
+    for source in "$url" "$@"; do
+      rm -f "$file.part"
+      if ! curl -fsSL -o "$file.part" "$source"; then
+        echo "download failed: $source" >&2
+      elif [ "$(shasum -a 256 "$file.part" | cut -d' ' -f1)" != "$sha" ]; then
+        echo "checksum mismatch: $source" >&2
+      else
         mv "$file.part" "$file"
         return
       fi
-      echo "checksum mismatch: $source" >&2
-    else
-      echo "download failed: $source" >&2
-    fi
-    rm -f "$file.part"
+    done
   done
   rm -f "$file.part"; exit 1
 }

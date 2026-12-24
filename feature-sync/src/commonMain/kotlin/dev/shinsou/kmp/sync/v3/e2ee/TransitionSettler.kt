@@ -36,7 +36,7 @@ internal class SettlerEffects(
 )
 
 /** [TransitionSettler] 的請求與時限（單次請求、鎖內時限）以及它對外的動作。 */
-internal class SettlerDeps(val requests: TransitionRequests, val timings: TransitionTimings, val effects: SettlerEffects)
+internal class SettlerDeps(val pin: E2eeLevelPin, val requests: TransitionRequests, val timings: TransitionTimings, val effects: SettlerEffects)
 
 /** 收尾與判定的結果。 */
 internal sealed interface Settled {
@@ -69,6 +69,7 @@ internal class TransitionSettler(
     private val api = context.api
     private val runtime = context.e2ee
     private val requests = deps.requests
+    private val pin = deps.pin
     private val timings = deps.timings
     private val publish = deps.effects.publish
     private val reconcile = deps.effects.reconcile
@@ -89,7 +90,7 @@ internal class TransitionSettler(
         val row = journal.load(binding.transitionId.orEmpty()) ?: return@guarded Settled.Ignored
         val status = fresh ?: readStatus(binding) ?: return@guarded paused()
         when {
-            status.epoch == row.toEpoch && matches(row, status, evidence.byServer) -> adopt(row, status, evidence.result)
+            status.epoch == row.toEpoch && mayBeOurs(row) && matches(row, status, evidence.byServer) -> adopt(row, status, evidence.result)
             status.epoch > row.toEpoch -> superseded(row, status)
             // Not consistent with a commit of this transition: nothing is touched, it is judged again later.
             else -> paused()
@@ -109,14 +110,19 @@ internal class TransitionSettler(
         }
     }
 
+    @Suppress("CyclomaticComplexMethod") // One branch per outcome of §11.14.7, in the order they are judged.
     private suspend fun judgeMissing(binding: SyncBinding, row: TransitionRow, status: WireE2eeStatus, cause: MissingCause): Settled {
         val atTarget = status.epoch == row.toEpoch
         val noneUnknown = row.to == NONE && atTarget && status.lastResetEpoch == null
         return when {
-            atTarget && matches(row, status, byServer = false) -> adopt(row, status, null)
+            atTarget && mayBeOurs(row) && matches(row, status, byServer = false) -> adopt(row, status, null)
             // A change to `none` that cannot be told from a reset: nothing to protect (no key), the epoch's nature is judged later.
             // What it may have left out is kept on this device first (§11.14.2).
-            noneUnknown -> discardLocked(binding, E2eeAbortReason.ClosedElsewhere, definitelyNotCommitted = false, readAgain = true)
+            noneUnknown -> {
+                // The row goes now, and with it the intent: a change to `none` this device did send is taken as made (§3.1).
+                if (coversDowngrade(status)) pin.record(row.serverUrl, row.userId, status.encryption)
+                discardLocked(binding, E2eeAbortReason.ClosedElsewhere, definitelyNotCommitted = false, readAgain = true)
+            }
             row.stage == TransitionStage.Starting && status.epoch == row.fromEpoch && status.encryption == row.from && cause != MissingCause.Abort ->
                 resendLocked(binding)
             status.epoch > row.toEpoch -> superseded(row, status)
@@ -126,6 +132,23 @@ internal class TransitionSettler(
                 definitelyNotCommitted = false,
             )
         }
+    }
+
+    // ---- 降級的意圖（§3.1） ----------------------------------------------------------------------
+
+    /**
+     * [status] 比記錄弱時：它是不是這台裝置自己送出的轉換的結果。日誌列在送出前就持久化（目標與編號），只認「提交可能已送出」的列，
+     * 而且只認它的目標等級與目標 epoch；列結束後不能再用來接受別的降級。目標仍加密時還要 keyring 對得上新金鑰。
+     */
+    suspend fun coversDowngrade(status: WireE2eeStatus): Boolean {
+        val row = unsettledRow()?.takeIf { it.toEpoch == status.epoch && it.to == status.encryption } ?: return false
+        return if (row.to == NONE) status.lastResetEpoch?.let { it < row.toEpoch } != false else matches(row, status, byServer = false)
+    }
+
+    /** 降級（關閉、盲化改標準）只有在提交送出過之後才可能是這個轉換做的：沒送過的提交，伺服器說完成了也不採用。 */
+    private fun mayBeOurs(row: TransitionRow): Boolean {
+        val downgrade = (E2eeLevelPin.rank(row.to) ?: 0) < (E2eeLevelPin.rank(row.from) ?: 0)
+        return !downgrade || row.stage == TransitionStage.Committing || row.stage == TransitionStage.Committed || row.stage == TransitionStage.Rebasing
     }
 
     // ---- 狀態讀取之後的結算（§11.14.2(b)） ---------------------------------------------------------
@@ -199,6 +222,7 @@ internal class TransitionSettler(
             store.transaction {
                 store.setMeta(E2eeRuntime.META_ENC, status.encryption)
                 store.setMeta(E2eeRuntime.META_ENC_EPOCH, status.epoch.toString())
+                pin.record(row.serverUrl, row.userId, status.encryption)
                 journal.markRebasing(row.id)
             }
             publishAdopted(row, status)

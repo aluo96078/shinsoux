@@ -1,6 +1,7 @@
 package dev.shinsou.kmp.contract
 
 import dev.shinsou.kmp.domain.model.ReaderImageTransform
+import kotlinx.coroutines.flow.StateFlow
 
 // The download feature and the source bridge, each through what it needs from the other.
 
@@ -39,6 +40,9 @@ public interface ChapterDownloads {
     public suspend fun removeUnfinished(itemId: String)
 
     public suspend fun pauseAll(paused: Boolean)
+
+    /** Whether the whole queue is paused: new entries wait until [pauseAll] lifts it. */
+    public val paused: StateFlow<Boolean>
 
     /**
      * The pages of the chapter's finished download, read from the device; no pages when it has

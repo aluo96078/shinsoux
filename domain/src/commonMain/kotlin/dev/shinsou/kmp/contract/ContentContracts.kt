@@ -1,5 +1,7 @@
 package dev.shinsou.kmp.contract
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import dev.shinsou.kmp.domain.model.ReaderImageTransform
 
 // R4-1 (docs/architecture/0006): host contracts shared by the plugin, local and UI layers.
@@ -674,6 +676,9 @@ public interface ContentCallbacks {
 
     public suspend fun pauseDownloads(paused: Boolean)
 
+    /** Whether the chapter download queue is paused as a whole. */
+    public val downloadsPaused: StateFlow<Boolean>
+
     public companion object {
         public val None: ContentCallbacks = EmptyContentCallbacks()
     }
@@ -696,6 +701,7 @@ public open class EmptyContentCallbacks : ContentCallbacks {
     override suspend fun reorderDownloads(orderedIds: List<String>): Unit = Unit
     override suspend fun clearCompletedDownloads(): Unit = Unit
     override suspend fun pauseDownloads(paused: Boolean): Unit = Unit
+    override val downloadsPaused: StateFlow<Boolean> = MutableStateFlow(false)
 }
 
 public data class ReaderChapter(

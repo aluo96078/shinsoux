@@ -255,6 +255,9 @@ public interface ContentAcquisition {
 
     public suspend fun pauseExtensionDownloadsV2(paused: Boolean)
 
+    /** Whether the extension download queue is paused as a whole. */
+    public val extensionDownloadsPausedV2: StateFlow<Boolean>
+
     public suspend fun materializeExtensionContentV2(
         selection: ExtensionUnitSelectionV2,
         representationId: String? = null,
@@ -525,6 +528,7 @@ public open class EmptyBrowseCallbacks : BrowseCallbacks, ServerSources by Empty
     override suspend fun removeExtensionPublicationDownloadsV2(sourceKey: dev.shinsou.kmp.domain.model.SourceKey, remotePublicationId: String): Unit = Unit
     override suspend fun purgeExtensionPublicationContentV2(sourceKey: dev.shinsou.kmp.domain.model.SourceKey, remotePublicationId: String): Unit = Unit
     override suspend fun pauseExtensionDownloadsV2(paused: Boolean): Unit = Unit
+    override val extensionDownloadsPausedV2: StateFlow<Boolean> = kotlinx.coroutines.flow.MutableStateFlow(false)
     override suspend fun materializeExtensionContentV2(selection: ExtensionUnitSelectionV2, representationId: String?): ExtensionContentMaterializationV2 = error("Extension v2 content storage is unavailable")
     override suspend fun openMaterializedExtensionContentV2(materialization: ExtensionContentMaterializationV2): TypedReaderContentSession = error("Extension v2 reader content is unavailable")
     override suspend fun confirmPluginLogout(eventId: String): Boolean = false

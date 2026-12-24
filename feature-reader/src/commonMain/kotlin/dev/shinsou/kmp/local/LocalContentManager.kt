@@ -743,6 +743,7 @@ public class LocalContentManager(
     override suspend fun clearCompletedDownloads(): Unit = remote.clearCompletedDownloads()
 
     override suspend fun pauseDownloads(paused: Boolean): Unit = remote.pauseDownloads(paused)
+    override val downloadsPaused: StateFlow<Boolean> get() = remote.downloadsPaused
 
     /**
      * Commits the content of [prepared] and writes its rows, together under the repository lock.

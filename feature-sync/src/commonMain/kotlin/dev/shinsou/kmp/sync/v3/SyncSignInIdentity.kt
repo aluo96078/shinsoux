@@ -5,6 +5,7 @@ import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_DEVICE_NAME
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_ERROR
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_INSECURE_LAN
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_LOGIN_GENERATION
+import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_LOGIN_NAME
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_SERVER_URL
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_SIGNED_IN
 import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.META_SYNC_DEVICE_ID
@@ -20,7 +21,9 @@ internal fun SyncV3Store.isSameAccount(address: SyncServerAddress, session: Wire
  * the one transaction a sign-in is committed in ([SyncSessionTokens.replaceSession]), after the previous account's data was cleared when it
  * is another account.
  */
-internal fun SyncV3Store.writeSignInIdentity(address: SyncServerAddress, session: WireSession, loginGeneration: String) {
+internal fun SyncV3Store.writeSignInIdentity(address: SyncServerAddress, session: WireSession, loginGeneration: String, typedName: String? = null) {
+    // Always written, so a sign-in without a typed name never keeps the previous one's.
+    setMeta(META_LOGIN_NAME, typedName?.trim()?.lowercase())
     setMeta(META_SERVER_URL, address.baseUrl)
     setMeta(META_INSECURE_LAN, if (address.insecureLan) "1" else "0")
     setMeta(META_USER_ID, session.user.id)

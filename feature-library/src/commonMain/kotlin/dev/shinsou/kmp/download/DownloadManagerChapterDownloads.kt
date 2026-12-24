@@ -3,11 +3,13 @@ package dev.shinsou.kmp.download
 import dev.shinsou.kmp.contract.ChapterDownloads
 import dev.shinsou.kmp.contract.ReaderChapter
 import dev.shinsou.kmp.contract.ReaderPage
+import dev.shinsou.kmp.data.DownloadIdentities
 import dev.shinsou.kmp.data.ShinsouRepository
 import dev.shinsou.kmp.domain.model.DownloadState
 import dev.shinsou.kmp.domain.model.ReaderImageTransform
 import dev.shinsou.kmp.files.AppFileSystem
 import dev.shinsou.kmp.network.encodedImageHeight
+import kotlinx.coroutines.flow.StateFlow
 
 /** [DownloadManager] and the chapters it finished, as the source bridge uses them. */
 public class DownloadManagerChapterDownloads(
@@ -35,23 +37,21 @@ public class DownloadManagerChapterDownloads(
         manager.pauseAll(paused)
     }
 
+    override val paused: StateFlow<Boolean> get() = manager.paused
+
     override suspend fun downloadedChapter(mangaId: Long, chapterId: Long): ReaderChapter {
-        val queueCompletion = repository.currentSnapshot.downloadQueue.firstOrNull {
-            it.mangaId == mangaId &&
-                it.chapterId == chapterId &&
-                it.state == DownloadState.DOWNLOADED &&
-                it.totalPages > 0 &&
-                it.downloadedPages == it.totalPages
+        val snapshot = repository.currentSnapshot
+        val identity = DownloadCompletionManifests.identity(DownloadIdentities(snapshot), mangaId, chapterId)
+        val queued = snapshot.downloadQueue.firstOrNull {
+            it.mangaId == mangaId && it.chapterId == chapterId && it.state == DownloadState.DOWNLOADED
         }
-        val completed = DownloadCompletionManifests.readValid(fileSystem, mangaId, chapterId)
-            ?: queueCompletion?.let {
-                DownloadCompletionManifests.readValidOrMigrateLegacy(
-                    fileSystem,
-                    mangaId,
-                    chapterId,
-                    it.totalPages,
-                )
-            }
+        val queueCompletion = queued?.takeIf { it.totalPages > 0 && it.downloadedPages == it.totalPages }
+        val completed = identity?.let { id ->
+            DownloadCompletionManifests.readValid(fileSystem, mangaId, chapterId, id, queued != null)
+                ?: queueCompletion?.let {
+                    DownloadCompletionManifests.readValidOrMigrateLegacy(fileSystem, mangaId, chapterId, it.totalPages, id)
+                }
+        }
         if (completed == null) {
             // Marked complete but its bytes do not verify: read online now, download it again.
             manager.requeueBrokenDownload(mangaId, chapterId)

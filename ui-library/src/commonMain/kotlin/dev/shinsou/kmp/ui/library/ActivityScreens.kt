@@ -96,11 +96,13 @@ public fun UpdatesScreen(
     onToggleChapterBookmarks: (Set<Long>) -> Unit = {},
     modifier: Modifier = Modifier,
     loadCoverBytes: (Manga) -> (suspend () -> ByteArray?)? = { null },
+    /** Changes when a restore, reset or import handed the ids out again: the selection goes. */
+    replacement: Long = 0,
 ) {
     val strings = LocalShinsouStrings.current
     var selectedTab by remember { mutableStateOf(UpdatesTab.RECENT) }
-    var selectionMode by remember { mutableStateOf(false) }
-    var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var selectionMode by remember(replacement) { mutableStateOf(false) }
+    var selectedIds by remember(replacement) { mutableStateOf<Set<Long>>(emptySet()) }
     val updateIds = remember(updates) { updates.mapTo(linkedSetOf()) { it.chapter.id } }
 
     LaunchedEffect(updateIds) {
@@ -526,10 +528,12 @@ public fun HistoryScreen(
     onClearHistory: () -> Unit,
     modifier: Modifier = Modifier,
     loadCoverBytes: (Manga) -> (suspend () -> ByteArray?)? = { null },
+    /** Changes when a restore, reset or import replaced the history: the clear prompt goes. */
+    replacement: Long = 0,
 ) {
     val strings = LocalShinsouStrings.current
     var query by remember { mutableStateOf("") }
-    var confirmClear by remember { mutableStateOf(false) }
+    var confirmClear by remember(replacement) { mutableStateOf(false) }
     val filtered = remember(history, query) {
         val normalized = query.trim().lowercase()
         if (normalized.isEmpty()) history else history.filter {

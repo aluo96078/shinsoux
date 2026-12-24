@@ -17,6 +17,7 @@ import dev.shinsou.kmp.ui.i18n.shinsouStringsFor
 import dev.shinsou.kmp.ui.library.ALL_LIBRARY_CATEGORY_ID
 import dev.shinsou.kmp.ui.settings.MoreDestination
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -327,6 +328,34 @@ class ShellSavedStateTest {
             ),
             start = ShellStart(MainSection.LIBRARY, appLocked = false, downloadsPaused = false, dismissMobileInput = {}),
         )
+    }
+
+    @Test
+    fun aReplacedLibraryClearsTheSelectionsAndAnOrdinaryChangeDoesNot() = runTest {
+        val repository = ShinsouRepository()
+        val manga = repository.upsertManga(Manga(source = 1L, url = "/m", title = "M", favorite = true))
+        val app = ShellFixture(this, repository).app
+        backgroundScope.launch { app.clearSelectionsOnReplacement() }
+        runCurrent()
+        app.selection.selectLibraryTitles(setOf(manga.id))
+        app.selection.selectChapters(setOf(1L))
+        app.selection.selectCategory(5L)
+
+        repository.updateManga(manga.id) { it.copy(notes = "read") }
+        runCurrent()
+        assertEquals(setOf(manga.id), app.selection.state.value.libraryIds)
+
+        repository.reset()
+        runCurrent()
+        assertEquals(emptySet(), app.selection.state.value.libraryIds)
+        assertEquals(emptySet(), app.selection.state.value.chapterIds)
+        assertEquals(ALL_LIBRARY_CATEGORY_ID, app.selection.state.value.categoryId)
+
+        // A tab chosen afterwards stays when the shell is shown again.
+        app.selection.selectCategory(6L)
+        backgroundScope.launch { app.clearSelectionsOnReplacement() }
+        runCurrent()
+        assertEquals(6L, app.selection.state.value.categoryId)
     }
 
     @Test

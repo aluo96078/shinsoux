@@ -26,10 +26,22 @@ with open(secret, "w") as f:
     f.write("secret")
 inherited = os.open(secret, os.O_RDONLY)
 if WINDOWS:
+    import _winapi
     import msvcrt
 
-    handle = msvcrt.get_osfhandle(inherited)
+    # The probe can only ask whether the confined copy has a handle of this number, and a small number may be one the copy opened
+    # itself. Numbers are given out from the lowest free one, so enough duplicates held here lead to one the copy never gets to.
+    HANDLE_FLOOR = 0x10000
+    held = []
+    handle = 0
+    while handle < HANDLE_FLOOR:
+        me = _winapi.GetCurrentProcess()
+        handle = _winapi.DuplicateHandle(me, msvcrt.get_osfhandle(inherited), me, 0, False, _winapi.DUPLICATE_SAME_ACCESS)
+        held.append(handle)
+        if len(held) > HANDLE_FLOOR:
+            sys.exit(f"no handle number above {HANDLE_FLOOR:#x} after {len(held)} duplicates")
     os.set_handle_inheritable(handle, True)
+    print(f"inherited handle number {handle:#x}")
     extra = [str(handle), str(os.getpid())]
 elif inherited != 3:
     # Descriptor 3 (before anything else takes that number): the lockdown must close it.

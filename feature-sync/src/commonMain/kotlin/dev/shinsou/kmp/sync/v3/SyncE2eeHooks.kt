@@ -19,8 +19,11 @@ internal class SyncE2eeHooks(
     private val wait: suspend (Long) -> Unit,
     private val publisher: SyncStatePublisher,
     private val mayLeave: suspend (Set<String>) -> Set<String>,
+    private val detached: (suspend () -> Unit) -> Unit,
     private val syncRequest: () -> Unit,
 ) : E2eeHooks {
+    override fun launchDetached(block: suspend () -> Unit) = detached(block)
+
     override suspend fun repositoriesMayLeave(urls: Set<String>): Set<String> = mayLeave(urls)
 
     override suspend fun <T> withCycleLock(block: suspend () -> T): T = locker.locked(block)

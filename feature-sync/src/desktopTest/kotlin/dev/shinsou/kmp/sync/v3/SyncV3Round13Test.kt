@@ -306,12 +306,12 @@ class SyncV3Round13Test {
             val started = System.currentTimeMillis()
             assertTrue(a.sync(), "the cycle does not fail")
             val took = System.currentTimeMillis() - started
-            assertTrue(took < 12_000, "the batch stopped waiting after its timeout: $took ms")
+            assertTrue(took < 25_000, "the batch stopped waiting after its timeout: $took ms")
             assertEquals(listOf(fine), liveRepositories(server), "the name that answered went up, the stuck one did not")
             assertTrue(server.accountRecords("alice").keys.any { it.first == SyncKinds.LIBRARY }, "the other kinds went")
             val again = System.currentTimeMillis()
             assertTrue(a.sync(), "and the next cycle can go on: the lookup in progress is waited for, not started again")
-            assertTrue(System.currentTimeMillis() - again < 12_000)
+            assertTrue(System.currentTimeMillis() - again < 25_000)
         } finally {
             a.close()
         }

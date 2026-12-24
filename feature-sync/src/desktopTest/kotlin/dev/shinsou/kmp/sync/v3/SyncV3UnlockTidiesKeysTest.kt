@@ -16,7 +16,6 @@ class SyncV3UnlockTidiesKeysTest {
         val a = syncedAccount(server)
         val b = plainDevice(server, "B", register = false)
         try {
-            a.service.requestedSyncsPausedForTest = true // nothing in the background can read the state: only the unlock itself is looked at
             a.service.e2ee.enable(E2eeMode.Standard)
             assertEquals(setOf(1L), a.activeEpochs())
             // The account goes to none (epoch 2) without this device hearing of it, and another device turns encryption on again (epoch 3).

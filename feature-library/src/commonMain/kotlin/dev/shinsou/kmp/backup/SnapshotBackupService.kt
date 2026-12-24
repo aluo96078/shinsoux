@@ -3,6 +3,7 @@ package dev.shinsou.kmp.backup
 import dev.shinsou.kmp.data.AppSnapshot
 import dev.shinsou.kmp.data.AppSnapshotJson
 import dev.shinsou.kmp.data.ShinsouRepository
+import dev.shinsou.kmp.data.keepingDeviceState
 import dev.shinsou.kmp.data.withoutPortableSecrets
 import dev.shinsou.kmp.domain.model.BackupStatus
 import kotlinx.serialization.decodeFromString
@@ -84,18 +85,8 @@ public object SnapshotBackupService {
         val sourceTracks = if (selection.tracks) backup.tracks else current.tracks
         val tracks = sourceTracks.filter { it.mangaId in mangaIds }
 
-        val selectedSettings = if (selection.settings) backup.settings else current.settings
-        val settings = selectedSettings.copy(
-            advanced = selectedSettings.advanced.copy(
-                // Secure settings are local and are never imported from a portable backup.
-                proxyApiKey = current.settings.advanced.proxyApiKey,
-            ),
-        )
+        val settings = if (selection.settings) backup.settings else current.settings
         val repositories = if (selection.repositories) backup.extensionRepositories else current.extensionRepositories
-
-        // Runtime-only queues remain local, but must never retain dangling references after restore.
-        val updates = current.updates.filter { it.mangaId in mangaIds && it.chapterId in chapterIds }
-        val downloads = current.downloadQueue.filter { it.mangaId in mangaIds && it.chapterId in chapterIds }
 
         val restored = current.copy(
             revision = current.revision + 1,
@@ -110,11 +101,12 @@ public object SnapshotBackupService {
             categories = categories,
             mangaCategories = mangaCategories,
             histories = histories,
-            updates = updates,
-            downloadQueue = downloads,
             tracks = tracks,
             extensionRepositories = repositories,
-        ).validate()
+        )
+            // Secure settings and runtime queues stay local, and must still mean the same things.
+            .keepingDeviceState(current)
+            .validate()
 
         val counts = RestoreCounts(
             mangas = if (selection.library) mangas.size else 0,

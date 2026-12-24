@@ -57,7 +57,6 @@ class SyncV3SnapshotDurabilityTest {
     }
 
     private fun TestDevice.stopAt(point: String, stopped: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false)) {
-        service.requestedSyncsPausedForTest = true
         service.pullerForTest.applyFault = { at ->
             val name = when (at) {
                 is ApplyPoint.AfterIntent -> "AfterIntent"
@@ -345,6 +344,7 @@ class SyncV3SnapshotDurabilityTest {
             assertIs<E2eeTransitionPhase.Finalized>(phase)
             assertNotNull(a.reconciliationDue(), "the prune did not finish")
 
+            a.requestedSyncs = true // the app that starts again finishes it with a sync of its own
             a.crashAndReopen().start()
             withTimeout(20_000) { while (a.openTransitionStage() != null) delay(20) }
 

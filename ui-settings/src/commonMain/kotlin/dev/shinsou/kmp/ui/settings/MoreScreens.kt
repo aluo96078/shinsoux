@@ -491,11 +491,13 @@ public fun DownloadsScreen(
     /** A platform setting (Android battery optimization) may stop downloads in the background. */
     backgroundRestricted: Boolean = false,
     onLiftBackgroundRestriction: () -> Unit = {},
+    /** Changes when a restore, reset or import handed the ids out again: an open removal or clear prompt goes. */
+    replacement: Long = 0,
 ) {
     val strings = LocalShinsouStrings.current
-    var confirmClear by remember { mutableStateOf(false) }
+    var confirmClear by remember(replacement) { mutableStateOf(false) }
     /** Keys and the state they must still be in; re-checked on confirm, since downloads keep running. */
-    var pendingRemoval by remember { mutableStateOf<Pair<Set<String>, DownloadFilter>?>(null) }
+    var pendingRemoval by remember(replacement) { mutableStateOf<Pair<Set<String>, DownloadFilter>?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
     var filter by remember { mutableStateOf(DownloadFilter.ALL) }
     val unknownTitle = strings.text(StringKey.UNKNOWN_TITLE)
@@ -1020,11 +1022,13 @@ public fun BackupScreen(
     translationOptionsVisible: Boolean = false,
     onIncludePaidTranslationsChange: (Boolean) -> Unit = {},
     onIncludeFreeTranslationsChange: (Boolean) -> Unit = {},
+    /** Changes when a restore, reset or import replaced the library: an open restore, delete or reset prompt goes. */
+    replacement: Long = 0,
 ) {
     val strings = LocalShinsouStrings.current
-    var pendingRestore by remember { mutableStateOf<AutoBackupEntry?>(null) }
-    var pendingDelete by remember { mutableStateOf<AutoBackupEntry?>(null) }
-    var confirmLocalReset by remember { mutableStateOf(false) }
+    var pendingRestore by remember(replacement) { mutableStateOf<AutoBackupEntry?>(null) }
+    var pendingDelete by remember(replacement) { mutableStateOf<AutoBackupEntry?>(null) }
+    var confirmLocalReset by remember(replacement) { mutableStateOf(false) }
     Column(modifier.fillMaxSize()) {
         ScreenHeader(
             title = strings.backup,
@@ -1064,6 +1068,10 @@ public fun BackupScreen(
                         state.errorMessage?.let {
                             Spacer(Modifier.height(10.dp))
                             Text(it, color = MaterialTheme.colorScheme.error)
+                        }
+                        if (state.proxyReviewRequired) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(strings.text(StringKey.RESTORE_DISABLED_THE_PROXY), color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
@@ -1403,6 +1411,7 @@ public fun <S> SyncScreen(
     modifier: Modifier = Modifier,
     kinds: dev.shinsou.kmp.domain.model.SyncKindSettings = dev.shinsou.kmp.domain.model.SyncKindSettings(),
     onKindsChange: (dev.shinsou.kmp.ui.core.SettingsEdit<dev.shinsou.kmp.domain.model.SyncKindSettings>) -> Unit = {},
+    copySecret: (label: String, text: String) -> Boolean = { _, _ -> false },
 ) where S : SyncAccount, S : SyncSharing {
     val strings = LocalShinsouStrings.current
     Column(modifier.fillMaxSize()) {
@@ -1410,7 +1419,7 @@ public fun <S> SyncScreen(
             title = strings.text(StringKey.SYNC),
             leading = { IconButton(onClick = onBack) { Icon(Icons.Outlined.ArrowBack, strings.text(StringKey.BACK)) } },
         )
-        SyncSettingsPane(sync, copyText, kinds, onKindsChange)
+        SyncSettingsPane(sync, copyText, kinds, onKindsChange, copySecret)
     }
 }
 

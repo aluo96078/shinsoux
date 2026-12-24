@@ -171,6 +171,9 @@ CREATE TABLE IF NOT EXISTS sync3_push_deferred(
 meta:
 SELECT v FROM sync3_meta WHERE k = ?;
 
+metaBetween:
+SELECT k, v FROM sync3_meta WHERE k >= ? AND k < ?;
+
 putMeta:
 INSERT OR REPLACE INTO sync3_meta(k, v) VALUES (?, ?);
 
@@ -349,7 +352,8 @@ clearWorkIdentities:
 DELETE FROM sync3_work_identity;
 
 clearMeta:
-DELETE FROM sync3_meta;
+-- The confirmed encryption level per account (E2eeLevelPin) outlives sign-outs and account switches.
+DELETE FROM sync3_meta WHERE k NOT LIKE 'e2ee.pin.%';
 
 -- ---- E2EE remote keys -----------------------------------------------------------------------
 

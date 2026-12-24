@@ -9,6 +9,8 @@ import dev.shinsou.kmp.files.AppFileSystem
 import dev.shinsou.kmp.logging.Log
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -49,6 +51,8 @@ public class AutoBackupService(
     private val appVersion: String = dev.shinsou.kmp.buildinfo.SHINSOU_APP_VERSION,
     private val deviceId: String? = null,
     private val now: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+    /** Where the backup list is read: off the caller's (UI) thread. */
+    private val listDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     /**
      * Translation data for backups (ADR-0004 §4.2), set once the app's translation feature
@@ -80,7 +84,7 @@ public class AutoBackupService(
         }
     }
 
-    /** Lists valid and damaged automatic backups, newest first, so damaged files can be deleted. */
+    /** Lists the automatic backups, newest first; an empty or unreadable file is shown as damaged. */
     public suspend fun listBackups(): List<AutoBackupEntry> = AUTO_BACKUP_OPERATION_MUTEX.withLock { listBackupsLocked() }
 
     /** Applies the current retention setting immediately and returns the remaining backups. */
@@ -203,39 +207,27 @@ public class AutoBackupService(
             .forEach { fileSystem.delete("$AUTO_BACKUP_DIRECTORY/${it.fileName}") }
     }
 
-    private suspend fun listBackupsLocked(): List<AutoBackupEntry> = fileSystem.list(AUTO_BACKUP_DIRECTORY)
-        .mapNotNull { path ->
-            val normalized = path.replace('\\', '/').trim('/')
-            if (normalized.substringBeforeLast('/', "") != AUTO_BACKUP_DIRECTORY) return@mapNotNull null
-            val fileName = normalized.substringAfterLast('/')
-            val fallbackCreatedAt = autoBackupTimestamp(fileName) ?: return@mapNotNull null
-            val bytes = fileSystem.read(normalized)
-                ?: return@mapNotNull AutoBackupEntry(
-                    fileName = fileName,
-                    createdAt = fallbackCreatedAt,
-                    recoverable = false,
-                    errorMessage = "Backup file is unavailable.",
-                )
-            try {
-                val envelope = SnapshotBackupService.decode(bytes)
+    /**
+     * Name and size only: the name carries the time and revision, and decoding every backup (each a
+     * whole library) to draw a list froze the screen. A file's content is verified when restored.
+     */
+    private suspend fun listBackupsLocked(): List<AutoBackupEntry> = withContext(listDispatcher) {
+        fileSystem.list(AUTO_BACKUP_DIRECTORY)
+            .mapNotNull { path ->
+                val normalized = path.replace('\\', '/').trim('/')
+                if (normalized.substringBeforeLast('/', "") != AUTO_BACKUP_DIRECTORY) return@mapNotNull null
+                val fileName = normalized.substringAfterLast('/')
+                val createdAt = autoBackupTimestamp(fileName) ?: return@mapNotNull null
+                val size = runCatchingCancellable { fileSystem.size(normalized) }.getOrNull()
                 AutoBackupEntry(
                     fileName = fileName,
-                    createdAt = envelope.createdAt,
-                    appVersion = envelope.appVersion,
-                    sizeBytes = bytes.size.toLong(),
-                )
-            } catch (error: Throwable) {
-                if (error is CancellationException) throw error
-                AutoBackupEntry(
-                    fileName = fileName,
-                    createdAt = fallbackCreatedAt,
-                    sizeBytes = bytes.size.toLong(),
-                    recoverable = false,
-                    errorMessage = error.message ?: "Backup is damaged.",
+                    createdAt = createdAt,
+                    sizeBytes = size ?: 0,
+                    recoverable = size != null && size > 0,
                 )
             }
-        }
-        .sortedWith(compareByDescending<AutoBackupEntry> { it.createdAt }.thenByDescending { it.fileName })
+            .sortedWith(compareByDescending<AutoBackupEntry> { it.createdAt }.thenByDescending { it.fileName })
+    }
 
     private suspend fun markFailure(message: String) {
         runCatchingCancellable {

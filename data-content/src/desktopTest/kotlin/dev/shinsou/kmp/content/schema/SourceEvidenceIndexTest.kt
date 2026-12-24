@@ -164,8 +164,11 @@ class SourceEvidenceIndexTest {
         fun scan(evidence: String) = runtime.publications.allOutlines().filter { title -> title.acquisitions.any { it.sourceEvidence == evidence } }.map { it.key }
         scan("e107")
         runtime.publications.findBySourceEvidence("e107")
-        val scanned = TimeSource.Monotonic.markNow().let { start -> repeat(RUNS) { scan("e107") }; start.elapsedNow() / RUNS }
-        val looked = TimeSource.Monotonic.markNow().let { start -> repeat(RUNS) { runtime.publications.findBySourceEvidence("e107") }; start.elapsedNow() / RUNS }
+        fun time(block: () -> Unit) = TimeSource.Monotonic.markNow().let { start -> block(); start.elapsedNow() }
+        // The fastest of a few, taken in turns: a pause of the machine (a busy CI runner) is not the cost of either.
+        val rounds = List(RUNS) { time { scan("e107") } to time { runtime.publications.findBySourceEvidence("e107") } }
+        val scanned = rounds.minOf { it.first }
+        val looked = rounds.minOf { it.second }
         println("SOURCE-EVIDENCE-LOOKUP library=$LIBRARY scan=${scanned.inWholeMilliseconds}ms lookup=${looked.inWholeMicroseconds / 1000.0}ms")
         assertEquals(scan("e107"), runtime.publications.findBySourceEvidence("e107").map { it.key })
         assertTrue(looked * 3 < scanned, "scan=$scanned lookup=$looked")
@@ -176,6 +179,6 @@ class SourceEvidenceIndexTest {
         const val UNITS = 1
         const val NOVEL_UNITS = 200
         const val BATCH = 500
-        const val RUNS = 3
+        const val RUNS = 7
     }
 }

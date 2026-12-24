@@ -283,26 +283,46 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
         send(baseUrl, HttpMethod.Delete, "/api/v1/me/password", token)
     }
 
-    suspend fun createHandoff(baseUrl: String, token: String, publicKey: String): WireHandoffCreated = call(
-        baseUrl, HttpMethod.Post, "/api/v1/me/e2ee/handoffs", token, WireHandoffCreateRequest(publicKey),
+    // ---- device hand-off v2 (e2ee.md §10.6) ----
+
+    suspend fun createHandoff(baseUrl: String, token: String, commitment: String): WireHandoffCreated = call(
+        baseUrl, HttpMethod.Post, HANDOFFS, token, WireHandoffCreateRequest(commitment),
         WireHandoffCreateRequest.serializer(), WireHandoffCreated.serializer(),
     )
 
     suspend fun listHandoffs(baseUrl: String, token: String): List<WireHandoffOffer> = call<Unit, WireHandoffList>(
-        baseUrl, HttpMethod.Get, "/api/v1/me/e2ee/handoffs", token, null, null, WireHandoffList.serializer(),
+        baseUrl, HttpMethod.Get, HANDOFFS, token, null, null, WireHandoffList.serializer(),
     ).handoffs
+
+    suspend fun getHandoff(baseUrl: String, token: String, id: String): WireHandoffState = call<Unit, WireHandoffState>(
+        baseUrl, HttpMethod.Get, handoffPath(id), token, null, null, WireHandoffState.serializer(),
+    )
+
+    suspend fun respondHandoff(baseUrl: String, token: String, id: String, response: WireHandoffRespond) {
+        perform(
+            ApiCall(baseUrl, HttpMethod.Post, "${handoffPath(id)}/respond", token),
+            response,
+            WireHandoffRespond.serializer(),
+        )
+    }
+
+    suspend fun revealHandoff(baseUrl: String, token: String, id: String, reveal: WireHandoffReveal) {
+        perform(ApiCall(baseUrl, HttpMethod.Post, "${handoffPath(id)}/reveal", token), reveal, WireHandoffReveal.serializer())
+    }
 
     suspend fun deliverHandoff(baseUrl: String, token: String, id: String, sealed: String) {
         perform(
-            ApiCall(baseUrl, HttpMethod.Post, "/api/v1/me/e2ee/handoffs/${id.encodeURLPathPart()}/deliver", token),
+            ApiCall(baseUrl, HttpMethod.Post, "${handoffPath(id)}/deliver", token),
             WireHandoffDeliver(sealed),
             WireHandoffDeliver.serializer(),
         )
     }
 
-    suspend fun pollHandoff(baseUrl: String, token: String, id: String): WireHandoffPoll = call<Unit, WireHandoffPoll>(
-        baseUrl, HttpMethod.Get, "/api/v1/me/e2ee/handoffs/${id.encodeURLPathPart()}", token, null, null, WireHandoffPoll.serializer(),
-    )
+    suspend fun cancelHandoff(baseUrl: String, token: String, id: String) {
+        send(baseUrl, HttpMethod.Delete, handoffPath(id), token)
+    }
+
+    private fun handoffPath(id: String) = "$HANDOFFS/${id.encodeURLPathPart()}"
 
     /**
      * A disclosure never carries the work's repository address: it is optional on the wire, and the local descriptor may hold one the repository
@@ -549,6 +569,7 @@ internal class SyncApi(http: HttpClient, private val refreshHttp: HttpClient = h
         private val SEND_GATE = AttributeKey<() -> Boolean>("shinsou.refresh.sendGate")
 
         private const val HTTP_UNAUTHORIZED = 401
+        private const val HANDOFFS = "/api/v1/me/e2ee/handoffs"
         private val HANDSHAKE_STATUS = Regex("""expected status code 101 but was:? (\d{3})""")
 
         /**

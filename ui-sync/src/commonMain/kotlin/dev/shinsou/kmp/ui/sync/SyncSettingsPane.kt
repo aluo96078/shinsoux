@@ -92,6 +92,8 @@ public fun <S> SyncSettingsPane(
     copyText: (label: String, text: String) -> Boolean = { _, _ -> false },
     kinds: SyncKindSettings = SyncKindSettings(),
     onKindsChange: (SettingsEdit<SyncKindSettings>) -> Unit = {},
+    /** Copies a recovery key: [copyText] for secrets. */
+    copySecret: (label: String, text: String) -> Boolean = { _, _ -> false },
 ) where S : SyncAccount, S : SyncSharing {
     val strings = LocalShinsouStrings.current
     if (sync == null) {
@@ -105,7 +107,7 @@ public fun <S> SyncSettingsPane(
     CompositionLocalProvider(LocalE2eePasskeyHooks provides hooks) {
         SettingsList {
             if (state.signedIn) {
-                item { SignedInSection(sync, state, kinds, onKindsChange, copyText) }
+                item { SignedInSection(sync, state, kinds, onKindsChange, copySecret) }
                 if (state.sharingEnabled) item { SharingSection(sync, copyText) }
             } else {
                 item { SignedOutSection(sync, state) }
@@ -419,7 +421,7 @@ private fun SignedInSection(
     state: SyncUiState,
     kinds: SyncKindSettings,
     onKindsChange: (SettingsEdit<SyncKindSettings>) -> Unit,
-    copyText: (label: String, text: String) -> Boolean,
+    copySecret: (label: String, text: String) -> Boolean,
 ) {
     val strings = LocalShinsouStrings.current
     val scope = rememberCoroutineScope()
@@ -489,7 +491,7 @@ private fun SignedInSection(
             }
         }
         // 端對端加密：只有同步服務本身支援加密（SyncEncryption）時才有這張卡。
-        (sync as? SyncEncryption)?.let { E2eeCard(it, copyText) }
+        (sync as? SyncEncryption)?.let { E2eeCard(it, copySecret) }
         // Passkey：伺服器開放時才有這張卡（清單、新增、改名、刪除，以及設定或移除密碼）。
         (sync as? SyncPasskeyHost)?.takeIf { features?.passkeys == true }?.let { host ->
             PasskeyCard(host.passkeys, sync as? SyncEncryption, LocalE2eePasskeyHooks.current, features?.passwordless == true)
@@ -695,7 +697,6 @@ internal fun Throwable.userMessage(strings: ShinsouStrings): String = when (this
             E2eeUnlockFailure.WrongKey -> StringKey.E2EE_ERROR_WRONG_KEY
             E2eeUnlockFailure.NoSuchWrap -> StringKey.E2EE_ERROR_NO_SUCH_WRAP
             E2eeUnlockFailure.KeyringMissing -> StringKey.E2EE_ERROR_KEYRING_MISSING
-            E2eeUnlockFailure.InvalidHandoff -> StringKey.E2EE_ERROR_INVALID_HANDOFF
         },
     )
     is E2eeUnsupportedStorageException -> strings.text(StringKey.E2EE_ERROR_UNSUPPORTED_STORAGE_X, reason)
@@ -756,7 +757,8 @@ internal fun Throwable.userMessage(strings: ShinsouStrings): String = when (this
         "invalid_keyring" -> strings.text(StringKey.E2EE_ERROR_INVALID_KEYRING)
         "e2ee_not_blinded" -> strings.text(StringKey.E2EE_ERROR_NOT_BLINDED)
         "handoff_limit" -> strings.text(StringKey.E2EE_ERROR_HANDOFF_LIMIT)
-        "handoff_delivered" -> strings.text(StringKey.E2EE_ERROR_HANDOFF_DELIVERED)
+        "handoff_state" -> strings.text(StringKey.E2EE_ERROR_HANDOFF_STATE)
+        "handoff_commitment_mismatch" -> strings.text(StringKey.E2EE_ERROR_HANDOFF_COMMITMENT)
         else -> message.orEmpty().ifBlank { code }
     }
     else -> message ?: strings.text(StringKey.SOMETHING_WENT_WRONG)

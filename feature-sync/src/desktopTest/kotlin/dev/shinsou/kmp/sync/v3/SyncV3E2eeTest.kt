@@ -404,6 +404,8 @@ class SyncV3E2eeTest {
             assertTrue(stored.values.flatMap { it.fields.values }.none { (it.value as? JsonPrimitive)?.content?.startsWith("e1.") == true })
             assertEquals(before, a.view(), "turning it off changes nothing locally")
 
+            assertFalse(b.sync(), "turned off on another device: this one asks first")
+            b.service.e2ee.confirmDowngrade(assertIs<E2eeState.DowngradeSuspected>(b.state()))
             assertTrue(b.sync())
             assertEquals(E2eeState.Off, b.state())
             assertEquals(before, b.view())
@@ -428,6 +430,8 @@ class SyncV3E2eeTest {
             assertTrue(c.sync())
             assertTrue(c.view().none { it.value == "true" && it.key.startsWith("fav:") }, "C had no library of its own")
             // A still holds its AMK for the old epoch, but the server moved on: it follows the 410.
+            assertFalse(a.sync())
+            a.service.e2ee.confirmDowngrade(assertIs<E2eeState.DowngradeSuspected>(a.state()))
             assertTrue(a.sync())
             assertEquals(E2eeState.Off, a.state())
             assertTrue(a.view().any { it.key.startsWith("fav:") && it.value == "true" }, "A's library survived")
@@ -450,14 +454,15 @@ class SyncV3E2eeTest {
         val b = lockedSecondDevice(server)
         try {
             val request = b.service.e2ee.requestHandoff()
-            assertEquals(E2eeHandoffStatus.Pending, b.service.e2ee.checkHandoff(request))
+            assertEquals(E2eeHandoffStatus.Waiting, b.service.e2ee.checkHandoff(request))
 
-            val offer = a.service.e2ee.pendingHandoffs().single()
-            assertEquals(request.sas, offer.sas, "both devices show the same six digits")
-            assertEquals(6, offer.sas.length)
-            a.service.e2ee.approveHandoff(offer)
+            val approval = a.service.e2ee.respondHandoff(a.service.e2ee.pendingHandoffs().single())
+            val shown = assertIs<E2eeHandoffStatus.Compare>(b.service.e2ee.checkHandoff(request))
+            assertEquals(shown, a.service.e2ee.checkHandoff(approval), "both devices show the same six digits")
+            assertEquals(6, shown.sas.length)
+            assertEquals(E2eeHandoffStatus.Delivered, a.service.e2ee.confirmHandoff(approval))
 
-            assertEquals(E2eeHandoffStatus.Unlocked, b.service.e2ee.checkHandoff(request))
+            assertEquals(E2eeHandoffStatus.Unlocked, b.service.e2ee.confirmHandoff(request))
             assertEquals(E2eeState.Unlocked(1, E2eeMode.Blinded), b.state())
             assertTrue(a.service.e2ee.pendingHandoffs().isEmpty())
             repeat(2) { assertTrue(b.sync()); assertTrue(a.sync()) }

@@ -15,11 +15,17 @@ import java.util.Properties
  * cycles). With SQLDelight's plain `JdbcSqliteDriver`, a deferred transaction that read and then
  * writes after another connection wrote fails at once with SQLITE_BUSY, which no busy timeout
  * helps, so tests failed now and then for a reason the app does not have.
+ *
+ * Unlike the app's, nothing waits for the disk and the rollback journal stays in memory: the file is thrown away
+ * after the test, and a "crash" in these tests stops the service, not the machine. Waiting for the disk at every
+ * small write took the suite over an hour on Windows CI.
  */
 internal class TestFileSqliteDriver(private val url: String) : JdbcDriver() {
     private val properties = Properties().apply {
         put("busy_timeout", BUSY_TIMEOUT_MILLIS.toString())
         put("foreign_keys", "true")
+        put("synchronous", "OFF")
+        put("journal_mode", "MEMORY")
     }
     private val connections = ThreadLocal<Connection>()
     private val listeners = linkedMapOf<String, MutableSet<Query.Listener>>()
