@@ -42,7 +42,8 @@ internal object PortableLocator {
 internal class SyncOutgoing(
     private val snapshot: AppSnapshot,
     private val identity: SyncIdentityResolver,
-    private val categoryKey: (Long) -> String?,
+    /** The record key of a local category; null when it has none (yet). */
+    val categoryKey: (Long) -> String?,
 ) {
     private val linksByManga: Map<Long, List<Long>> by lazy {
         val map = HashMap<Long, MutableList<Long>>()
@@ -64,6 +65,10 @@ internal class SyncOutgoing(
     val chapterById: Map<Long, Chapter> by lazy { snapshot.chapters.associateBy { it.id } }
     val categoryById: Map<Long, Category> by lazy { snapshot.categories.associateBy { it.id } }
     private val settingsJson: JsonObject by lazy { PortableSettings.encode(snapshot.settings) }
+
+    /** Whether every category [manga] is in has a record key, so `categoryIds` can say all of them. */
+    fun categoriesHaveKeys(manga: Manga): Boolean =
+        linksByManga[manga.id].orEmpty().all { it == Category.Default.id || categoryKey(it) != null }
 
     fun libraryValue(manga: Manga, field: String): JsonElement? = when (field) {
         "addedAt" -> JsonPrimitive(manga.dateAdded)

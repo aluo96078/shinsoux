@@ -8,15 +8,12 @@ import dev.shinsou.kmp.sync.v3.SyncV3Service.Companion.PROMOTE_CHUNK
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
-import kotlin.uuid.ExperimentalUuidApi
-import kotlin.uuid.Uuid
 
 /**
  * Turns the marks of local edits into key-addressed records ready to push. Repositories have no
  * marks: their wish is kept in `sync3_repo_intent` and sent by [planRepository]. [installedPackages]
  * is what this device last reported as installed, null until it reported.
  */
-@OptIn(ExperimentalUuidApi::class)
 internal class SyncPromoter(
     private val context: SyncV3Context,
     private val installedPackages: () -> List<AccountPackage>?,
@@ -27,8 +24,11 @@ internal class SyncPromoter(
     private val store = context.store
     private val identity = context.identity
 
-    /** Turns observed edits (by local ref) into key-addressed records with their current values. */
-    fun promoteAll() {
+    /**
+     * Turns observed edits (by local ref) into key-addressed records with their current values. [accountListed] is false while the
+     * download of the account did not reach its end: a category that has no record key yet keeps its marks then (see [CategoryKeys]).
+     */
+    fun promoteAll(accountListed: Boolean = true) {
         // A kind switched off here keeps its edits marked: they are promoted, with the clocks they
         // were made at, once the switch is turned back on.
         val enabled = context.enabledKinds()
@@ -36,7 +36,7 @@ internal class SyncPromoter(
         if (refs.isEmpty()) return
         val snapshot = repository.currentSnapshot
         identity.resetCache()
-        val outgoing = SyncOutgoing(snapshot, identity, ::categoryKeyFor)
+        val outgoing = SyncOutgoing(snapshot, identity, CategoryKeys(store, snapshot, accountListed)::keyOf)
         beforeChunks()
         // Tombstones first: a title removed and re-added under a new local id must end up live.
         val (gone, present) = refs.partition { (kind, ref) -> entityMissing(kind, ref, outgoing) }
@@ -107,11 +107,6 @@ internal class SyncPromoter(
         }
     }
 
-    private fun categoryKeyFor(localId: Long): String? {
-        if (localId == Category.Default.id) return "default"
-        return store.categoryUuid(localId) ?: Uuid.random().toString().also { store.bindCategory(localId, it) }
-    }
-
     private fun promoteRef(kind: String, ref: String, out: SyncOutgoing) {
         val rows = store.dirtyFor(kind, ref)
         if (rows.isEmpty()) return
@@ -136,7 +131,7 @@ internal class SyncPromoter(
             SyncKinds.CATEGORY -> {
                 val category = out.categoryById[id]
                 if (category == null) return tombstone(kind, rows)
-                val key = categoryKeyFor(id) ?: return
+                val key = out.categoryKey(id) ?: return // no key yet: it waits, with its marks
                 promoteInto(kind, key, rows, null, null, null, live = true) { field -> out.categoryValue(category, field) }
             }
             SyncKinds.UNIT -> {
@@ -170,7 +165,10 @@ internal class SyncPromoter(
                     SyncKinds.LIBRARY -> manga.favorite
                     else -> out.historyValue(manga, work, "lastReadAt") != null
                 }
-                promoteInto(kind, work.recordKey, rows, null, null, workJson, live) { field ->
+                // Categories that wait for their key: which ones the title is in waits with them, the rest goes.
+                val ready = rows.filterNot { kind == SyncKinds.LIBRARY && it.field == "categoryIds" && !out.categoriesHaveKeys(manga) }
+                if (ready.isEmpty()) return
+                promoteInto(kind, work.recordKey, ready, null, null, workJson, live) { field ->
                     when (kind) {
                         SyncKinds.LIBRARY -> out.libraryValue(manga, field)
                         SyncKinds.HISTORY -> out.historyValue(manga, work, field)
@@ -178,7 +176,7 @@ internal class SyncPromoter(
                     }
                 }
                 if (kind == SyncKinds.LIBRARY && work is SyncedWork.Local && manga.favorite) {
-                    promoteLocalLibraryExtras(work.recordKey, manga, rows)
+                    promoteLocalLibraryExtras(work.recordKey, manga, ready)
                 }
             }
         }

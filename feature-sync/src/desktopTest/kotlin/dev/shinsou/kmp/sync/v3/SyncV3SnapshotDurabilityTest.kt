@@ -65,7 +65,8 @@ class SyncV3SnapshotDurabilityTest {
                 is ApplyPoint.AfterFlush -> "AfterFlush"
                 is ApplyPoint.AfterCommit -> "AfterCommit"
             }
-            if (at.chunkNumber() == 1 && name == point && stopped.compareAndSet(false, true)) {
+            // The first batch that changes the library, whatever its number: one before it may have had nothing to change.
+            if (name == point && stopped.compareAndSet(false, true)) {
                 if (point == "AfterPublish(written)") {
                     // The background writer is given the time to put that revision on the disk before the app dies.
                     runBlocking { withTimeout(10_000) { while (libraryPersistenceSaved() != repository.currentSnapshot.revision) delay(5) } }
@@ -73,13 +74,6 @@ class SyncV3SnapshotDurabilityTest {
                 throw StoppedException()
             }
         }
-    }
-
-    private fun ApplyPoint.chunkNumber(): Int = when (this) {
-        is ApplyPoint.AfterIntent -> n
-        is ApplyPoint.AfterPublish -> n
-        is ApplyPoint.AfterFlush -> n
-        is ApplyPoint.AfterCommit -> n
     }
 
     private var currentPersistence: TestLibraryPersistence? = null
