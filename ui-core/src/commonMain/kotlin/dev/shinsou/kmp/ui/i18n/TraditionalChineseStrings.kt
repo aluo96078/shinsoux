@@ -561,7 +561,7 @@ internal val TraditionalChineseTable: Map<StringKey, String> = mapOf(
     StringKey.NEWEST_FIRST_X_CHAPTERS to "最新在前 · {0} 章",
     StringKey.NEWLY_ADDED_LIBRARY_TITLES_ARE_PLACED_HERE to "新加入書庫的作品會放在這裡",
     StringKey.NEW_CATEGORY to "新增分類",
-    StringKey.NEXT to "下一節",
+    StringKey.NEXT to "下一步",
     StringKey.NEXT_CHAPTER to "下一章",
     StringKey.NEXT_MONTH to "下個月",
     StringKey.NOBODY to "不接受任何人",
