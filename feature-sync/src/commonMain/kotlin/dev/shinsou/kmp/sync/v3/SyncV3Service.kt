@@ -1078,7 +1078,10 @@ public class SyncV3Service internal constructor(
         val described = pusher.sourcesFingerprint(identity.sources)
         // An unfinished removal of a resync is cleaned up before an edit is promoted (a new category may have taken a freed id).
         puller.settlePruneJournal()
-        promoter.promoteAll()
+        // An account this device has not downloaded yet: its edits wait for the download, so a category of the library is matched to the
+        // account's one of the same name instead of going up as a second one (each sign-in would add another copy).
+        val downloaded = context.cursor > 0L
+        if (downloaded) promoter.promoteAll()
         // E2EE gate: a locked or set-up-pending account stops here, before anything leaves the device.
         // A catch-up the server refused (an old server's 410): the cycle goes on with what it can do, but it does not end as a success (ADR-0015 §11.18.4).
         // The flag of an earlier round is dropped first; what the reconciliation inside beforeSync meets belongs to this round (§11.19.5).
@@ -1092,6 +1095,9 @@ public class SyncV3Service internal constructor(
         // or kept everything, docs/architecture/0017 I8) is built by a download from the start; it judges only the mirror, never the other kinds
         // (those are the reconciliation's, ADR-0015 §11.14.3).
         refused = (if (store.repositoryMirrorComplete()) pullJudgingGone() else pullForMirrorJudgingGone()) || refused
+        // What a 410 inside the pull ran into counts too: the account was not read to its end.
+        refused = e2ee.takeRefusedCatchUp() || refused
+        if (!downloaded) promoter.promoteAll(accountListed = !refused)
         // After the pull: the clock may only come down to what the server is known to hold, and a
         // push whose answer was lost is only known about once it has been pulled.
         // The download of the whole account that establishes the floor is a reconciliation: it prunes as a resync does (docs/architecture/0017).
