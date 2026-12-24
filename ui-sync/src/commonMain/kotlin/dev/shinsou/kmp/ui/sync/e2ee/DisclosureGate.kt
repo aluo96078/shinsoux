@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.shinsou.kmp.concurrent.runCatchingCancellable
 import dev.shinsou.kmp.sync.v3.SyncApiException
@@ -92,7 +93,7 @@ internal fun DisclosureDialog(gate: DisclosureGate) {
         onDismissRequest = { decision.complete(DisclosureDecision(confirmed = false, dontAskAgain = false)) },
         title = { Text(strings.text(StringKey.E2EE_DISCLOSE_TITLE)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(strings.text(StringKey.E2EE_DISCLOSE_BODY_X, title), style = MaterialTheme.typography.bodyMedium)
                 Text(
                     strings.text(StringKey.E2EE_DISCLOSE_WITHDRAW_NOTE),

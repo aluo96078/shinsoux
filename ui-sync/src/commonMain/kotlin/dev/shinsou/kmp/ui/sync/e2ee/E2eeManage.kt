@@ -5,8 +5,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,7 +62,7 @@ internal fun SetPassphraseDialog(
         onDismissRequest = { if (!task.busy) onDismiss() },
         title = { Text(strings.text(if (replacing) StringKey.E2EE_CHANGE_PASSPHRASE else StringKey.E2EE_SET_PASSPHRASE)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(strings.text(StringKey.E2EE_PASSPHRASE_EXPLAIN), style = MaterialTheme.typography.bodySmall)
                 PassphraseFields(passphrase, confirm, { passphrase = it }, { confirm = it }, issue, enabled = !task.busy)
                 if (task.busy) Text(strings.text(StringKey.E2EE_WORKING), style = MaterialTheme.typography.bodySmall)
@@ -89,7 +87,7 @@ internal fun RemovePassphraseDialog(manager: E2eeManager, prompter: ReauthPrompt
         onDismissRequest = { if (!task.busy) onDismiss() },
         title = { Text(strings.text(StringKey.E2EE_REMOVE_PASSPHRASE)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(strings.text(StringKey.E2EE_REMOVE_PASSPHRASE_EXPLAIN), style = MaterialTheme.typography.bodyMedium)
                 TaskStatus(task)
             }
@@ -133,7 +131,7 @@ internal fun RegenerateRecoveryKeyDialog(
         title = { Text(strings.text(StringKey.E2EE_REGENERATE_RECOVERY_KEY)) },
         text = {
             Column(
-                Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                Modifier.dialogBodyScroll(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 when (step) {
@@ -190,7 +188,7 @@ internal fun DisableDialog(manager: E2eeManager, prompter: ReauthPrompter, onDis
         onDismissRequest = { if (!task.busy) onDismiss() },
         title = { Text(strings.text(StringKey.E2EE_TURN_OFF)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!started) {
                     Callout(
                         strings.text(StringKey.E2EE_TURN_OFF_WARNING),
@@ -260,7 +258,7 @@ internal fun ResetDialog(manager: E2eeManager, prompter: ReauthPrompter, onDismi
         onDismissRequest = { if (!task.busy) onDismiss() },
         title = { Text(strings.text(StringKey.E2EE_RESET)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Callout(strings.text(StringKey.E2EE_RESET_WARNING), danger = true)
                 confirmation?.let { Text(strings.text(StringKey.E2EE_RESET_EPOCH_X, it.fromEpoch), style = MaterialTheme.typography.bodyMedium) }
                 changedTo?.let { Callout(strings.text(StringKey.E2EE_RESET_CHANGED_X, it), danger = true) }
@@ -330,7 +328,7 @@ internal fun HandoffApprovalsDialog(manager: E2eeManager, onChanged: (Int) -> Un
         title = { Text(strings.text(StringKey.E2EE_DEVICE_REQUESTS)) },
         text = {
             Column(
-                Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                Modifier.dialogBodyScroll(),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 val current = session
@@ -392,7 +390,7 @@ internal fun DisclosuresDialog(manager: E2eeManager, onDismiss: () -> Unit) {
         title = { Text(strings.text(StringKey.E2EE_DISCLOSURES)) },
         text = {
             Column(
-                Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
+                Modifier.dialogBodyScroll(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(strings.text(StringKey.E2EE_DISCLOSURES_EXPLAIN), style = MaterialTheme.typography.bodySmall)

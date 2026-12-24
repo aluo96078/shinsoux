@@ -49,7 +49,7 @@ internal fun RecoveryKeyUnlockDialog(manager: E2eeManager, onDismiss: () -> Unit
         onDismissRequest = { if (!task.busy) onDismiss() },
         title = { Text(strings.text(StringKey.E2EE_UNLOCK_WITH_RECOVERY_KEY)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(strings.text(StringKey.E2EE_UNLOCK_RECOVERY_EXPLAIN), style = MaterialTheme.typography.bodyMedium)
                 OutlinedTextField(
                     value = text,
@@ -84,7 +84,7 @@ internal fun PassphraseUnlockDialog(manager: E2eeManager, onDismiss: () -> Unit)
         onDismissRequest = { if (!task.busy) onDismiss() },
         title = { Text(strings.text(StringKey.E2EE_UNLOCK_WITH_PASSPHRASE)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = passphrase,
                     onValueChange = { passphrase = it },
@@ -119,7 +119,7 @@ internal fun PasskeyUnlockDialog(manager: E2eeManager, hooks: E2eePasskeyHooks, 
         onDismissRequest = { if (!task.busy) onDismiss() },
         title = { Text(strings.text(StringKey.E2EE_UNLOCK_WITH_PASSKEY)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(strings.text(StringKey.E2EE_PASSKEY_TRUST_NOTE), style = MaterialTheme.typography.bodySmall)
                 TaskStatus(task)
             }
@@ -149,7 +149,7 @@ internal fun AddPasskeyUnlockDialog(
         onDismissRequest = { if (!task.busy) onDismiss() },
         title = { Text(strings.text(StringKey.PASSKEY_ADD_UNLOCK)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(strings.text(StringKey.PASSKEY_ADD_UNLOCK_EXPLAIN), style = MaterialTheme.typography.bodyMedium)
                 Callout(strings.text(StringKey.E2EE_PRF_TRUST_NOTE))
                 if (task.busy) Text(strings.text(StringKey.PASSKEY_WAITING_FOR_BROWSER), style = MaterialTheme.typography.bodySmall)
@@ -206,10 +206,10 @@ private const val HANDOFF_POLL_MILLIS = 2_000L
 
 /**
  * 一次裝置轉移在畫面上的部分（兩端共用）：輪詢、顯示 6 位數與「數字一致」「不一致」、結束時的說明。
- * 離開畫面就清掉這一端的一次性金鑰。
+ * 離開畫面就清掉這一端的一次性金鑰。[steps] 只在等待時顯示：開始比對之後，矮的畫面要留給數字與按鈕。
  */
 @Composable
-internal fun HandoffProgress(manager: E2eeManager, session: E2eeHandoffSession, onEnd: (E2eeHandoffStatus) -> Unit) {
+internal fun HandoffProgress(manager: E2eeManager, session: E2eeHandoffSession, steps: String? = null, onEnd: (E2eeHandoffStatus) -> Unit) {
     val strings = LocalShinsouStrings.current
     val task = rememberE2eeTask()
     var status by remember(session) { mutableStateOf<E2eeHandoffStatus>(E2eeHandoffStatus.Waiting) }
@@ -233,7 +233,7 @@ internal fun HandoffProgress(manager: E2eeManager, session: E2eeHandoffSession, 
         val current = status
         when {
             mismatched -> Text(strings.text(StringKey.E2EE_HANDOFF_MISMATCHED), style = MaterialTheme.typography.bodyMedium)
-            current == E2eeHandoffStatus.Waiting -> WaitingForOtherDevice()
+            current == E2eeHandoffStatus.Waiting -> WaitingForOtherDevice(steps)
             current is E2eeHandoffStatus.Compare -> {
                 Text(strings.text(StringKey.E2EE_HANDOFF_COMPARE), style = MaterialTheme.typography.bodyMedium)
                 SasDigits(current.sas)
@@ -307,11 +307,10 @@ internal fun HandoffRequestDialog(manager: E2eeManager, onDismiss: () -> Unit) {
         onDismissRequest = onDismiss,
         title = { Text(strings.text(StringKey.E2EE_TRANSFER_FROM_ANOTHER_DEVICE)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 val current = session
                 if (current != null) {
-                    if (ended == null) Text(strings.text(StringKey.E2EE_HANDOFF_STEPS), style = MaterialTheme.typography.bodyMedium)
-                    HandoffProgress(manager, current) { ended = it }
+                    HandoffProgress(manager, current, steps = strings.text(StringKey.E2EE_HANDOFF_STEPS)) { ended = it }
                 } else if (error == null) {
                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
                 }
@@ -328,8 +327,9 @@ internal fun HandoffRequestDialog(manager: E2eeManager, onDismiss: () -> Unit) {
 }
 
 @Composable
-private fun WaitingForOtherDevice() {
+private fun WaitingForOtherDevice(steps: String? = null) {
     val strings = LocalShinsouStrings.current
+    if (steps != null) Text(steps, style = MaterialTheme.typography.bodyMedium)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
         Text(strings.text(StringKey.E2EE_HANDOFF_WAITING), style = MaterialTheme.typography.bodySmall)

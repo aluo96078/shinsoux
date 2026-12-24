@@ -44,6 +44,7 @@ import dev.shinsou.kmp.ui.sync.e2ee.E2eePasskeyHooks
 import dev.shinsou.kmp.ui.sync.e2ee.E2eeTask
 import dev.shinsou.kmp.ui.sync.e2ee.ReauthDialog
 import dev.shinsou.kmp.ui.sync.e2ee.ReauthPrompter
+import dev.shinsou.kmp.ui.sync.e2ee.dialogBodyScroll
 import dev.shinsou.kmp.ui.sync.e2ee.rememberE2eeTask
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -303,7 +304,7 @@ private fun ConfirmDialog(
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text(title) },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { content() } },
+        text = { Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() } },
         confirmButton = { TextButton(enabled = enabled, onClick = { onClose(); onConfirm() }) { Text(confirm) } },
         dismissButton = { TextButton(onClick = onClose) { Text(strings.cancel) } },
     )

@@ -4,9 +4,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -122,7 +125,7 @@ internal fun ReauthDialog(prompter: ReauthPrompter) {
         onDismissRequest = { request.complete(null) },
         title = { Text(strings.text(StringKey.E2EE_CONFIRM_IT_IS_YOU)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.dialogBodyScroll(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(strings.text(StringKey.E2EE_REAUTH_EXPLAIN), style = MaterialTheme.typography.bodyMedium)
                 if (prompter.passwordAllowed) {
                     OutlinedTextField(
@@ -151,6 +154,10 @@ internal fun ReauthDialog(prompter: ReauthPrompter) {
         dismissButton = { TextButton(onClick = { request.complete(null) }) { Text(strings.cancel) } },
     )
 }
+
+/** 對話框內容可以捲動：手機橫放時高度不夠，放不下的按鈕與輸入欄要捲得到。 */
+@Composable
+internal fun Modifier.dialogBodyScroll(): Modifier = heightIn(max = 420.dp).verticalScroll(rememberScrollState())
 
 /** 對話框底部的進行中指示與錯誤。 */
 @Composable
